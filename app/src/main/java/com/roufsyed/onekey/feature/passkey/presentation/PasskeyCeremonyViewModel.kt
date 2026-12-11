@@ -24,7 +24,6 @@ import com.roufsyed.onekey.core.domain.webauthn.RequestOptions
 import com.roufsyed.onekey.core.domain.webauthn.RpId
 import com.roufsyed.onekey.core.domain.webauthn.WebAuthnAuthenticator
 import com.roufsyed.onekey.core.domain.webauthn.WebAuthnJson
-import com.roufsyed.onekey.core.domain.url.HostExtractor
 import com.roufsyed.onekey.feature.passkey.verify.CallerVerifier
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,6 +104,9 @@ class PasskeyCeremonyViewModel @Inject constructor(
         val preVerified: Boolean,
     ) {
         var targetCredentialId: String? = null
+
+        /** True while the target is the default, the entry holding [replaces], and the user has not changed it. */
+        var targetFollowsReplaced = false
         var confirmed = false
         var replaces: Passkey? = null
         var existing: List<Passkey> = emptyList()
@@ -112,6 +114,8 @@ class PasskeyCeremonyViewModel @Inject constructor(
 
     private val _step = MutableStateFlow<Step>(Step.Loading)
     val step: StateFlow<Step> = _step.asStateFlow()
+
+    private val saveTarget = PasskeySaveTarget(passkeyRepository, credentialRepository)
 
     private var started = false
     private var sign: SignJob? = null
@@ -208,6 +212,7 @@ class PasskeyCeremonyViewModel @Inject constructor(
     fun chooseTarget(credentialId: String?) {
         val job = create ?: return
         job.targetCredentialId = credentialId
+        job.targetFollowsReplaced = false
         (_step.value as? Step.Create)?.let { _step.value = Step.Create(it.form.copy(selectedTargetId = credentialId)) }
     }
 
@@ -324,20 +329,17 @@ class PasskeyCeremonyViewModel @Inject constructor(
             job.existing = summaries.mapNotNull { (passkeyRepository.getById(it.id) as? AppResult.Success)?.data }
             job.replaces = job.existing.firstOrNull { it.userHandle.contentEquals(job.options.userId) }
             // Default target: the entry already holding this account's passkey, else a new entry.
-            if (job.targetCredentialId == null) job.targetCredentialId = job.replaces?.credentialId
+            if (job.targetCredentialId == null) {
+                job.targetCredentialId = job.replaces?.credentialId
+                job.targetFollowsReplaced = job.targetCredentialId != null
+            }
         }
-        val wanted = job.rpId.removePrefix("www.")
         val loaded = (snapshot.value as? SnapshotState.Loaded)?.credentials.orEmpty()
-        var targets = loaded
-            .filter { HostExtractor.hostOf(it.url) == wanted }
-            .sortedByDescending { it.updatedAt }
-            .take(MAX_TARGETS)
-            .map { TargetCredential(it.id, it.title, it.username) }
-        val preselected = job.targetCredentialId
-        if (preselected != null && targets.none { it.id == preselected }) {
-            // The entry already holding this account's passkey may not match the
-            // URL rule (renamed URL, bypassed snapshot); keep it selectable anyway.
-            loaded.firstOrNull { it.id == preselected }?.let { targets = listOf(TargetCredential(it.id, it.title, it.username)) + targets }
+        val sheet = saveTarget.sheet(job.rpId, loaded, job.targetCredentialId)
+        if (sheet.selectedId != job.targetCredentialId) {
+            // The default entry has left the vault. The sheet marks "New login", so that is where the passkey goes.
+            job.targetCredentialId = null
+            job.targetFollowsReplaced = false
         }
         return CreateForm(
             rpId = job.rpId,
@@ -346,8 +348,8 @@ class PasskeyCeremonyViewModel @Inject constructor(
             userDisplayName = job.options.userDisplayName,
             requesterLabel = requesterLabel(job.caller),
             requesterIsApp = job.caller is CallerKind.App,
-            targets = targets,
-            selectedTargetId = preselected?.takeIf { id -> targets.any { it.id == id } },
+            targets = sheet.targets,
+            selectedTargetId = sheet.selectedId,
             replacesUserName = job.replaces?.userName,
         )
     }
@@ -357,12 +359,18 @@ class PasskeyCeremonyViewModel @Inject constructor(
         if (excluded) return fail("A passkey for this account already exists in 1Key.", FailureKind.INVALID_STATE)
         val binding = CallerPolicy.bindingFor(job.caller) ?: return fail("This app can't create passkeys.", FailureKind.NOT_ALLOWED)
 
-        val credentialId = job.targetCredentialId ?: createCredential(job) ?: return fail("The vault entry could not be saved.")
+        val chosen = when (val target = saveTarget.atSave(job.targetCredentialId, job.targetFollowsReplaced, job.replaces?.id)) {
+            is AppResult.Success -> target.data
+            is AppResult.Error -> return fail("The passkey could not be saved.")
+        }
+        val credentialId = chosen ?: createCredential(job) ?: return fail("The vault entry could not be saved.")
         val uv = userVerified(job.preVerified)
         val registration = WebAuthnAuthenticator.register(rpId = job.rpId, userVerified = uv, backupState = false, algorithm = job.algorithm)
         val now = System.currentTimeMillis()
+        // Saved only while the entry is still in the vault: one moved to the
+        // recycle bin meanwhile would hold a passkey that is never offered.
         val saved = try {
-            passkeyRepository.save(
+            passkeyRepository.saveIfOwnerActive(
                 Passkey(
                     id = "",
                     credentialId = credentialId,
@@ -384,6 +392,7 @@ class PasskeyCeremonyViewModel @Inject constructor(
             registration.privateKeyPkcs8.fill(0)
         }
         if (saved !is AppResult.Success) return fail("The passkey could not be saved.")
+        if (saved.data == null) return fail(TARGET_GONE)
         job.replaces?.let { passkeyRepository.deleteById(it.id) }
 
         val clientDataJson = clientData(ClientData.TYPE_CREATE, job.request.clientDataHash, job.options.challenge, job.caller)?.first
@@ -452,6 +461,6 @@ class PasskeyCeremonyViewModel @Inject constructor(
 
     private companion object {
         const val MAX_VERIFY_FAILURES = 3
-        const val MAX_TARGETS = 6
+        const val TARGET_GONE = "The entry this passkey was going to is no longer in the vault. Nothing was saved."
     }
 }

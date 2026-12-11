@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import com.roufsyed.onekey.core.data.local.entity.PasskeyEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -55,6 +56,28 @@ interface PasskeyDao {
     /** One-shot form of [observeCountForCredential]. Reads only the plaintext owner column, so it works while locked. */
     @Query("SELECT COUNT(*) FROM passkeys WHERE credential_id = :credentialId")
     suspend fun countForCredential(credentialId: String): Int
+
+    /** The entry passkey [id] belongs to now, or null when it is gone. Plaintext column, so it works while locked. */
+    @Query("SELECT credential_id FROM passkeys WHERE id = :id")
+    suspend fun ownerOf(id: String): String?
+
+    /** 1 when [credentialId] is an active entry, 0 when it is in the recycle bin or gone. */
+    @Query("SELECT COUNT(*) FROM credentials WHERE id = :credentialId AND deleted_at IS NULL")
+    suspend fun countActiveCredential(credentialId: String): Int
+
+    /**
+     * Inserts [entity] only while the entry it belongs to is active. The check
+     * and the insert share one transaction, so the entry cannot move to the
+     * recycle bin or be deleted between them. Returns false, writing nothing,
+     * otherwise: a passkey on a binned entry is never offered and dies when
+     * the bin is emptied.
+     */
+    @Transaction
+    suspend fun insertIfOwnerActive(entity: PasskeyEntity): Boolean {
+        if (countActiveCredential(entity.credentialId) == 0) return false
+        upsert(entity)
+        return true
+    }
 
     @Query("DELETE FROM passkeys WHERE id = :id")
     suspend fun deleteById(id: String)

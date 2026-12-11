@@ -17,6 +17,16 @@ interface PasskeyRepository {
     /** Inserts or replaces. A blank [Passkey.id] is assigned a UUID; the stored passkey is returned. */
     suspend fun save(passkey: Passkey): AppResult<Passkey>
 
+    /**
+     * [save] for a new passkey, done only while its entry ([Passkey.credentialId])
+     * is active; the check and the insert share one transaction. Success(null),
+     * with nothing written, when the entry is in the recycle bin or gone.
+     */
+    suspend fun saveIfOwnerActive(passkey: Passkey): AppResult<Passkey?>
+
+    /** The entry [passkeyId] belongs to now, or null when that passkey is gone. Nothing is decrypted. */
+    suspend fun ownerOf(passkeyId: String): AppResult<String?>
+
     /** Full decrypt including the private key. Only the signing path should call this. */
     suspend fun getById(id: String): AppResult<Passkey>
 

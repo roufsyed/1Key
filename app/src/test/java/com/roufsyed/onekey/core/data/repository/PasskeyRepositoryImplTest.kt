@@ -252,6 +252,9 @@ class PasskeyRepositoryImplTest {
             changes.map { rows.values.count { it.credentialId == credentialId } }
         override suspend fun countForCredential(credentialId: String): Int =
             rows.values.count { it.credentialId == credentialId }
+        override suspend fun ownerOf(id: String): String? = rows[id]?.credentialId
+        override suspend fun countActiveCredential(credentialId: String): Int =
+            if (credentialId in deletedCredentialIds) 0 else 1
         override suspend fun deleteById(id: String) { rows.remove(id); bump() }
         override suspend fun deleteForCredential(credentialId: String) {
             rows.values.filter { it.credentialId == credentialId }.forEach { rows.remove(it.id) }; bump()

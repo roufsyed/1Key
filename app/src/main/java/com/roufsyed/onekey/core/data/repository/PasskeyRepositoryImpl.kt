@@ -15,11 +15,15 @@ import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultLockedException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import javax.crypto.SecretKey
 import javax.inject.Inject
@@ -50,6 +54,18 @@ class PasskeyRepositoryImpl @Inject constructor(
         dao.upsert(stored.toEntity(fieldKey()))
         stored
     }
+
+    override suspend fun saveIfOwnerActive(passkey: Passkey): AppResult<Passkey?> = runCatchingResult {
+        val stored = if (passkey.id.isBlank()) passkey.withId(UUID.randomUUID().toString()) else passkey
+        // Encrypt first, outside the transaction: a locked vault fails here with nothing written.
+        val entity = stored.toEntity(fieldKey())
+        // Once the transaction starts it runs to the end, so the caller learns what was committed.
+        currentCoroutineContext().ensureActive()
+        val inserted = withContext(NonCancellable) { dao.insertIfOwnerActive(entity) }
+        if (inserted) stored else null
+    }
+
+    override suspend fun ownerOf(passkeyId: String): AppResult<String?> = runCatchingResult { dao.ownerOf(passkeyId) }
 
     override suspend fun getById(id: String): AppResult<Passkey> = runCatchingResult {
         val entity = dao.getById(id) ?: throw NoSuchElementException("Passkey $id not found")

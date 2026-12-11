@@ -41,6 +41,20 @@ class FakePasskeyRepository : PasskeyRepository {
         return AppResult.Success(stored)
     }
 
+    /** Which entries count as active for [saveIfOwnerActive]; all of them unless a test says otherwise. */
+    var isOwnerActive: (credentialId: String) -> Boolean = { true }
+
+    override suspend fun saveIfOwnerActive(passkey: Passkey): AppResult<Passkey?> =
+        if (isOwnerActive(passkey.credentialId)) save(passkey) else AppResult.Success(null)
+
+    /** When set, the next [ownerOf] fails with it, once. */
+    var failNextOwnerOf: Throwable? = null
+
+    override suspend fun ownerOf(passkeyId: String): AppResult<String?> {
+        failNextOwnerOf?.let { failNextOwnerOf = null; return AppResult.Error(it) }
+        return AppResult.Success(store.value.byId[passkeyId]?.credentialId)
+    }
+
     override suspend fun getById(id: String): AppResult<Passkey> =
         store.value.byId[id]?.let { AppResult.Success(it) }
             ?: AppResult.Error(NoSuchElementException("Passkey $id not found"))
