@@ -8,12 +8,9 @@ import com.roufsyed.onekey.core.security.HKDF_FIELD_KEY_INFO
 import com.roufsyed.onekey.core.security.HKDF_TITLE_KEY_INFO
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultLockedException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -95,29 +92,18 @@ class CredentialDecryptorTest {
     }
 
     @Test fun lean_decrypt_aborts_mid_loop_when_lock_fires() {
-        // Build many entities so the loop runs long enough to race a
-        // concurrent lock(). Each yield()+check between rows is the
-        // cancellation point.
         val entities = (1..200).map { buildV2Entity(id = "row-$it", title = "T$it") }
 
         val ex = assertThrows(VaultLockedException::class.java) {
-            runBlocking(Dispatchers.Default) {
-                val locked = CompletableDeferred<Unit>()
-                // Background coroutine - wait briefly, then lock the vault.
-                // A small real delay is fine here because the test is plain
-                // JVM (no TestDispatcher). 5ms is enough for the decrypt
-                // loop to process several rows.
-                val locker = launch(Dispatchers.Default) {
-                    delay(5)
+            // One thread, no timer: the loop's yield() before each row is the
+            // only place the locker can run, so the lock always lands after a
+            // few rows and long before the last one.
+            runBlocking {
+                launch {
+                    repeat(10) { yield() }
                     keyHolder.lock()
-                    locked.complete(Unit)
                 }
-                try {
-                    decryptor.decryptAllLeanWithLockCheck(entities)
-                } finally {
-                    withTimeout(1_000) { locked.await() }
-                    locker.join()
-                }
+                decryptor.decryptAllLeanWithLockCheck(entities)
             }
         }
         assertNotNull(ex)
