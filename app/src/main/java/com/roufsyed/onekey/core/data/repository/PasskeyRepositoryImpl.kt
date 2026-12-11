@@ -12,6 +12,7 @@ import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.EncryptedData
 import com.roufsyed.onekey.core.security.HKDF_FIELD_KEY_INFO
 import com.roufsyed.onekey.core.security.VaultKeyHolder
+import com.roufsyed.onekey.core.security.VaultLockedException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -66,20 +67,27 @@ class PasskeyRepositoryImpl @Inject constructor(
     override fun observeForCredential(credentialId: String): Flow<List<PasskeySummary>> =
         keyHolder.isUnlocked.flatMapLatest { unlocked ->
             if (!unlocked) flowOf(emptyList())
-            else dao.observeForCredential(credentialId).map { list ->
-                val key = fieldKey()
-                list.mapNotNull { entity -> runCatching { entity.toSummary(key) }.getOrNull() }
-            }
+            else dao.observeForCredential(credentialId).map { rows -> summariesWhileUnlocked(rows) }
         }.flowOn(Dispatchers.Default)
 
     override fun observeAllActive(): Flow<List<PasskeySummary>> =
         keyHolder.isUnlocked.flatMapLatest { unlocked ->
             if (!unlocked) flowOf(emptyList())
-            else dao.observeAllActive().map { list ->
-                val key = fieldKey()
-                list.mapNotNull { entity -> runCatching { entity.toSummary(key) }.getOrNull() }
-            }
+            else dao.observeAllActive().map { rows -> summariesWhileUnlocked(rows) }
         }.flowOn(Dispatchers.Default)
+
+    /**
+     * The observers' decrypt step. The vault can lock while Room's latest list
+     * is on its way here: the key is then already cleared, a moment before the
+     * flows above switch to the empty list. Throwing would end the flow and
+     * crash the screen collecting it, so that list comes out empty instead, as
+     * it would a moment later anyway.
+     */
+    private fun summariesWhileUnlocked(rows: List<PasskeyEntity>): List<PasskeySummary> {
+        val key = try { fieldKey() } catch (_: VaultLockedException) { return emptyList() }
+        // A row that fails to decrypt drops out, like corrupt credential rows do in the snapshot.
+        return rows.mapNotNull { entity -> runCatching { entity.toSummary(key) }.getOrNull() }
+    }
 
     override suspend fun allForExport(): AppResult<PasskeyRepository.ExportBatch> = runCatchingResult {
         val key = fieldKey()

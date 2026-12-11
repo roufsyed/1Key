@@ -158,6 +158,23 @@ class PasskeyRepositoryImplTest {
         assertTrue(repo.observeForCredential("cred-9").first().isEmpty())
     }
 
+    @Test fun a_list_update_that_races_the_lock_comes_out_empty_instead_of_failing() = runBlocking {
+        repo.save(passkey(credentialId = "c-1"))
+        // Room's latest list is on its way when the vault locks: the key is
+        // cleared before the observers switch to their locked branch.
+        val racingDao = object : PasskeyDao by dao {
+            override fun observeAllActive(): Flow<List<PasskeyEntity>> =
+                dao.observeAllActive().map { rows -> keyHolder.lock(); rows }
+            override fun observeForCredential(credentialId: String): Flow<List<PasskeyEntity>> =
+                dao.observeForCredential(credentialId).map { rows -> keyHolder.lock(); rows }
+        }
+        val racing = PasskeyRepositoryImpl(racingDao, crypto, keyHolder)
+
+        assertTrue(racing.observeAllActive().first().isEmpty())
+        keyHolder.setKey(SecretKeySpec(ByteArray(32) { (it + 1).toByte() }, "AES"))
+        assertTrue(racing.observeForCredential("c-1").first().isEmpty())
+    }
+
     // ── mutations ──────────────────────────────────────────────────────────
 
     @Test fun delete_reassign_touch_and_markBackedUp_hit_the_dao() = runBlocking {
