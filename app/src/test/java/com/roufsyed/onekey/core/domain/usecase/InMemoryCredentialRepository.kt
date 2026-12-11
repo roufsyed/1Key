@@ -25,7 +25,8 @@ import java.util.UUID
  * stored row is still the exact one [getForUpdate] returned. Every write here
  * stores a new instance, so instance identity stands in for the production
  * byte-for-byte row comparison. [onReadForUpdate] lets a test change the
- * entry between that read and the conditional save.
+ * entry between that read and the conditional save, and [afterSave] lets a
+ * test change other entries while a loop of saves is under way.
  */
 @Suppress("DEPRECATION")
 class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : CredentialRepository {
@@ -38,6 +39,9 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
     /** Runs after [getForUpdate] has read the row and before it returns. */
     var onReadForUpdate: (suspend (id: String) -> Unit)? = null
 
+    /** Runs after each write by [saveCredential] or [saveIfUnchanged], with the row written. */
+    var afterSave: (suspend (Credential) -> Unit)? = null
+
     init {
         initial.forEach { rows[it.id] = it }
     }
@@ -49,6 +53,7 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
         val resolved = withId(credential)
         rows[resolved.id] = resolved
         saved += resolved
+        afterSave?.invoke(resolved)
         return AppResult.Success(Unit)
     }
 
@@ -84,6 +89,7 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
         if (rows[expected.id] !== expected) return AppResult.Success(ConditionalSaveResult.CHANGED)
         rows[credential.id] = credential
         saved += credential
+        afterSave?.invoke(credential)
         return AppResult.Success(ConditionalSaveResult.SAVED)
     }
 
