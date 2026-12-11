@@ -7,6 +7,7 @@ import com.roufsyed.onekey.core.data.local.database.OneKeyDatabase
 import com.roufsyed.onekey.core.data.local.entity.CredentialEntity
 import com.roufsyed.onekey.core.data.local.entity.sameStoredContent
 import com.roufsyed.onekey.core.data.snapshot.CredentialDecryptor
+import com.roufsyed.onekey.core.data.snapshot.CredentialEncryptor
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
 import com.roufsyed.onekey.core.domain.model.Credential
@@ -77,9 +78,9 @@ class CredentialRepositoryImplConditionalSaveTest {
         keyHolder = VaultKeyHolder().apply { setKey(SecretKeySpec(keyBytes.copyOf(), "AES")) }
         repo = CredentialRepositoryImpl(
             dao = db.credentialDao(),
-            crypto = crypto,
             keyHolder = keyHolder,
             decryptor = CredentialDecryptor(crypto, keyHolder),
+            encryptor = CredentialEncryptor(crypto, keyHolder),
             appScope = appScope,
         )
     }

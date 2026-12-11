@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.room.Room
 import com.roufsyed.onekey.core.data.local.database.OneKeyDatabase
 import com.roufsyed.onekey.core.data.snapshot.CredentialDecryptor
+import com.roufsyed.onekey.core.data.snapshot.CredentialEncryptor
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.Passkey
@@ -53,9 +54,9 @@ class PasskeyRepositoryImplOwnerCheckTest {
         keyHolder = VaultKeyHolder().apply { setKey(SecretKeySpec(keyBytes, "AES")) }
         credentials = CredentialRepositoryImpl(
             dao = db.credentialDao(),
-            crypto = crypto,
             keyHolder = keyHolder,
             decryptor = CredentialDecryptor(crypto, keyHolder),
+            encryptor = CredentialEncryptor(crypto, keyHolder),
             appScope = appScope,
         )
         passkeys = PasskeyRepositoryImpl(db.passkeyDao(), crypto, keyHolder)

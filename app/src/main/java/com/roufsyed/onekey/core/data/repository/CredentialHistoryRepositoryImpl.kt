@@ -2,6 +2,9 @@ package com.roufsyed.onekey.core.data.repository
 
 import com.roufsyed.onekey.core.data.local.dao.CredentialHistoryDao
 import com.roufsyed.onekey.core.data.local.entity.CredentialHistoryEntity
+import com.roufsyed.onekey.core.data.snapshot.CredentialHistoryEncryptor
+import com.roufsyed.onekey.core.data.snapshot.historyFieldAad
+import com.roufsyed.onekey.core.data.snapshot.historyTitleAad
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialHistoryEntry
@@ -19,7 +22,6 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -31,37 +33,15 @@ class CredentialHistoryRepositoryImpl @Inject constructor(
     private val dao: CredentialHistoryDao,
     private val crypto: CryptoManager,
     private val keyHolder: VaultKeyHolder,
+    private val encryptor: CredentialHistoryEncryptor,
 ) : CredentialHistoryRepository {
 
     override suspend fun snapshotCredential(credential: Credential): AppResult<Unit> =
         runCatchingResult {
-            val vaultKey = keyHolder.requireKey()
-            val fieldKey = crypto.deriveSubkey(vaultKey, HKDF_FIELD_KEY_INFO)
-            val titleKey = crypto.deriveSubkey(vaultKey, HKDF_TITLE_KEY_INFO)
-            val historyId = UUID.randomUUID().toString()
-
-            val encTitle    = crypto.encrypt(credential.title.toByteArray(Charsets.UTF_8), titleKey, titleAad(historyId))
-            val encUsername = crypto.encrypt(credential.username.toByteArray(Charsets.UTF_8), fieldKey, fieldAad(historyId, "username"))
-            val encPassword = crypto.encrypt(credential.password.toByteArray(Charsets.UTF_8), fieldKey, fieldAad(historyId, "password"))
-            val encUrl = if (credential.url.isNotEmpty()) {
-                crypto.encrypt(credential.url.toByteArray(Charsets.UTF_8), fieldKey, fieldAad(historyId, "url"))
-            } else null
-
-            val entity = CredentialHistoryEntity(
-                id = historyId,
+            val entity = encryptor.encrypt(
                 credentialId = credential.id,
-                // v2: plaintext title cleared; the encrypted column is the source of truth.
-                title = "",
-                titleEncrypted = encTitle.ciphertext,
-                ivTitle = encTitle.iv,
-                usernameEncrypted = encUsername.ciphertext,
-                ivUsername = encUsername.iv,
-                passwordEncrypted = encPassword.ciphertext,
-                ivPassword = encPassword.iv,
-                urlEncrypted = encUrl?.ciphertext,
-                ivUrl = encUrl?.iv,
+                values = credential,
                 modifiedAt = if (credential.updatedAt > 0L) credential.updatedAt else System.currentTimeMillis(),
-                cipherVersion = 2,
             )
             dao.insert(entity)
             dao.trimHistory(credential.id, MAX_HISTORY_ENTRIES)
@@ -94,13 +74,13 @@ class CredentialHistoryRepositoryImpl @Inject constructor(
         val cipherKey = if (cipherVersion >= 2) crypto.deriveSubkey(vaultKey, HKDF_FIELD_KEY_INFO) else vaultKey
 
         fun decryptField(ct: ByteArray, iv: ByteArray, fieldName: String): String {
-            val aad = if (cipherVersion >= 2) fieldAad(id, fieldName) else null
+            val aad = if (cipherVersion >= 2) historyFieldAad(id, fieldName) else null
             return crypto.decrypt(EncryptedData(ct, iv), cipherKey, aad).toString(Charsets.UTF_8)
         }
 
         val resolvedTitle = if (cipherVersion >= 2 && titleEncrypted != null && ivTitle != null) {
             val titleKey = crypto.deriveSubkey(vaultKey, HKDF_TITLE_KEY_INFO)
-            crypto.decrypt(EncryptedData(titleEncrypted, ivTitle), titleKey, titleAad(id))
+            crypto.decrypt(EncryptedData(titleEncrypted, ivTitle), titleKey, historyTitleAad(id))
                 .toString(Charsets.UTF_8)
         } else {
             title
@@ -116,15 +96,4 @@ class CredentialHistoryRepositoryImpl @Inject constructor(
             modifiedAt = modifiedAt,
         )
     }
-
-    // AAD shapes are namespaced with `h:` so a history row with the same UUID as
-    // a credentials row could not have its ciphertext swapped in across tables
-    // without invalidating the GCM tag. Format mirrors CredentialRepositoryImpl
-    // for consistency: "1k:v1|" prefix for fields (introduced in cipher v1),
-    // "1k:v2|" prefix for titles (introduced in cipher v2).
-    private fun fieldAad(historyId: String, field: String): ByteArray =
-        "1k:v1|h:$historyId|$field".toByteArray(Charsets.UTF_8)
-
-    private fun titleAad(historyId: String): ByteArray =
-        "1k:v2|h:$historyId|title".toByteArray(Charsets.UTF_8)
 }

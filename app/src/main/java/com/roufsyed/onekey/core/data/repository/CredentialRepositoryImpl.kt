@@ -2,17 +2,10 @@ package com.roufsyed.onekey.core.data.repository
 
 import com.roufsyed.onekey.core.data.local.dao.CredentialDao
 import com.roufsyed.onekey.core.data.local.entity.CredentialEntity
-import com.roufsyed.onekey.core.data.local.entity.CustomFieldEntity
 import com.roufsyed.onekey.core.data.snapshot.CredentialDecryptor
-import com.roufsyed.onekey.core.data.snapshot.fieldAad
-import com.roufsyed.onekey.core.data.snapshot.titleAad
+import com.roufsyed.onekey.core.data.snapshot.CredentialEncryptor
 import com.roufsyed.onekey.core.domain.model.*
-import com.roufsyed.onekey.core.domain.notes.notesNormalize
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
-import com.roufsyed.onekey.core.security.CryptoManager
-import com.roufsyed.onekey.core.security.EncryptedData
-import com.roufsyed.onekey.core.security.HKDF_FIELD_KEY_INFO
-import com.roufsyed.onekey.core.security.HKDF_TITLE_KEY_INFO
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import androidx.sqlite.db.SimpleSQLiteQuery
 import com.roufsyed.onekey.core.di.ApplicationScope
@@ -25,7 +18,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.withContext
-import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -33,9 +25,9 @@ import javax.inject.Singleton
 @Singleton
 class CredentialRepositoryImpl @Inject constructor(
     private val dao: CredentialDao,
-    private val crypto: CryptoManager,
     private val keyHolder: VaultKeyHolder,
     private val decryptor: CredentialDecryptor,
+    private val encryptor: CredentialEncryptor,
     @ApplicationScope appScope: CoroutineScope,
 ) : CredentialRepository {
 
@@ -273,88 +265,11 @@ class CredentialRepositoryImpl @Inject constructor(
     // single-row paths (getCredential, observeCredential) AND by
     // [com.roufsyed.onekey.core.data.snapshot.VaultSnapshotStore] for the bulk lean
     // path. Keeping one decryptor avoids drift between AAD shapes and OTP-defaults
-    // fallback rules.
+    // fallback rules. Its write-side twin, [CredentialEncryptor], holds the matching
+    // encryption; every save here stamps the row with the time it is written.
 
-    private fun Credential.toEntity(): CredentialEntity {
-        val vaultKey = keyHolder.requireKey()
-        val fieldKey = crypto.deriveSubkey(vaultKey, HKDF_FIELD_KEY_INFO)
-        val titleKey = crypto.deriveSubkey(vaultKey, HKDF_TITLE_KEY_INFO)
-        val now = System.currentTimeMillis()
-        val resolvedId = if (id.isBlank()) UUID.randomUUID().toString() else id
-
-        fun encryptField(value: String, fieldName: String): EncryptedData =
-            crypto.encrypt(value.toByteArray(Charsets.UTF_8), fieldKey, fieldAad(resolvedId, fieldName))
-
-        val encUsername = encryptField(username, "username")
-        val encPassword = encryptField(password, "password")
-        // notesNormalize() is the save-path chokepoint: it canonicalises line endings,
-        // strips a leading BOM, and rejects NUL bytes (throws IllegalArgumentException).
-        // Routing the throw through the surrounding runCatchingResult in saveCredential
-        // and importCredentials folds it into AppResult.Error, so callers - the in-app
-        // editor's SaveCredentialUseCase and VaultImporterImpl's per-row runCatching -
-        // surface a clean error without any extra try/catch at the use-case layer.
-        val encNotes    = encryptField(notesNormalize(notes), "notes")
-        val encTotp     = otpParams?.let { encryptField(it.secret, "totp") }
-        val encUrl      = encryptField(url, "url")
-        val encTitle    = crypto.encrypt(title.toByteArray(Charsets.UTF_8), titleKey, titleAad(resolvedId))
-
-        return CredentialEntity(
-            id = resolvedId,
-            // Plaintext title cleared on v2+ rows - the encrypted column is the source of truth.
-            title = "",
-            titleEncrypted = encTitle.ciphertext,
-            ivTitle = encTitle.iv,
-            usernameEncrypted = encUsername.ciphertext,
-            ivUsername = encUsername.iv,
-            passwordEncrypted = encPassword.ciphertext,
-            ivPassword = encPassword.iv,
-            notesEncrypted = encNotes.ciphertext,
-            ivNotes = encNotes.iv,
-            totpSecretEncrypted = encTotp?.ciphertext,
-            ivTotp = encTotp?.iv,
-            url = "",
-            urlEncrypted = encUrl.ciphertext,
-            ivUrl = encUrl.iv,
-            tags = tags,
-            customFields = customFields.mapIndexed { idx, cf ->
-                val encVal = encryptField(cf.value, "cf|$idx|v")
-                val encKey = encryptField(cf.key, "cf|$idx|k")
-                CustomFieldEntity(
-                    key = "",
-                    keyEncrypted = encKey.ciphertext,
-                    keyIv = encKey.iv,
-                    valueEncrypted = encVal.ciphertext,
-                    iv = encVal.iv,
-                    isSensitive = cf.isSensitive,
-                )
-            },
-            isFavorite = isFavorite,
-            createdAt = if (createdAt == 0L) now else createdAt,
-            updatedAt = now,
-            // First write wins: foreign imports already provided a value;
-            // manual creation goes through with null and gets `now` here.
-            // Subsequent saves preserve whatever's already on the row.
-            accessedAt = accessedAt ?: now,
-            // Pass-through. VaultImporterImpl stamps a value on every imported
-            // Credential; in-app saves leave it null and we keep it null here.
-            // That's the only signal we have telling "imported" from "manual".
-            importedAt = importedAt,
-            type = type.name,
-            // Enum name, like `type`. Plaintext UI preference; see CardTheme.
-            cardTheme = cardTheme.name,
-            deletedAt = deletedAt,
-            // OTP metadata only carries meaning when a secret is enrolled. When
-            // otpParams is null we still write the column DEFAULTs (TOTP/SHA1/6/30)
-            // so the row stays well-formed; nothing reads them while the secret
-            // column is null.
-            otpType = (otpParams?.type ?: OtpType.TOTP).name,
-            totpAlgorithm = (otpParams?.algorithm ?: OtpAlgorithm.SHA1).name,
-            totpDigits = otpParams?.digits ?: OtpParams.DEFAULT_DIGITS,
-            totpPeriod = otpParams?.period ?: OtpParams.DEFAULT_PERIOD_SECONDS,
-            hotpCounter = if (otpParams?.type == OtpType.HOTP) otpParams.counter else null,
-            cipherVersion = 2,
-        )
-    }
+    private fun Credential.toEntity(): CredentialEntity =
+        encryptor.encrypt(this, now = System.currentTimeMillis())
 
     /** The raw row exactly as [getForUpdate] read it; outside this class it is only an opaque [EntryRevision]. */
     private class StoredRowRevision(val row: CredentialEntity) : EntryRevision
