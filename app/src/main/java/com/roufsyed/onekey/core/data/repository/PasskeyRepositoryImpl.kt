@@ -59,7 +59,9 @@ class PasskeyRepositoryImpl @Inject constructor(
         val stored = if (passkey.id.isBlank()) passkey.withId(UUID.randomUUID().toString()) else passkey
         // Encrypt first, outside the transaction: a locked vault fails here with nothing written.
         val entity = stored.toEntity(fieldKey())
-        // Once the transaction starts it runs to the end, so the caller learns what was committed.
+        // Once the transaction starts it runs to its end, so a cancelled caller cannot leave it
+        // half done. Such a caller may still get the cancellation instead of the result, because
+        // Room returns the result from inside a child coroutine.
         currentCoroutineContext().ensureActive()
         val inserted = withContext(NonCancellable) { dao.insertIfOwnerActive(entity) }
         if (inserted) stored else null

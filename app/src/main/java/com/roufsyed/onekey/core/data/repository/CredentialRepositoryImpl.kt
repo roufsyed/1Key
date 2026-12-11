@@ -95,9 +95,10 @@ class CredentialRepositoryImpl @Inject constructor(
         // Encrypt first: it needs the vault key, so a locked vault fails here
         // with nothing written, and the transaction stays short.
         val entity = credential.toEntity()
-        // Once the transaction starts it runs to the end, so the result the
-        // caller gets is the one that was committed. A cancelled caller could
-        // otherwise be resumed with a cancellation after the commit.
+        // Once the transaction starts it runs to its end: a cancelled caller
+        // can neither stop it halfway nor roll it back. Such a caller may
+        // still get the cancellation instead of the result, because Room
+        // returns the result from inside a child coroutine.
         currentCoroutineContext().ensureActive()
         val written = withContext(NonCancellable) { dao.replaceIfUnchanged(expected, entity) }
         if (written) ConditionalSaveResult.SAVED else ConditionalSaveResult.CHANGED
