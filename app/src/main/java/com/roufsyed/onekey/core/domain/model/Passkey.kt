@@ -25,7 +25,8 @@ sealed class PasskeyOrigin {
  *
  * Immutable after creation apart from [lastUsedAt] and [backedUpAt], which is
  * what makes backup merges trivial: two copies of the same passkey are the
- * same passkey, and the later timestamps win.
+ * same passkey, and the later timestamps win. The owning entry
+ * ([credentialId]) can change too, when a recycle-bin merge moves passkeys.
  */
 class Passkey(
     val id: String,
@@ -90,6 +91,12 @@ class Passkey(
 /**
  * The lean projection the provider and the UI work with: everything except the
  * private key, the user handle and the PRF seed. Safe to hold in a list state.
+ *
+ * Equality covers every column that can change after creation: the owning
+ * entry ([credentialId], which a recycle-bin merge moves), [lastUsedAt] and
+ * [backedUpAt]. State flows drop a value equal to the current one, so leaving
+ * the owner out would keep a list pointing at the old entry after a move.
+ * [hashCode] stays on [id] alone, which equal summaries always share.
  */
 class PasskeySummary(
     val id: String,
@@ -106,7 +113,13 @@ class PasskeySummary(
 ) {
     val isBackedUp: Boolean get() = backedUpAt != null
 
-    override fun equals(other: Any?): Boolean = this === other || (other is PasskeySummary && other.id == id && other.lastUsedAt == lastUsedAt && other.backedUpAt == backedUpAt)
+    override fun equals(other: Any?): Boolean = this === other || (
+        other is PasskeySummary &&
+            other.id == id &&
+            other.credentialId == credentialId &&
+            other.lastUsedAt == lastUsedAt &&
+            other.backedUpAt == backedUpAt
+        )
     override fun hashCode(): Int = id.hashCode()
     override fun toString(): String = "PasskeySummary(id=$id, rpId=$rpId, userName=$userName)"
 }

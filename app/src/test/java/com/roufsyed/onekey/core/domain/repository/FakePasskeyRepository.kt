@@ -6,6 +6,7 @@ import com.roufsyed.onekey.core.domain.model.PasskeySummary
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import java.util.UUID
 
 /**
@@ -15,7 +16,16 @@ import java.util.UUID
  */
 class FakePasskeyRepository : PasskeyRepository {
 
-    private val store = MutableStateFlow<Map<String, Passkey>>(emptyMap())
+    /**
+     * The rows plus a write counter. Room re-runs an observed query after every
+     * write that changes one of its rows. A bare map cannot copy that: [Passkey]
+     * equality is by id, so moving a passkey to another entry builds an equal
+     * map and the state flow would drop it. The counter makes each write that
+     * changes a row a new value.
+     */
+    private data class Rows(val version: Long, val byId: Map<String, Passkey>)
+
+    private val store = MutableStateFlow(Rows(version = 0, byId = emptyMap()))
 
     val deletedForCredential = mutableListOf<String>()
     val reassigned = mutableListOf<Pair<String, String>>()
@@ -23,45 +33,49 @@ class FakePasskeyRepository : PasskeyRepository {
         private set
     var failNextDeleteAll: Throwable? = null
 
-    val all: List<Passkey> get() = store.value.values.toList()
+    val all: List<Passkey> get() = store.value.byId.values.toList()
 
     override suspend fun save(passkey: Passkey): AppResult<Passkey> {
         val stored = if (passkey.id.isBlank()) passkey.copyWithId(UUID.randomUUID().toString()) else passkey
-        store.value = store.value + (stored.id to stored)
+        write { rows -> rows + (stored.id to stored) }
         return AppResult.Success(stored)
     }
 
     override suspend fun getById(id: String): AppResult<Passkey> =
-        store.value[id]?.let { AppResult.Success(it) }
+        store.value.byId[id]?.let { AppResult.Success(it) }
             ?: AppResult.Error(NoSuchElementException("Passkey $id not found"))
 
     override suspend fun listActiveForRpId(rpId: String): AppResult<List<PasskeySummary>> =
-        AppResult.Success(store.value.values.filter { it.rpId == rpId }.map { it.toSummary() })
+        AppResult.Success(store.value.byId.values.filter { it.rpId == rpId }.map { it.toSummary() })
 
     override fun observeForCredential(credentialId: String): Flow<List<PasskeySummary>> =
-        store.map { m -> m.values.filter { it.credentialId == credentialId }.map { it.toSummary() } }
+        store.map { rows -> rows.byId.values.filter { it.credentialId == credentialId }.map { it.toSummary() } }
 
     override fun observeAllActive(): Flow<List<PasskeySummary>> =
-        store.map { m -> m.values.map { it.toSummary() } }
+        store.map { rows -> rows.byId.values.map { it.toSummary() } }
 
     override suspend fun allForExport(): AppResult<PasskeyRepository.ExportBatch> =
         AppResult.Success(PasskeyRepository.ExportBatch(all, 0))
 
     override suspend fun deleteById(id: String): AppResult<Unit> {
-        store.value = store.value - id
+        write { rows -> if (id in rows) rows - id else null }
         return AppResult.Success(Unit)
     }
 
     override suspend fun deleteForCredential(credentialId: String): AppResult<Unit> {
         deletedForCredential += credentialId
-        store.value = store.value.filterValues { it.credentialId != credentialId }
+        write { rows ->
+            if (rows.values.none { it.credentialId == credentialId }) null
+            else rows.filterValues { it.credentialId != credentialId }
+        }
         return AppResult.Success(Unit)
     }
 
     override suspend fun reassignCredential(fromCredentialId: String, toCredentialId: String): AppResult<Unit> {
         reassigned += fromCredentialId to toCredentialId
-        store.value = store.value.mapValues { (_, p) ->
-            if (p.credentialId == fromCredentialId) p.copyWithCredentialId(toCredentialId) else p
+        write { rows ->
+            if (rows.values.none { it.credentialId == fromCredentialId }) null
+            else rows.mapValues { (_, p) -> if (p.credentialId == fromCredentialId) p.copyWithCredentialId(toCredentialId) else p }
         }
         return AppResult.Success(Unit)
     }
@@ -69,13 +83,21 @@ class FakePasskeyRepository : PasskeyRepository {
     override suspend fun deleteAll(): AppResult<Unit> {
         deleteAllCalls++
         failNextDeleteAll?.let { failNextDeleteAll = null; return AppResult.Error(it) }
-        store.value = emptyMap()
+        write { rows -> if (rows.isEmpty()) null else emptyMap() }
         return AppResult.Success(Unit)
     }
 
     override suspend fun touchLastUsed(id: String, now: Long): AppResult<Unit> = AppResult.Success(Unit)
 
     override suspend fun markBackedUp(ids: List<String>, now: Long): AppResult<Unit> = AppResult.Success(Unit)
+
+    /** Applies [change]; a null result means no row changed, so nothing is published, as in Room. */
+    private fun write(change: (Map<String, Passkey>) -> Map<String, Passkey>?) {
+        store.update { current ->
+            val next = change(current.byId) ?: return@update current
+            Rows(current.version + 1, next)
+        }
+    }
 
     private fun Passkey.copyWithId(newId: String) = Passkey(
         newId, credentialId, rpId, rpName, userName, userDisplayName, userHandle, webauthnCredentialId,

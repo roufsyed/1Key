@@ -80,6 +80,20 @@ class PasskeyListViewModelTest {
         subscriber.cancel()
     }
 
+    @Test fun moving_a_passkey_to_another_entry_updates_the_row() = runTest(dispatcher) {
+        passkeys.save(passkey("a", "c1", "github.com"))
+        val vm = vm()
+        val subscriber = launch { vm.listState.collect {} }
+        advanceUntilIdle()
+        assertEquals(listOf("c1"), (vm.listState.value as ListState.Loaded).passkeys.map { it.credentialId })
+        passkeys.reassignCredential("c1", "c2")
+        advanceUntilIdle()
+        // A tap on the row opens the entry named by credentialId, so after the
+        // move it must open c2, not the entry the passkey left.
+        assertEquals(listOf("c2"), (vm.listState.value as ListState.Loaded).passkeys.map { it.credentialId })
+        subscriber.cancel()
+    }
+
     @Test fun deleting_from_the_tab_removes_only_that_passkey() = runTest(dispatcher) {
         passkeys.save(passkey("a", "c1", "github.com", userName = "amy"))
         passkeys.save(passkey("b", "c1", "github.com", userName = "bob"))
