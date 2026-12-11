@@ -581,11 +581,13 @@ class TaggedCredentialListViewModelTest {
     private class FakeAppPreferencesRepository : AppPreferencesRepository {
         val sortOrder = MutableStateFlow(CredentialSortOrder.NEWEST_FIRST)
         val recycleBinEnabled = MutableStateFlow(true)
+        val recycleBinRetention = MutableStateFlow(RecycleBinRetention.DAYS_30)
         val hideTopBarOnScroll = MutableStateFlow(true)
 
         override fun getCredentialSortOrder(): Flow<CredentialSortOrder> = sortOrder
         override suspend fun setCredentialSortOrder(order: CredentialSortOrder) { sortOrder.value = order }
         override fun isRecycleBinEnabled(): Flow<Boolean> = recycleBinEnabled
+        override fun getRecycleBinRetention(): Flow<RecycleBinRetention> = recycleBinRetention
         override fun isHideTopBarOnScroll(): Flow<Boolean> = hideTopBarOnScroll
 
         override suspend fun setRecycleBinEnabled(enabled: Boolean) = error("unused")
@@ -614,7 +616,6 @@ class TaggedCredentialListViewModelTest {
         override suspend fun setShowFavourites(show: Boolean) = error("unused")
         override fun isShowPasskeys(): Flow<Boolean> = error("unused")
         override suspend fun setShowPasskeys(show: Boolean) = error("unused")
-        override fun getRecycleBinRetention(): Flow<RecycleBinRetention> = error("unused")
         override suspend fun setRecycleBinRetention(retention: RecycleBinRetention) = error("unused")
         override fun isRestoreLastScreenOnUnlock(): Flow<Boolean> = error("unused")
         override suspend fun setRestoreLastScreenOnUnlock(enabled: Boolean) = error("unused")

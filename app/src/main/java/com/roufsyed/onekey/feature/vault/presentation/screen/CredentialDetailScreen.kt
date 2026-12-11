@@ -67,6 +67,7 @@ import com.roufsyed.onekey.core.domain.model.Tag
 import com.roufsyed.onekey.core.presentation.lockaware.LockAwareDialog
 import com.roufsyed.onekey.feature.vault.presentation.screen.passkey.PasskeysSection
 import com.roufsyed.onekey.core.domain.model.PasskeySummary
+import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import com.roufsyed.onekey.core.presentation.lockaware.LockAwareDropdownMenu
 import com.roufsyed.onekey.core.presentation.lockaware.LockAwareModalBottomSheet
 import com.roufsyed.onekey.core.presentation.lockaware.LockAwareOutlinedTextField
@@ -193,6 +194,7 @@ fun CredentialDetailScreen(
                 )
             } else {
                 val binEnabled by viewModel.isRecycleBinEnabled.collectAsStateWithLifecycle()
+                val binRetention by viewModel.recycleBinRetention.collectAsStateWithLifecycle()
                 val clipboardCountdown by viewModel.clipboardCountdown.collectAsStateWithLifecycle()
                 CredentialViewContent(
                     credential = state.credential,
@@ -200,6 +202,7 @@ fun CredentialDetailScreen(
                     history = history,
                     passkeys = passkeys,
                     binEnabled = binEnabled,
+                    binRetention = binRetention,
                     isInRecycleBin = state.credential.deletedAt != null,
                     clipboardCountdown = clipboardCountdown,
                     isNotesMarkdownEnabled = isNotesMarkdownEnabled,
@@ -252,6 +255,7 @@ private fun CredentialViewContent(
     history: List<CredentialHistoryEntry>,
     passkeys: List<PasskeySummary>,
     binEnabled: Boolean,
+    binRetention: RecycleBinRetention,
     isInRecycleBin: Boolean,
     clipboardCountdown: Int?,
     isNotesMarkdownEnabled: Boolean,
@@ -546,6 +550,7 @@ private fun CredentialViewContent(
         BulkDeleteDialog(
             count = 1,
             binEnabled = binEnabled,
+            retention = binRetention,
             onMoveToBin = { showDeleteDialog = false; onDelete() },
             onDeleteNow = { showDeleteDialog = false; onDeleteNow() },
             onCancel = { showDeleteDialog = false },

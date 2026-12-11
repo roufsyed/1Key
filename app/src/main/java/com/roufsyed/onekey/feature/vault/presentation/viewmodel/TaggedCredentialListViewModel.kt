@@ -11,6 +11,7 @@ import com.roufsyed.onekey.core.di.DefaultDispatcher
 import com.roufsyed.onekey.core.di.SnapshotStateFlow
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
+import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import com.roufsyed.onekey.core.domain.usecase.DeleteCredentialUseCase
@@ -113,6 +114,10 @@ class TaggedCredentialListViewModel @Inject constructor(
 
     val isRecycleBinEnabled: StateFlow<Boolean> = appPrefs.isRecycleBinEnabled()
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    /** The bin's retention setting, so the delete dialog promises only the window the bin keeps. */
+    val recycleBinRetention: StateFlow<RecycleBinRetention> = appPrefs.getRecycleBinRetention()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, RecycleBinRetention.DAYS_30)
 
     val sortOrder: StateFlow<CredentialSortOrder> = appPrefs.getCredentialSortOrder()
         .stateIn(viewModelScope, SharingStarted.Eagerly, CredentialSortOrder.NEWEST_FIRST)

@@ -70,6 +70,7 @@ fun TaggedCredentialListScreen(
     val selectedAreAllFavourite by viewModel.selectedAreAllFavourite.collectAsStateWithLifecycle()
     val sortOrder by viewModel.sortOrder.collectAsStateWithLifecycle()
     val binEnabled by viewModel.isRecycleBinEnabled.collectAsStateWithLifecycle()
+    val binRetention by viewModel.recycleBinRetention.collectAsStateWithLifecycle()
     val letterIndex by viewModel.letterIndex.collectAsStateWithLifecycle()
     val hideTopBarOnScroll by viewModel.hideTopBarOnScroll.collectAsStateWithLifecycle()
     val isBypassed = listState is CredentialListState.Bypassed
@@ -445,6 +446,7 @@ fun TaggedCredentialListScreen(
         BulkDeleteDialog(
             count = selectedIds.size,
             binEnabled = binEnabled,
+            retention = binRetention,
             onMoveToBin = {
                 showDeleteDialog = false
                 viewModel.deleteSelected()
