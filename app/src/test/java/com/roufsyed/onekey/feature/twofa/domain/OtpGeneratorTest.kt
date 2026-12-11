@@ -99,6 +99,16 @@ class OtpGeneratorTest {
         assertEquals(6, out.code.length)
     }
 
+    /** Keys can be stored as typed (`VaultImporterImpl` only trims a plain secret); the generator cleans them itself. */
+    @Test fun a_key_written_loosely_gives_the_rfc_codes() {
+        val loose = "gezd gnbv-gy3t qojq\tgezd gnbv gy3t qojq===="
+        val expected = listOf("755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489")
+        expected.forEachIndexed { counter, code ->
+            val params = OtpParams(type = OtpType.HOTP, secret = loose, counter = counter.toLong())
+            assertEquals("counter $counter", code, gen.generate(params).code)
+        }
+    }
+
     @Test fun period_drives_remaining_seconds() {
         val params = OtpParams(type = OtpType.TOTP, secret = SHA1_SECRET_B32, period = 60L)
         // 0ms past the start of a 60s window -> 60s remaining.

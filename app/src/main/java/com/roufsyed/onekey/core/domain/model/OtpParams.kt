@@ -48,11 +48,25 @@ data class OtpParams(
         const val DEFAULT_DIGITS = 6
         const val DEFAULT_PERIOD_SECONDS = 30L
 
+        /** The RFC 4648 base32 alphabet a [secret] is written in. */
+        const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
         /**
          * Convenience builder for the universal default: TOTP + SHA-1 + 6 digits + 30s.
          * Used when a legacy code path or import has only the raw secret and no params.
          */
         fun defaultTotp(secret: String): OtpParams =
             OtpParams(type = OtpType.TOTP, secret = secret)
+
+        /**
+         * [secret] as the code generator reads it: upper case, trailing `=`
+         * padding dropped, and every character outside [BASE32_ALPHABET]
+         * removed, such as spaces and dashes. Stored secrets are not always
+         * clean (the generic importer only trims a plain secret), so two keys
+         * are the same key when their canonical forms are equal. Empty when
+         * nothing usable is left.
+         */
+        fun canonicalSecret(secret: String): String =
+            secret.uppercase().trimEnd('=').filter { it in BASE32_ALPHABET }
     }
 }

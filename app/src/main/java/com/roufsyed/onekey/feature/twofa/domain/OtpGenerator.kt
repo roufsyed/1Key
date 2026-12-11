@@ -85,12 +85,12 @@ class OtpGenerator @Inject constructor() {
     }
 
     private fun base32Decode(input: String): ByteArray {
-        val clean = input.uppercase().trimEnd(BASE32_PADDING).filter { it in BASE32_ALPHABET }
+        val clean = OtpParams.canonicalSecret(input)
         var bits = 0
         var buffer = 0
         val output = mutableListOf<Byte>()
         for (ch in clean) {
-            buffer = (buffer shl 5) or BASE32_ALPHABET.indexOf(ch)
+            buffer = (buffer shl 5) or OtpParams.BASE32_ALPHABET.indexOf(ch)
             bits += 5
             if (bits >= 8) {
                 bits -= 8
@@ -102,8 +102,6 @@ class OtpGenerator @Inject constructor() {
 
     private companion object {
         const val MILLIS_PER_SECOND = 1000L
-        const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-        const val BASE32_PADDING = '='
     }
 }
 
