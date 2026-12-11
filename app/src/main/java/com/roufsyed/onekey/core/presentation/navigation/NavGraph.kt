@@ -156,6 +156,29 @@ fun OneKeyNavGraph(
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
 
+    // Messages from work that can finish while the vault is locked, such as
+    // combining two entries. They wait in AppMessageCenter and show only while
+    // the vault is unlocked and the Lock screen is gone: it stays up for its
+    // unlock animation, and when another 1Key screen, such as autofill, did
+    // the unlock. deliverMessages follows the lock itself, in the background
+    // too; a lock takes the message on screen down and keeps it queued, so no
+    // title shows over the Lock screen or waits on screen while locked.
+    // Other snackbars, such as the delete toast above, are left as they are.
+    val messagesCanShow = currentRoute != null &&
+        currentRoute != Screen.Lock.route &&
+        currentRoute != Screen.Onboarding.route
+    LaunchedEffect(messagesCanShow) {
+        if (messagesCanShow) {
+            appViewModel.deliverMessages { display ->
+                snackbarHostState.showSnackbar(
+                    message = display.text,
+                    withDismissAction = display.long,
+                    duration = if (display.long) SnackbarDuration.Long else SnackbarDuration.Short,
+                )
+            }
+        }
+    }
+
     // Navigate to Lock whenever the vault locks mid-session.
     // Skip if already on Lock or Onboarding to avoid redundant navigation.
     // When "restore last screen" is enabled we just push Lock on top of the existing

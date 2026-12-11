@@ -3,10 +3,15 @@ package com.roufsyed.onekey.core.presentation.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
+import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
+import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import com.roufsyed.onekey.core.domain.usecase.PurgeExpiredRecycleBinUseCase
 import com.roufsyed.onekey.core.domain.usecase.RestoreFromRecycleBinUseCase
 import com.roufsyed.onekey.core.presentation.animation.UnlockTransitionPhase
+import com.roufsyed.onekey.core.presentation.message.AppMessageCenter
+import com.roufsyed.onekey.core.presentation.message.AppMessageDisplay
+import com.roufsyed.onekey.core.presentation.message.appMessageDisplay
 import com.roufsyed.onekey.feature.sync.domain.SyncEngine
 import com.roufsyed.onekey.feature.sync.domain.SyncState
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -25,6 +30,8 @@ class AppViewModel @Inject constructor(
     private val purgeExpiredRecycleBin: PurgeExpiredRecycleBinUseCase,
     private val restoreFromRecycleBin: RestoreFromRecycleBinUseCase,
     private val syncEngine: SyncEngine,
+    private val messageCenter: AppMessageCenter,
+    private val credentialRepository: CredentialRepository,
 ) : ViewModel() {
 
     val isUnlocked: StateFlow<Boolean> = authRepository.isUnlocked()
@@ -70,6 +77,19 @@ class AppViewModel @Inject constructor(
     }
 
     fun dismissSyncChip() = syncEngine.dismissChip()
+
+    /**
+     * Shows the queued [AppMessageCenter] messages through [show] while the
+     * vault is unlocked, until cancelled. The lock is read from [isUnlocked],
+     * which follows it in the background too, unlike a screen's lifecycle-bound
+     * copy, so a lock there also takes the message on screen down; it stays
+     * queued for after unlock. Each text is built when it is shown, reading the
+     * one title it needs.
+     */
+    suspend fun deliverMessages(show: suspend (AppMessageDisplay) -> Unit) =
+        messageCenter.deliverWhileUnlocked(isUnlocked) { message ->
+            show(appMessageDisplay(message) { id -> (credentialRepository.getCredential(id) as? AppResult.Success)?.data?.title })
+        }
 
     fun beginUnlockMorph() {
         if (_unlockPhase.value !is UnlockTransitionPhase.Idle) return
