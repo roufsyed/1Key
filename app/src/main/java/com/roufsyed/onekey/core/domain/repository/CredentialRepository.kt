@@ -1,8 +1,11 @@
 package com.roufsyed.onekey.core.domain.repository
 
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
+import com.roufsyed.onekey.core.domain.model.EditableCredential
+import com.roufsyed.onekey.core.domain.model.EntryRevision
 import kotlinx.coroutines.flow.Flow
 
 interface CredentialRepository {
@@ -11,6 +14,24 @@ interface CredentialRepository {
     fun observeCredentialIncludingDeleted(id: String): Flow<Credential?>
     suspend fun getCredential(id: String): AppResult<Credential>
     suspend fun saveCredential(credential: Credential): AppResult<Unit>
+
+    /**
+     * Reads an active entry for a read-modify-write, with the revision that
+     * [saveIfUnchanged] checks. An error with [NoSuchElementException] when
+     * the entry is missing or in the recycle bin.
+     */
+    suspend fun getForUpdate(id: String): AppResult<EditableCredential>
+
+    /**
+     * Saves [credential] only if its stored row is still exactly the row that
+     * [revision] was read from; the check and the write share one
+     * transaction. Any write in between, including a favourite toggle, a move
+     * to the recycle bin or a delete, gives [ConditionalSaveResult.CHANGED]
+     * and writes nothing. Use it instead of [saveCredential] whenever the
+     * values being saved were read earlier and another writer could have
+     * changed the entry since.
+     */
+    suspend fun saveIfUnchanged(credential: Credential, revision: EntryRevision): AppResult<ConditionalSaveResult>
     /** Soft-deletes - moves the credential to the recycle bin. */
     suspend fun deleteCredential(id: String): AppResult<Unit>
     /** Permanently removes the credential, bypassing the recycle bin. */

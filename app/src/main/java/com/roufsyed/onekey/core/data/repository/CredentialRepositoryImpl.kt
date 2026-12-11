@@ -20,7 +20,11 @@ import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -81,6 +85,30 @@ class CredentialRepositoryImpl @Inject constructor(
 
     override suspend fun saveCredential(credential: Credential): AppResult<Unit> = runCatchingResult {
         dao.upsert(credential.toEntity())
+    }
+
+    override suspend fun getForUpdate(id: String): AppResult<EditableCredential> = runCatchingResult {
+        val row = dao.getById(id) ?: throw NoSuchElementException("Credential $id not found")
+        EditableCredential(decryptor.decrypt(row), StoredRowRevision(row))
+    }
+
+    override suspend fun saveIfUnchanged(
+        credential: Credential,
+        revision: EntryRevision,
+    ): AppResult<ConditionalSaveResult> = runCatchingResult {
+        val expected = requireNotNull((revision as? StoredRowRevision)?.row) {
+            "The revision was not read by this repository"
+        }
+        require(credential.id == expected.id) { "The revision belongs to another entry" }
+        // Encrypt first: it needs the vault key, so a locked vault fails here
+        // with nothing written, and the transaction stays short.
+        val entity = credential.toEntity()
+        // Once the transaction starts it runs to the end, so the result the
+        // caller gets is the one that was committed. A cancelled caller could
+        // otherwise be resumed with a cancellation after the commit.
+        currentCoroutineContext().ensureActive()
+        val written = withContext(NonCancellable) { dao.replaceIfUnchanged(expected, entity) }
+        if (written) ConditionalSaveResult.SAVED else ConditionalSaveResult.CHANGED
     }
 
     override suspend fun deleteCredential(id: String): AppResult<Unit> = runCatchingResult {
@@ -327,4 +355,7 @@ class CredentialRepositoryImpl @Inject constructor(
             cipherVersion = 2,
         )
     }
+
+    /** The raw row exactly as [getForUpdate] read it; outside this class it is only an opaque [EntryRevision]. */
+    private class StoredRowRevision(val row: CredentialEntity) : EntryRevision
 }

@@ -1,8 +1,11 @@
 package com.roufsyed.onekey.core.domain.usecase
 
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
+import com.roufsyed.onekey.core.domain.model.EditableCredential
+import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.OtpType
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import kotlinx.coroutines.flow.Flow
@@ -17,6 +20,12 @@ import java.util.UUID
  * `deletedAt`, purge removes the row, and [getCredential] sees active rows only,
  * as the production DAO's `getById` does. Observe methods return a static
  * snapshot of the rows at the moment they are called.
+ *
+ * [saveIfUnchanged] keeps the production contract: it writes only while the
+ * stored row is still the exact one [getForUpdate] returned. Every write here
+ * stores a new instance, so instance identity stands in for the production
+ * byte-for-byte row comparison. [onReadForUpdate] lets a test change the
+ * entry between that read and the conditional save.
  */
 @Suppress("DEPRECATION")
 class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : CredentialRepository {
@@ -25,6 +34,9 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
     val saved = mutableListOf<Credential>()
     val importedBatches = mutableListOf<List<Credential>>()
     val purged = mutableListOf<String>()
+
+    /** Runs after [getForUpdate] has read the row and before it returns. */
+    var onReadForUpdate: (suspend (id: String) -> Unit)? = null
 
     init {
         initial.forEach { rows[it.id] = it }
@@ -53,6 +65,27 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
     override suspend fun getCredential(id: String): AppResult<Credential> =
         rows[id]?.takeIf { it.deletedAt == null }?.let { AppResult.Success(it) }
             ?: AppResult.Error(NoSuchElementException(id))
+
+    override suspend fun getForUpdate(id: String): AppResult<EditableCredential> {
+        val row = rows[id]?.takeIf { it.deletedAt == null }
+            ?: return AppResult.Error(NoSuchElementException(id))
+        val editable = EditableCredential(row, StoredInstance(row))
+        onReadForUpdate?.invoke(id)
+        return AppResult.Success(editable)
+    }
+
+    /** Successful writes are recorded in [saved], like [saveCredential]. */
+    override suspend fun saveIfUnchanged(
+        credential: Credential,
+        revision: EntryRevision,
+    ): AppResult<ConditionalSaveResult> {
+        val expected = (revision as StoredInstance).row
+        require(credential.id == expected.id) { "The revision belongs to another entry" }
+        if (rows[expected.id] !== expected) return AppResult.Success(ConditionalSaveResult.CHANGED)
+        rows[credential.id] = credential
+        saved += credential
+        return AppResult.Success(ConditionalSaveResult.SAVED)
+    }
 
     override suspend fun deleteCredential(id: String): AppResult<Unit> {
         rows[id]?.let { rows[id] = it.copy(deletedAt = System.currentTimeMillis()) }
@@ -115,4 +148,6 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
 
     private fun withId(credential: Credential): Credential =
         if (credential.id.isBlank()) credential.copy(id = UUID.randomUUID().toString()) else credential
+
+    private class StoredInstance(val row: Credential) : EntryRevision
 }

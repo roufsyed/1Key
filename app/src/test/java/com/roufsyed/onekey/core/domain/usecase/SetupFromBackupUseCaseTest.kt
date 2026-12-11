@@ -3,6 +3,9 @@ package com.roufsyed.onekey.core.domain.usecase
 import com.roufsyed.onekey.core.domain.repository.FakePasskeyRepository
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
+import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
+import com.roufsyed.onekey.core.domain.model.EditableCredential
+import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
@@ -181,6 +184,8 @@ private class NoopFakeCreds : CredentialRepository {
     override fun observeCredential(id: String): Flow<Credential?> = flowOf(null)
     override fun observeCredentialIncludingDeleted(id: String): Flow<Credential?> = flowOf(null)
     override suspend fun getCredential(id: String): AppResult<Credential> = unused()
+    override suspend fun getForUpdate(id: String): AppResult<EditableCredential> = unused()
+    override suspend fun saveIfUnchanged(credential: Credential, revision: EntryRevision): AppResult<ConditionalSaveResult> = unused()
     override suspend fun saveCredential(credential: Credential): AppResult<Unit> = unused()
     override suspend fun deleteCredential(id: String): AppResult<Unit> = unused()
     override suspend fun hardDeleteCredential(id: String): AppResult<Unit> = unused()

@@ -3,6 +3,9 @@ package com.roufsyed.onekey.feature.autofill.domain
 import android.app.Application
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
+import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
+import com.roufsyed.onekey.core.domain.model.EditableCredential
+import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import kotlinx.coroutines.flow.Flow
@@ -129,6 +132,8 @@ class PackageMatcherTest {
         override fun observeCredential(id: String): Flow<Credential?> = error("unused")
         override fun observeCredentialIncludingDeleted(id: String): Flow<Credential?> = error("unused")
         override suspend fun getCredential(id: String): AppResult<Credential> = error("unused")
+        override suspend fun getForUpdate(id: String): AppResult<EditableCredential> = error("unused")
+        override suspend fun saveIfUnchanged(credential: Credential, revision: EntryRevision): AppResult<ConditionalSaveResult> = error("unused")
         override suspend fun saveCredential(credential: Credential): AppResult<Unit> = error("unused")
         override suspend fun deleteCredential(id: String): AppResult<Unit> = error("unused")
         override suspend fun hardDeleteCredential(id: String): AppResult<Unit> = error("unused")

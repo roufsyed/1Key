@@ -314,26 +314,24 @@ class AutofillUnlockActivity : FragmentActivity() {
         id: String,
         saveUrl: Boolean = false,
     ) {
-        when (val r = credentialRepository.getCredential(id)) {
+        when (val r = credentialRepository.getForUpdate(id)) {
             is AppResult.Success -> {
-                val credential = r.data
+                val credential = r.data.credential
                 // When the user ticked the "save URL" checkbox in the
                 // cross-host pane (gated by the autofill_save_url_on_cross_host
                 // pref), persist the form's host as the credential URL before
-                // delivering the dataset. The dataset itself uses the in-memory
+                // delivering the dataset. The write is conditional: it goes
+                // through only while the entry is still exactly the row read
+                // above, so it can never put back an older copy over a change
+                // made in between. The dataset itself uses the in-memory
                 // credential value so the fill happens regardless of save
-                // success; we log the save failure and continue. Save failures
-                // here are silent because the user already chose to fill -
-                // surfacing a save error mid-Dataset-delivery would confuse
-                // the OS autofill flow.
+                // success. A failed or refused save is ignored because the
+                // user already chose to fill - surfacing a save error
+                // mid-Dataset-delivery would confuse the OS autofill flow.
                 if (saveUrl) {
                     parsed.webDomain?.let { host ->
                         val newUrl = if (host.contains("://")) host else "https://$host"
-                        runCatching {
-                            credentialRepository.saveCredential(
-                                credential.copy(url = newUrl)
-                            )
-                        }
+                        credentialRepository.saveIfUnchanged(credential.copy(url = newUrl), r.data.revision)
                     }
                 }
                 deliverDataset(parsed, credential)

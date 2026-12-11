@@ -107,6 +107,60 @@ data class CredentialEntity(
     override fun hashCode(): Int = id.hashCode()
 }
 
+/**
+ * True when [other] holds exactly the same stored value in every column, byte
+ * arrays and custom fields included. [CredentialEntity.equals] compares only
+ * `id` and `updatedAt`, which misses writes that keep `updated_at` (favourite,
+ * accessed-at, a move to the recycle bin, the cipher migrator), so a
+ * conditional write must use this instead. Every encrypted save draws fresh
+ * IVs, so any re-save shows up here even when the plaintext is unchanged.
+ *
+ * Keep it in step with the columns: CredentialEntitySameStoredContentTest
+ * fails when a property is added without being compared here.
+ */
+fun CredentialEntity.sameStoredContent(other: CredentialEntity): Boolean =
+    id == other.id &&
+        title == other.title &&
+        titleEncrypted contentEquals other.titleEncrypted &&
+        ivTitle contentEquals other.ivTitle &&
+        usernameEncrypted contentEquals other.usernameEncrypted &&
+        passwordEncrypted contentEquals other.passwordEncrypted &&
+        url == other.url &&
+        urlEncrypted contentEquals other.urlEncrypted &&
+        ivUrl contentEquals other.ivUrl &&
+        notesEncrypted contentEquals other.notesEncrypted &&
+        totpSecretEncrypted contentEquals other.totpSecretEncrypted &&
+        tags == other.tags &&
+        customFields.size == other.customFields.size &&
+        customFields.indices.all { customFields[it].sameStoredContent(other.customFields[it]) } &&
+        createdAt == other.createdAt &&
+        updatedAt == other.updatedAt &&
+        accessedAt == other.accessedAt &&
+        importedAt == other.importedAt &&
+        ivUsername contentEquals other.ivUsername &&
+        ivPassword contentEquals other.ivPassword &&
+        ivNotes contentEquals other.ivNotes &&
+        ivTotp contentEquals other.ivTotp &&
+        isFavorite == other.isFavorite &&
+        type == other.type &&
+        deletedAt == other.deletedAt &&
+        otpType == other.otpType &&
+        totpAlgorithm == other.totpAlgorithm &&
+        totpDigits == other.totpDigits &&
+        totpPeriod == other.totpPeriod &&
+        hotpCounter == other.hotpCounter &&
+        cipherVersion == other.cipherVersion &&
+        cardTheme == other.cardTheme
+
+/** Every property compared; [CustomFieldEntity.equals] skips the key and the sensitive flag. */
+fun CustomFieldEntity.sameStoredContent(other: CustomFieldEntity): Boolean =
+    key == other.key &&
+        keyEncrypted contentEquals other.keyEncrypted &&
+        keyIv contentEquals other.keyIv &&
+        valueEncrypted contentEquals other.valueEncrypted &&
+        iv contentEquals other.iv &&
+        isSensitive == other.isSensitive
+
 data class CustomFieldEntity(
     // key stored plaintext pre-v4; encrypted going forward. Legacy field kept for JSON compat.
     val key: String = "",

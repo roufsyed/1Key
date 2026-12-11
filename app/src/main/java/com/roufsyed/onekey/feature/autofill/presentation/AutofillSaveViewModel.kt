@@ -5,6 +5,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import com.roufsyed.onekey.feature.autofill.domain.AutofillCaptureBuffer
@@ -112,25 +113,7 @@ class AutofillSaveViewModel @Inject constructor(
                 is AppResult.Success -> r.data
                 is AppResult.Error -> emptyList()
             }
-            val needleUser = payload.username?.trim().orEmpty()
-            val needleHost = payload.webDomain?.lowercase()
-            val needlePkg = payload.packageName.lowercase()
-            val match = all.firstOrNull { c ->
-                val sameUser = needleUser.isNotEmpty() && c.username.equals(needleUser, ignoreCase = true)
-                if (!sameUser) return@firstOrNull false
-                if (needleHost != null) {
-                    val credHost = runCatching {
-                        val raw = c.url.trim()
-                        if (raw.isEmpty()) null
-                        else android.net.Uri.parse(if (raw.contains("://")) raw else "https://$raw").host?.lowercase()
-                    }.getOrNull()
-                    credHost == needleHost
-                } else {
-                    // Native-app capture: match on packageName encoded in url.
-                    c.url.equals("androidapp://$needlePkg", ignoreCase = true)
-                }
-            }
-            _matchedExisting.value = match
+            _matchedExisting.value = all.firstOrNull { payload.isSameLoginAs(it) }
         }
     }
 
@@ -157,32 +140,85 @@ class AutofillSaveViewModel @Inject constructor(
 
         viewModelScope.launch {
             val existing = if (updateInPlace) _matchedExisting.value else null
-            val toSave: Credential = if (existing != null) {
-                existing.copy(
-                    username = username.ifEmpty { existing.username },
-                    password = password,
-                    updatedAt = now,
-                )
-            } else {
-                Credential(
-                    id = "",
-                    title = title,
-                    username = username,
-                    password = password,
-                    url = url,
-                    notes = "",
-                    otpParams = null,
-                    tags = emptyList(),
-                    customFields = emptyList(),
-                    createdAt = now,
-                    updatedAt = now,
-                )
+            if (existing != null) {
+                _outcome.value = updateExisting(existing.id, payload, username, password)
+                return@launch
             }
+            val toSave = Credential(
+                id = "",
+                title = title,
+                username = username,
+                password = password,
+                url = url,
+                notes = "",
+                otpParams = null,
+                tags = emptyList(),
+                customFields = emptyList(),
+                createdAt = now,
+                updatedAt = now,
+            )
             when (val result = credentialRepository.saveCredential(toSave)) {
                 is AppResult.Success -> _outcome.value = SaveOutcome.Saved
                 is AppResult.Error -> _outcome.value =
                     SaveOutcome.Failed(result.message ?: "Could not save")
             }
+        }
+    }
+
+    /**
+     * The match was read when the sheet opened, possibly minutes ago, and the
+     * entry may have been edited, combined or deleted since. Writing that old
+     * copy back would undo those changes, so the entry is read again now, the
+     * captured sign-in is applied to the fresh copy, and the save goes
+     * through only if nothing changed between this read and the write. An
+     * entry edited to another website or username in the meantime is no
+     * longer the login the password was typed for, so it is refused too.
+     */
+    private suspend fun updateExisting(
+        id: String,
+        capture: PendingCapture,
+        username: String,
+        password: String,
+    ): SaveOutcome {
+        val editable = when (val read = credentialRepository.getForUpdate(id)) {
+            is AppResult.Success -> read.data
+            is AppResult.Error -> return if (read.exception is NoSuchElementException) {
+                SaveOutcome.Failed(ENTRY_CHANGED)
+            } else {
+                SaveOutcome.Failed(read.message ?: "Could not save")
+            }
+        }
+        val fresh = editable.credential
+        if (!capture.isSameLoginAs(fresh)) return SaveOutcome.Failed(ENTRY_CHANGED)
+        val updated = fresh.copy(username = username.ifEmpty { fresh.username }, password = password)
+        return when (val result = credentialRepository.saveIfUnchanged(updated, editable.revision)) {
+            is AppResult.Success -> when (result.data) {
+                ConditionalSaveResult.SAVED -> SaveOutcome.Saved
+                ConditionalSaveResult.CHANGED -> SaveOutcome.Failed(ENTRY_CHANGED)
+            }
+            is AppResult.Error -> SaveOutcome.Failed(result.message ?: "Could not save")
+        }
+    }
+
+    /**
+     * True when [c] is the login this capture was typed for: the same username,
+     * ignoring case, on the same website host, or on the same app for a capture
+     * from a native app.
+     */
+    private fun PendingCapture.isSameLoginAs(c: Credential): Boolean {
+        val needleUser = username?.trim().orEmpty()
+        if (needleUser.isEmpty() || !c.username.equals(needleUser, ignoreCase = true)) return false
+        val needleHost = webDomain?.lowercase()
+        return if (needleHost != null) {
+            val credHost = runCatching {
+                val raw = c.url.trim()
+                if (raw.isEmpty()) null
+                else android.net.Uri.parse(if (raw.contains("://")) raw else "https://$raw").host?.lowercase()
+            }.getOrNull()
+            credHost == needleHost
+        } else {
+            // Native-app capture: match on packageName encoded in url.
+            c.url.equals("androidapp://${packageName.lowercase()}", ignoreCase = true)
         }
     }
 
@@ -204,7 +240,8 @@ class AutofillSaveViewModel @Inject constructor(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val HYDRATED_TOKEN = "autofill_save_hydrated"
+        const val ENTRY_CHANGED = "This entry changed. Nothing was saved."
     }
 }

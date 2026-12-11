@@ -10,6 +10,9 @@ import androidx.datastore.preferences.core.Preferences
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
 import com.roufsyed.onekey.core.domain.model.Credential
+import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
+import com.roufsyed.onekey.core.domain.model.EditableCredential
+import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
 import com.roufsyed.onekey.core.domain.model.InactivityLockTimeout
 import com.roufsyed.onekey.core.domain.model.MasterPasswordInterval
@@ -691,6 +694,8 @@ class AuthViewModelSecretKeyTest {
         override fun observeCredential(id: String): Flow<Credential?> = flowOf(null)
         override fun observeCredentialIncludingDeleted(id: String): Flow<Credential?> = flowOf(null)
         override suspend fun getCredential(id: String): AppResult<Credential> = error("unused")
+        override suspend fun getForUpdate(id: String): AppResult<EditableCredential> = error("unused")
+        override suspend fun saveIfUnchanged(credential: Credential, revision: EntryRevision): AppResult<ConditionalSaveResult> = error("unused")
         override suspend fun saveCredential(credential: Credential): AppResult<Unit> = error("unused")
         override suspend fun deleteCredential(id: String): AppResult<Unit> = error("unused")
         override suspend fun hardDeleteCredential(id: String): AppResult<Unit> = error("unused")

@@ -4,6 +4,7 @@ import androidx.room.*
 import androidx.sqlite.db.SupportSQLiteQuery
 import com.roufsyed.onekey.core.data.local.entity.CredentialEntity
 import com.roufsyed.onekey.core.data.local.entity.NotesRow
+import com.roufsyed.onekey.core.data.local.entity.sameStoredContent
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -150,6 +151,21 @@ interface CredentialDao {
 
     @Query("SELECT hotp_counter FROM credentials WHERE id = :id AND deleted_at IS NULL")
     suspend fun getHotpCounter(id: String): Long?
+
+    /**
+     * Writes [replacement] only while the active row is still exactly [expected],
+     * the row a read-modify-write started from. The check and the write share
+     * one transaction, so no other write can land between them. Returns false,
+     * writing nothing, when the row changed, went to the recycle bin or was
+     * deleted. Backs CredentialRepository.saveIfUnchanged.
+     */
+    @Transaction
+    suspend fun replaceIfUnchanged(expected: CredentialEntity, replacement: CredentialEntity): Boolean {
+        val current = getById(expected.id) ?: return false
+        if (!current.sameStoredContent(expected)) return false
+        upsert(replacement)
+        return true
+    }
 
     @Query("UPDATE credentials SET hotp_counter = :counter, updated_at = :now WHERE id = :id")
     suspend fun setHotpCounter(id: String, counter: Long, now: Long)
