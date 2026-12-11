@@ -89,6 +89,33 @@ interface PasskeyDao {
     @Query("UPDATE passkeys SET credential_id = :toCredentialId WHERE credential_id = :fromCredentialId")
     suspend fun reassignCredential(fromCredentialId: String, toCredentialId: String)
 
+    /** Ids of the passkeys [credentialId] owns. Plaintext columns, so it works while locked. */
+    @Query("SELECT id FROM passkeys WHERE credential_id = :credentialId")
+    suspend fun idsForCredential(credentialId: String): List<String>
+
+    /**
+     * [reassignCredential] that returns how many passkeys moved, so the
+     * combine commit can check the count against the passkeys it expected.
+     */
+    @Query("UPDATE passkeys SET credential_id = :toCredentialId WHERE credential_id = :fromCredentialId")
+    suspend fun moveAllToCredential(fromCredentialId: String, toCredentialId: String): Int
+
+    /**
+     * Moves passkey [passkeyId] from [fromCredentialId] to [toCredentialId] in
+     * one guarded statement. Returns 1, or 0 with nothing written when the
+     * passkey is gone or no longer belongs to [fromCredentialId], or when
+     * either entry is in the recycle bin or gone. Only the owner column
+     * changes: a passkey's values are bound to its own id, and neither entry's
+     * row is touched.
+     */
+    @Query(
+        """UPDATE passkeys SET credential_id = :toCredentialId
+           WHERE id = :passkeyId AND credential_id = :fromCredentialId
+             AND EXISTS (SELECT 1 FROM credentials WHERE id = :toCredentialId AND deleted_at IS NULL)
+             AND EXISTS (SELECT 1 FROM credentials WHERE id = :fromCredentialId AND deleted_at IS NULL)"""
+    )
+    suspend fun moveOneIfOwnersActive(passkeyId: String, fromCredentialId: String, toCredentialId: String): Int
+
     @Query("DELETE FROM passkeys")
     suspend fun deleteAll()
 

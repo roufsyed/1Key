@@ -262,6 +262,20 @@ class PasskeyRepositoryImplTest {
         override suspend fun reassignCredential(fromCredentialId: String, toCredentialId: String) {
             rows.replaceAll { _, e -> if (e.credentialId == fromCredentialId) e.copy(credentialId = toCredentialId) else e }; bump()
         }
+        override suspend fun idsForCredential(credentialId: String): List<String> =
+            rows.values.filter { it.credentialId == credentialId }.map { it.id }
+        override suspend fun moveAllToCredential(fromCredentialId: String, toCredentialId: String): Int {
+            val moving = rows.values.count { it.credentialId == fromCredentialId }
+            reassignCredential(fromCredentialId, toCredentialId)
+            return moving
+        }
+        override suspend fun moveOneIfOwnersActive(passkeyId: String, fromCredentialId: String, toCredentialId: String): Int {
+            val row = rows[passkeyId] ?: return 0
+            if (row.credentialId != fromCredentialId) return 0
+            if (fromCredentialId in deletedCredentialIds || toCredentialId in deletedCredentialIds) return 0
+            rows[passkeyId] = row.copy(credentialId = toCredentialId); bump()
+            return 1
+        }
         override suspend fun deleteAll() { rows.clear(); bump() }
         override suspend fun touchLastUsed(id: String, now: Long) {
             rows[id]?.let { rows[id] = it.copy(lastUsedAt = now) }; bump()

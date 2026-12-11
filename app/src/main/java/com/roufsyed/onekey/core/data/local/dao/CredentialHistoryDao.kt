@@ -30,6 +30,21 @@ interface CredentialHistoryDao {
     @Query("DELETE FROM credential_history WHERE credential_id = :credentialId")
     suspend fun deleteForCredential(credentialId: String)
 
+    @Query("SELECT COUNT(*) FROM credential_history WHERE credential_id = :credentialId")
+    suspend fun countForCredential(credentialId: String): Int
+
+    /**
+     * Files every history row of [fromCredentialId] under [toCredentialId] and
+     * returns how many moved. Nothing is re-encrypted: a history row's values
+     * are bound to its own id, not to the entry (see CredentialHistoryEncryptor).
+     */
+    @Query("UPDATE credential_history SET credential_id = :toCredentialId WHERE credential_id = :fromCredentialId")
+    suspend fun moveToCredential(fromCredentialId: String, toCredentialId: String): Int
+
+    /** The newest `modified_at` among the history of [credentialIds], or null when they have none. */
+    @Query("SELECT MAX(modified_at) FROM credential_history WHERE credential_id IN (:credentialIds)")
+    suspend fun newestModifiedAt(credentialIds: List<String>): Long?
+
     @Query("DELETE FROM credential_history")
     suspend fun deleteAll()
 

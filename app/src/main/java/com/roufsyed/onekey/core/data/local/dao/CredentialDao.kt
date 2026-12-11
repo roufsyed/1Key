@@ -38,6 +38,26 @@ interface CredentialDao {
     @Query("UPDATE credentials SET deleted_at = :deletedAt WHERE id = :id")
     suspend fun softDeleteById(id: String, deletedAt: Long)
 
+    // The three counting statements below back the combine commit, which runs
+    // plain DAO calls inside one transaction and checks every count: a count
+    // other than the expected one throws and rolls the whole combine back.
+
+    /**
+     * Rewrites the row with [entity]'s id and returns 1, or returns 0 and
+     * writes nothing when no such row exists. Unlike [upsert] it can never
+     * insert, so it cannot bring back an entry that was deleted meanwhile.
+     */
+    @Update
+    suspend fun update(entity: CredentialEntity): Int
+
+    /** Moves an active entry to the recycle bin. Returns 1, or 0 when it was already in the bin or is gone. */
+    @Query("UPDATE credentials SET deleted_at = :deletedAt WHERE id = :id AND deleted_at IS NULL")
+    suspend fun softDeleteIfActive(id: String, deletedAt: Long): Int
+
+    /** [deleteById] that reports the number of rows deleted: 1, or 0 when the entry was already gone. */
+    @Query("DELETE FROM credentials WHERE id = :id")
+    suspend fun deleteByIdCounting(id: String): Int
+
     @Query("UPDATE credentials SET deleted_at = NULL, updated_at = :now WHERE id = :id")
     suspend fun restoreById(id: String, now: Long)
 
