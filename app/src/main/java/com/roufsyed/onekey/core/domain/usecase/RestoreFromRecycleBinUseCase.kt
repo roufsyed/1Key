@@ -76,6 +76,6 @@ class RestoreFromRecycleBinUseCase @Inject constructor(
         /** Shown when [canMerge] is false; the restore dialog then offers only Keep both and Cancel. */
         const val CANNOT_MERGE =
             "These entries have different sign-in details, so they can't be merged here. " +
-                "Restore it as a separate entry."
+                "Restore it as a separate entry, then use Combine."
     }
 }

@@ -1,0 +1,648 @@
+package com.roufsyed.onekey.feature.vault.presentation.combine
+
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import com.roufsyed.onekey.core.data.snapshot.SnapshotCredential
+import com.roufsyed.onekey.core.data.snapshot.SnapshotState
+import com.roufsyed.onekey.core.domain.combine.CombineChoices
+import com.roufsyed.onekey.core.domain.combine.Side
+import com.roufsyed.onekey.core.domain.combine.WebsiteChoice
+import com.roufsyed.onekey.core.domain.combine.WebsiteDecisionKind
+import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.CombineCommit
+import com.roufsyed.onekey.core.domain.model.CombineCommitResult
+import com.roufsyed.onekey.core.domain.model.CombineSource
+import com.roufsyed.onekey.core.domain.model.Credential
+import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
+import com.roufsyed.onekey.core.domain.model.CredentialType
+import com.roufsyed.onekey.core.domain.model.EntryNotActiveException
+import com.roufsyed.onekey.core.domain.model.EntryRevision
+import com.roufsyed.onekey.core.domain.model.OtpParams
+import com.roufsyed.onekey.core.domain.model.OtpType
+import com.roufsyed.onekey.core.domain.model.PasskeyMoveResult
+import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
+import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
+import com.roufsyed.onekey.core.domain.repository.AuthRepository
+import com.roufsyed.onekey.core.domain.repository.CombineRepository
+import com.roufsyed.onekey.core.domain.usecase.CombineEntriesUseCase
+import com.roufsyed.onekey.core.domain.usecase.CombineOutcome
+import com.roufsyed.onekey.core.presentation.message.AppMessage
+import com.roufsyed.onekey.core.presentation.message.AppMessageCenter
+import com.roufsyed.onekey.feature.vault.presentation.picker.EntryPickerState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.lang.reflect.Proxy
+
+/** The combine flow's steps, the lock, reloads after a change, and the commit outliving the screen (plan sections 6.7, 9.1, 9.5). */
+@OptIn(ExperimentalCoroutinesApi::class)
+class CombineViewModelTest {
+
+    private val dispatcher = StandardTestDispatcher()
+    private val repo = FakeCombineRepository()
+    private val prefs = Prefs()
+    private val auth = Auth()
+    private val messages = AppMessageCenter()
+    private val snapshot = MutableStateFlow<SnapshotState>(
+        SnapshotState.Loaded(listOf(row("s", "GitHub"), row("a", "GitHub"), row("n", "GitHub notes", CredentialType.SECURE_NOTE))),
+    )
+    private val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+
+    @Before fun setUp() {
+        Dispatchers.setMain(dispatcher)
+    }
+
+    @After fun tearDown() {
+        appScope.cancel()
+        Dispatchers.resetMain()
+    }
+
+    @Test fun picking_an_entry_shows_the_review_of_both() = runTest(dispatcher) {
+        prefs.retention.value = RecycleBinRetention.ONE_YEAR
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        val review = vm.state.value.review!!
+        assertEquals("a", review.plan!!.absorbed.id)
+        assertNotNull("the passwords differ, so the sign-in is a question", review.plan!!.signInDecision)
+        assertNull(review.resolution!!.result)
+        assertEquals("read when the review is shown", RecycleBinRetention.ONE_YEAR, review.retention)
+    }
+
+    @Test fun the_picker_hides_this_entry_and_types_that_cannot_be_combined() = runTest(dispatcher) {
+        val vm = newViewModel()
+        backgroundScope.launch { vm.picker.collect {} }
+        runCurrent()
+        val all = (vm.picker.value as EntryPickerState.Ready).content.all
+        assertEquals(listOf("a"), all.map { it.id })
+
+        vm.setQuery("git")
+        runCurrent()
+        assertEquals(1, (vm.picker.value as EntryPickerState.Ready).content.hiddenByType)
+    }
+
+    @Test fun back_from_the_review_returns_to_the_picker_with_the_search_kept() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.setQuery("git")
+        vm.pick("a")
+        runCurrent()
+
+        assertTrue(vm.back())
+        assertEquals(CombineStep.Picker, vm.state.value.step)
+        assertEquals("git", vm.state.value.query)
+        assertNull(vm.state.value.review)
+        assertFalse("Back on the picker closes the flow", vm.back())
+    }
+
+    @Test fun combining_writes_once_reports_and_closes() = runTest(dispatcher) {
+        val vm = newViewModel()
+        val closes = closesOf(vm)
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+
+        vm.combine()
+        vm.combine()
+        runCurrent()
+        assertEquals(CombineStep.Committing, vm.state.value.step)
+        assertTrue("Back is ignored while combining", vm.back())
+        assertEquals(CombineStep.Committing, vm.state.value.step)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, repo.commits.size)
+        assertEquals("pw-2", repo.commits.single().result.password)
+        assertEquals(CombineStep.Done, vm.state.value.step)
+        assertNull(vm.state.value.review)
+        assertEquals(1, closes.size)
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.Combined("s"))), messages.pending.value)
+    }
+
+    @Test fun combine_does_nothing_while_a_question_is_open() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.combine()
+        runCurrent()
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertTrue(repo.commits.isEmpty())
+    }
+
+    @Test fun the_commit_finishes_and_reports_after_the_screen_is_gone() = runTest(dispatcher) {
+        val store = ViewModelStore()
+        val vm = newViewModel(store)
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+        vm.combine()
+        runCurrent()
+
+        store.clear()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, repo.commits.size)
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.Combined("s"))), messages.pending.value)
+    }
+
+    @Test fun a_lock_drops_what_was_decrypted_and_keeps_ids_revision_and_choices() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        val revision = vm.state.value.review!!.revision
+
+        auth.unlocked.value = false
+        runCurrent()
+        val locked = vm.state.value.review!!
+        assertNull(locked.plan)
+        assertNull(locked.resolution)
+        assertEquals("a", locked.absorbedId)
+        assertSame(revision, locked.revision)
+        assertEquals(Side.ABSORBED, locked.choices.signIn)
+    }
+
+    @Test fun unlock_with_nothing_changed_keeps_every_choice() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        auth.unlocked.value = false
+        runCurrent()
+
+        auth.unlocked.value = true
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertNotNull(review.plan)
+        assertEquals(Side.ABSORBED, review.choices.signIn)
+        assertNotNull(review.resolution!!.result)
+        assertNull(review.notice)
+        assertTrue(review.cleared.isEmpty())
+    }
+
+    @Test fun unlock_after_a_change_clears_every_choice_and_says_so() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        auth.unlocked.value = false
+        runCurrent()
+
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(notes = "new"))
+        auth.unlocked.value = true
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertEquals(CombineChoices(), review.choices)
+        assertEquals(CombineViewModel.CHANGED_WHILE_LOCKED, review.notice)
+        assertEquals(setOf(ReviewQuestion.SIGN_IN), review.cleared)
+    }
+
+    @Test fun a_change_found_by_the_commit_keeps_the_choices_whose_values_are_unchanged() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseTitle(Side.ABSORBED)
+        vm.chooseSignIn(Side.ABSORBED)
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(notes = "new"))
+        vm.combine()
+        runCurrent()
+
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.Changed)), messages.pending.value)
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        val review = vm.state.value.review!!
+        assertSame(repo.source.revision, review.revision)
+        assertEquals(Side.ABSORBED, review.choices.title)
+        assertEquals(Side.ABSORBED, review.choices.signIn)
+        assertTrue(review.cleared.isEmpty())
+    }
+
+    @Test fun a_changed_password_clears_that_choice_until_it_is_made_again() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseTitle(Side.ABSORBED)
+        vm.chooseSignIn(Side.ABSORBED)
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(password = "pw-3"))
+        vm.combine()
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertEquals(Side.ABSORBED, review.choices.title)
+        assertNull(review.choices.signIn)
+        assertEquals(setOf(ReviewQuestion.SIGN_IN), review.cleared)
+
+        vm.chooseSignIn(Side.SURVIVOR)
+        assertTrue(vm.state.value.review!!.cleared.isEmpty())
+    }
+
+    @Test fun a_changed_website_clears_the_website_answer() = runTest(dispatcher) {
+        repo.source = source(
+            entry("s", "Git", password = "pw", url = "https://github.com"),
+            entry("a", "Git", password = "pw", url = "https://gitlab.com"),
+        )
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        assertEquals(WebsiteDecisionKind.DIFFERENT, vm.state.value.review!!.resolution!!.websiteDecision!!.kind)
+        vm.chooseWebsite(WebsiteChoice.ABSORBED)
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(url = "https://gitlab.org"))
+        vm.combine()
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertNull(review.choices.website)
+        assertEquals(setOf(ReviewQuestion.WEBSITE), review.cleared)
+    }
+
+    @Test fun a_password_moved_to_another_website_needs_its_confirmation() = runTest(dispatcher) {
+        repo.source = source(
+            entry("s", "Git", password = "pw-1", url = "https://github.com"),
+            entry("a", "Git", password = "pw-2", url = "https://gitlab.com"),
+        )
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        vm.chooseWebsite(WebsiteChoice.SURVIVOR)
+        var resolution = vm.state.value.review!!.resolution!!
+        assertEquals(WebsiteDecisionKind.DIFFERENT, resolution.websiteDecision!!.kind)
+        assertEquals("gitlab.com", resolution.siteConsent!!.savedForHost)
+        assertNull(resolution.result)
+
+        vm.confirmSite(true)
+        resolution = vm.state.value.review!!.resolution!!
+        assertTrue(resolution.siteConfirmed)
+        assertEquals("https://github.com", resolution.result!!.url)
+
+        vm.chooseSignIn(Side.SURVIVOR)
+        assertFalse("another sign-in unticks the confirmation", vm.state.value.review!!.resolution!!.siteConfirmed)
+    }
+
+    @Test fun a_website_new_to_the_kept_password_is_a_question_of_its_own() = runTest(dispatcher) {
+        repo.source = source(
+            entry("s", "GitHub", password = "pw-1", url = "https://github.com"),
+            entry("a", "GitHub", password = "pw-2"),
+        )
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        assertTrue(vm.state.value.review!!.resolution!!.websiteWaitsForSignIn)
+
+        vm.chooseSignIn(Side.ABSORBED)
+        var resolution = vm.state.value.review!!.resolution!!
+        assertEquals(WebsiteDecisionKind.NEW_FOR_PASSWORD, resolution.websiteDecision!!.kind)
+        assertNull(resolution.siteConsent)
+        assertNull(resolution.result)
+
+        vm.chooseWebsite(WebsiteChoice.SURVIVOR)
+        resolution = vm.state.value.review!!.resolution!!
+        assertEquals("https://github.com", resolution.result!!.url)
+    }
+
+    @Test fun a_recycle_bin_change_keeps_every_choice_and_shows_the_new_fate() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+
+        prefs.binEnabled.value = false
+        vm.combine()
+        runCurrent()
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.RecycleBinChanged)), messages.pending.value)
+        val review = vm.state.value.review!!
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertFalse(review.plan!!.recycleBinEnabled)
+        assertEquals(Side.ABSORBED, review.choices.signIn)
+        assertTrue(repo.commits.isEmpty())
+    }
+
+    @Test fun a_failed_commit_returns_to_the_review_with_the_choices() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        repo.commitResult = CombineCommitResult.FAILED
+
+        vm.combine()
+        runCurrent()
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertEquals(Side.ABSORBED, vm.state.value.review!!.choices.signIn)
+        assertNotNull(vm.state.value.review!!.plan)
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.Failed)), messages.pending.value)
+    }
+
+    @Test fun a_lock_during_the_commit_reviews_again_after_unlock() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+        vm.combine()
+        runCurrent()
+
+        auth.unlocked.value = false
+        runCurrent()
+        assertNull(vm.state.value.review!!.plan)
+        repo.commitResult = CombineCommitResult.VAULT_LOCKED
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertNull("nothing is read while locked", vm.state.value.review!!.plan)
+
+        auth.unlocked.value = true
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertNotNull(review.plan)
+        assertEquals(Side.ABSORBED, review.choices.signIn)
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.VaultLocked)), messages.pending.value)
+    }
+
+    @Test fun a_change_found_while_locked_clears_the_choices_after_unlock() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+        vm.combine()
+        runCurrent()
+        auth.unlocked.value = false
+        runCurrent()
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(notes = "new"))
+        gate.complete(Unit)
+        runCurrent()
+        auth.unlocked.value = true
+        runCurrent()
+
+        val review = vm.state.value.review!!
+        assertNotNull(review.plan)
+        assertEquals(CombineChoices(), review.choices)
+        assertEquals(setOf(ReviewQuestion.SIGN_IN), review.cleared)
+        assertNull("the app-wide message already says what happened", review.notice)
+    }
+
+    @Test fun a_close_the_screen_has_not_taken_waits_through_a_lock() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        vm.combine()
+        runCurrent()
+        assertEquals(CombineStep.Done, vm.state.value.step)
+
+        // The screen is away, as when 1Key is in the background, and the vault locks before it is back.
+        auth.unlocked.value = false
+        runCurrent()
+        val closes = closesOf(vm)
+        runCurrent()
+        assertTrue("nothing navigates while locked", closes.isEmpty())
+
+        auth.unlocked.value = true
+        runCurrent()
+        assertEquals(1, closes.size)
+    }
+
+    @Test fun a_combine_that_ends_while_locked_closes_after_unlock() = runTest(dispatcher) {
+        val vm = newViewModel()
+        val closes = closesOf(vm)
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+        vm.combine()
+        runCurrent()
+        auth.unlocked.value = false
+        runCurrent()
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(CombineStep.Done, vm.state.value.step)
+        assertTrue(closes.isEmpty())
+
+        auth.unlocked.value = true
+        runCurrent()
+        assertEquals(1, closes.size)
+    }
+
+    @Test fun a_lock_during_the_read_after_a_change_is_not_blamed_for_the_change() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(notes = "new"))
+        repo.loadGate = CompletableDeferred()
+        vm.combine()
+        runCurrent()
+
+        auth.unlocked.value = false
+        runCurrent()
+        repo.loadGate = null
+        auth.unlocked.value = true
+        runCurrent()
+
+        val review = vm.state.value.review!!
+        assertNotNull(review.plan)
+        assertEquals(CombineChoices(), review.choices)
+        assertEquals(setOf(ReviewQuestion.SIGN_IN), review.cleared)
+        assertNull("the change was found before the lock", review.notice)
+    }
+
+    @Test fun the_other_entry_gone_returns_to_the_picker_and_says_so() = runTest(dispatcher) {
+        repo.loadResult = AppResult.Error(EntryNotActiveException("a"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        assertEquals(CombineStep.Picker, vm.state.value.step)
+        assertEquals(CombineViewModel.ABSORBED_GONE, vm.state.value.pickerNotice)
+        assertNull(vm.state.value.review)
+    }
+
+    @Test fun this_entry_gone_closes_the_flow_and_says_why() = runTest(dispatcher) {
+        repo.loadResult = AppResult.Error(EntryNotActiveException("s"))
+        val vm = newViewModel()
+        val closes = closesOf(vm)
+        vm.pick("a")
+        runCurrent()
+        assertEquals(CombineStep.Done, vm.state.value.step)
+        assertEquals(1, closes.size)
+        assertEquals(listOf<AppMessage>(AppMessage.CombineEntryGone), messages.pending.value)
+    }
+
+    @Test fun entries_that_cannot_be_read_show_the_error_and_back_returns_to_the_picker() = runTest(dispatcher) {
+        repo.loadResult = AppResult.Error(IllegalStateException("unreadable"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        assertEquals(CombineStep.Error, vm.state.value.step)
+        assertTrue(vm.back())
+        assertEquals(CombineStep.Picker, vm.state.value.step)
+    }
+
+    @Test fun a_2fa_key_that_cannot_be_kept_cannot_be_chosen() = runTest(dispatcher) {
+        repo.source = source(
+            entry("s", "GitHub", otp = OtpParams(OtpType.TOTP, "JBSWY3DPEHPK3PXP")),
+            entry("a", "GitHub", otp = OtpParams(OtpType.TOTP, "otpauth://totp/GitHub")),
+        )
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        assertFalse(vm.state.value.review!!.plan!!.twoFaDecision!!.absorbed.selectable)
+
+        vm.chooseTwoFa(Side.ABSORBED)
+        assertNull(vm.state.value.review!!.choices.twoFa)
+        vm.chooseTwoFa(Side.SURVIVOR)
+        assertEquals(Side.SURVIVOR, vm.state.value.review!!.choices.twoFa)
+    }
+
+    private fun TestScope.newViewModel(store: ViewModelStore? = null): CombineViewModel {
+        val built = CombineViewModel(
+            savedStateHandle = SavedStateHandle(mapOf(CombineViewModel.SURVIVOR_ID_ARG to "s")),
+            combineEntries = CombineEntriesUseCase(repo, prefs, MutableStateFlow(false)),
+            messageCenter = messages,
+            appScope = appScope,
+            snapshotState = snapshot,
+            filterDispatcher = dispatcher,
+            preferences = prefs,
+            authRepository = auth,
+        )
+        val vm = if (store == null) {
+            built
+        } else {
+            ViewModelProvider(
+                store,
+                object : ViewModelProvider.Factory {
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <T : ViewModel> create(modelClass: Class<T>): T = built as T
+                },
+            )[CombineViewModel::class.java]
+        }
+        runCurrent()
+        return vm
+    }
+
+    private fun TestScope.closesOf(vm: CombineViewModel): List<Unit> {
+        val closes = mutableListOf<Unit>()
+        backgroundScope.launch { vm.closeRequests.toList(closes) }
+        return closes
+    }
+
+    private class FakeCombineRepository : CombineRepository {
+        /** The same username, different passwords: the sign-in is a question. */
+        var source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub", password = "pw-2"))
+        var loadResult: AppResult<CombineSource>? = null
+        var commitResult = CombineCommitResult.COMBINED
+        var commitGate: CompletableDeferred<Unit>? = null
+        var loadGate: CompletableDeferred<Unit>? = null
+        val commits = mutableListOf<CombineCommit>()
+
+        override suspend fun load(survivorId: String, absorbedId: String): AppResult<CombineSource> {
+            loadGate?.await()
+            return loadResult ?: AppResult.Success(source)
+        }
+
+        override suspend fun commit(request: CombineCommit): CombineCommitResult {
+            commitGate?.await()
+            if (commitResult == CombineCommitResult.COMBINED) commits += request
+            return commitResult
+        }
+
+        override suspend fun movePasskey(passkeyId: String, fromCredentialId: String, toCredentialId: String): PasskeyMoveResult =
+            error("unused")
+    }
+
+    private class Prefs : AppPreferencesRepository by unused() {
+        val binEnabled = MutableStateFlow(true)
+        val retention = MutableStateFlow(RecycleBinRetention.DAYS_30)
+        override fun isRecycleBinEnabled(): Flow<Boolean> = binEnabled
+        override fun getRecycleBinRetention(): Flow<RecycleBinRetention> = retention
+        override fun getCredentialSortOrder(): Flow<CredentialSortOrder> = flowOf(CredentialSortOrder.ALPHABETICAL)
+    }
+
+    private class Auth : AuthRepository by unused() {
+        val unlocked = MutableStateFlow(true)
+        override fun isUnlocked(): Flow<Boolean> = unlocked
+    }
+
+    private companion object {
+        inline fun <reified T> unused(): T = Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
+            throw UnsupportedOperationException("unused: ${method.name}")
+        } as T
+
+        /** Each call is a new read: its revision equals no other. */
+        fun source(s: Credential, a: Credential) = CombineSource(
+            survivor = s,
+            absorbed = a,
+            survivorPasskeys = emptyList(),
+            absorbedPasskeys = emptyList(),
+            survivorHistoryCount = 0,
+            absorbedHistoryCount = 0,
+            survivorHistoryPasswords = emptySet(),
+            absorbedHistoryPasswords = emptySet(),
+            revision = object : EntryRevision {},
+        )
+
+        fun entry(id: String, title: String, password: String = "", url: String = "", otp: OtpParams? = null) = Credential(
+            id = id,
+            title = title,
+            username = "ann@example.com",
+            password = password,
+            url = url,
+            notes = "",
+            otpParams = otp,
+            tags = emptyList(),
+            customFields = emptyList(),
+            createdAt = 10L,
+            updatedAt = 20L,
+        )
+
+        fun row(id: String, title: String, type: CredentialType = CredentialType.LOGIN) = SnapshotCredential(
+            id = id,
+            title = title,
+            username = "ann@example.com",
+            url = "",
+            tags = emptyList(),
+            isFavorite = false,
+            type = type,
+            createdAt = 10L,
+            updatedAt = 20L,
+            accessedAt = null,
+            hasOtp = false,
+        )
+    }
+}

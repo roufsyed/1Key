@@ -59,6 +59,7 @@ import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.presentation.monogram.SiteMonogram
 import com.roufsyed.onekey.core.presentation.monogram.SiteColours
 import com.roufsyed.onekey.core.domain.model.CredentialHistoryEntry
+import com.roufsyed.onekey.core.domain.combine.CombineEligibility
 import com.roufsyed.onekey.core.domain.model.CredentialType
 import com.roufsyed.onekey.core.domain.model.CustomField
 import com.roufsyed.onekey.core.domain.model.OtpParams
@@ -153,6 +154,7 @@ fun CredentialDetailScreen(
     onBack: () -> Unit,
     onDeleted: (DeleteKind, String) -> Unit,
     onSavedNew: (String) -> Unit,
+    onCombine: (String) -> Unit,
     viewModel: CredentialDetailViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -220,6 +222,7 @@ fun CredentialDetailScreen(
                     onCopyCardSlot = viewModel::copyCardSlot,
                     onBack = onBack,
                     onToggleFavorite = viewModel::toggleFavorite,
+                    onCombine = { onCombine(state.credential.id) },
                 )
             }
         }
@@ -273,6 +276,7 @@ private fun CredentialViewContent(
     onCopyCardSlot: (slot: CardSlot, exact: Boolean) -> Unit,
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onCombine: () -> Unit,
 ) {
     // rememberSaveable so config changes (rotation, multi-window resize, fold) don't
     // collapse the delete-confirm dialog, drop the password back to masked, or fold the
@@ -321,6 +325,8 @@ private fun CredentialViewContent(
     // no notes content (nothing to render). Recycle-bin gating already lives in
     // the surrounding `if (!isInRecycleBin)` block.
     val showViewModeToggle = isNotesMarkdownEnabled && credential.notes.isNotEmpty()
+    // Combining starts from the entry that stays, so only from one that can be combined.
+    val showCombine = CombineEligibility.canCombine(credential.type)
 
     // Single subscription drains every transient event the VM emits and routes
     // it to the SnackbarHost. The auto-flip emission lands here on the first
@@ -351,9 +357,9 @@ private fun CredentialViewContent(
                         }
                         IconButton(onClick = onEdit) { Icon(Icons.Default.Edit, "Edit") }
                         IconButton(onClick = { showDeleteDialog = true }) { Icon(Icons.Default.Delete, "Delete") }
-                        if (showViewModeToggle) {
-                            // Overflow opens a single-item dropdown that flips between
-                            // rendered markdown and plain-source for *this* credential.
+                        if (showViewModeToggle || showCombine) {
+                            // The overflow shows when it has at least one item: the
+                            // markdown toggle for *this* credential, Combine, or both.
                             // LockAwareDropdownMenu (not raw M3 DropdownMenu) because the
                             // UnsafeUnlockableSurface lint blocks raw surfaces outside the
                             // lockaware package.
@@ -364,14 +370,25 @@ private fun CredentialViewContent(
                                 expanded = overflowMenuExpanded,
                                 onDismissRequest = { overflowMenuExpanded = false },
                             ) {
-                                val inPlainMode = credential.id in plainSourceCredentialIds
-                                DropdownMenuItem(
-                                    text = { Text(if (inPlainMode) "View rendered" else "View source") },
-                                    onClick = {
-                                        overflowMenuExpanded = false
-                                        onToggleViewMode(credential.id)
-                                    },
-                                )
+                                if (showViewModeToggle) {
+                                    val inPlainMode = credential.id in plainSourceCredentialIds
+                                    DropdownMenuItem(
+                                        text = { Text(if (inPlainMode) "View rendered" else "View source") },
+                                        onClick = {
+                                            overflowMenuExpanded = false
+                                            onToggleViewMode(credential.id)
+                                        },
+                                    )
+                                }
+                                if (showCombine) {
+                                    DropdownMenuItem(
+                                        text = { Text("Combine with another entry") },
+                                        onClick = {
+                                            overflowMenuExpanded = false
+                                            onCombine()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }

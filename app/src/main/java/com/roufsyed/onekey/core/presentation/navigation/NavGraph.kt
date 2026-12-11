@@ -58,6 +58,8 @@ import com.roufsyed.onekey.feature.settings.presentation.screen.SettingsSecurity
 import com.roufsyed.onekey.feature.settings.presentation.screen.SettingsSyncScreen
 import com.roufsyed.onekey.feature.twofa.presentation.screen.QrScannerScreen
 import com.roufsyed.onekey.feature.twofa.presentation.screen.TwoFaListScreen
+import com.roufsyed.onekey.feature.vault.presentation.combine.CombineScreen
+import com.roufsyed.onekey.feature.vault.presentation.combine.CombineViewModel
 import com.roufsyed.onekey.feature.vault.presentation.screen.CredentialDetailScreen
 import com.roufsyed.onekey.feature.vault.presentation.screen.FavouritesScreen
 import com.roufsyed.onekey.feature.vault.presentation.screen.passkey.PasskeyListScreen
@@ -88,6 +90,10 @@ sealed class Screen(val route: String) {
     data object CredentialDetail : Screen("credential/{credentialId}?initialTag={initialTag}&initialType={initialType}") {
         fun createRoute(id: String?, initialTag: String = "", initialType: String = "") =
             "credential/${id ?: "new"}?initialTag=${Uri.encode(initialTag)}&initialType=${Uri.encode(initialType)}"
+    }
+    /** Combining [CombineViewModel.SURVIVOR_ID_ARG], the entry that stays, with one picked on the screen. */
+    data object Combine : Screen("combine/{${CombineViewModel.SURVIVOR_ID_ARG}}") {
+        fun createRoute(survivorId: String) = "combine/$survivorId"
     }
     data object TwoFaList : Screen("two_fa_list")
     data object Passkeys : Screen("passkeys")
@@ -380,6 +386,20 @@ fun OneKeyNavGraph(
                             // cancelled), not back inside the editor.
                             navController.popBackStack()
                             navController.navigate(Screen.CredentialDetail.createRoute(newId))
+                        },
+                        onCombine = { id -> navController.navigate(Screen.Combine.createRoute(id)) },
+                    )
+                }
+
+                composable(
+                    route = Screen.Combine.route,
+                    arguments = listOf(navArgument(CombineViewModel.SURVIVOR_ID_ARG) { type = NavType.StringType }),
+                ) { backStackEntry ->
+                    CombineScreen(
+                        onClose = {
+                            // Pops this screen only, back to the entry that stays. The close
+                            // request arrives only while this screen is resumed, so it is on top.
+                            if (navController.currentBackStackEntry?.id == backStackEntry.id) navController.popBackStack()
                         },
                     )
                 }
