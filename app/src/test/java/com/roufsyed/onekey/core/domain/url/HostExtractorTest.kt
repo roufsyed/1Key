@@ -60,6 +60,25 @@ class HostExtractorTest {
         assertNull(HostExtractor.hostOf("::not::a::url::"))
     }
 
+    /** Everything before an `@` is user info: the host autofill reads is the part after it. */
+    @Test fun user_info_is_not_the_host() {
+        assertEquals("evil.com", HostExtractor.hostOf("https://paypal.com@evil.com"))
+        assertEquals("evil.com", HostExtractor.hostOf("paypal.com@evil.com/login"))
+    }
+
+    /** java.net.URI reads no host from a name with letters outside ASCII. */
+    @Test fun a_unicode_host_reads_as_none() {
+        assertNull(HostExtractor.hostOf("https://bücher.example"))
+    }
+
+    @Test fun an_address_with_a_space_reads_as_none() {
+        assertNull(HostExtractor.hostOf("https://exa mple.com"))
+    }
+
+    @Test fun an_android_app_address_reads_its_package_as_the_host() {
+        assertEquals("com.example.app", HostExtractor.hostOf("androidapp://com.example.app"))
+    }
+
     @Test fun trims_surrounding_whitespace() {
         assertEquals("example.com", HostExtractor.hostOf("  https://example.com  "))
     }

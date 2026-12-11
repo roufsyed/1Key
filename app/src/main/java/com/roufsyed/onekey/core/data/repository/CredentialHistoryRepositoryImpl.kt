@@ -25,8 +25,7 @@ import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** History rows kept per entry: every write trims to the newest this many by date. */
-internal const val MAX_HISTORY_ENTRIES = 20
+internal const val MAX_HISTORY_ENTRIES = CredentialHistoryEntry.MAX_PER_ENTRY
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @Singleton

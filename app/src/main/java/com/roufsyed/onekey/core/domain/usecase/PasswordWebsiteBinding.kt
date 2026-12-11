@@ -27,7 +27,7 @@ fun newlyBindsPassword(password: String, url: String, inputs: List<Credential>):
  * same site, while `androidapp://x` and `https://x` are not. Null for a blank
  * or unreadable address.
  */
-private fun siteOf(url: String): Pair<Boolean, String>? {
+internal fun siteOf(url: String): Pair<Boolean, String>? {
     val host = HostExtractor.hostOf(url) ?: return null
     return url.trim().startsWith(ANDROID_APP_SCHEME, ignoreCase = true) to host
 }
