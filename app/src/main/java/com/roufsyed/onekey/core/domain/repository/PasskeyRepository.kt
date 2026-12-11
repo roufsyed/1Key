@@ -30,6 +30,14 @@ interface PasskeyRepository {
     fun observeAllActive(): Flow<List<PasskeySummary>>
 
     /**
+     * How many passkeys [credentialId] owns. Nothing is decrypted, so the
+     * answer is right while the vault is locked too, unlike the observers
+     * above, which are empty then. Check it before removing an entry on any
+     * path other than the user deleting that entry.
+     */
+    suspend fun countForCredential(credentialId: String): AppResult<Int>
+
+    /**
      * Every passkey, recycle bin included, for backup and sync. Rows that fail
      * to decrypt are skipped and counted in [ExportBatch.skipped] rather than
      * failing the whole export.

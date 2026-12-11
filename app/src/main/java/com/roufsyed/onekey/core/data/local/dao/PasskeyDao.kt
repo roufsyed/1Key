@@ -52,6 +52,10 @@ interface PasskeyDao {
     @Query("SELECT COUNT(*) FROM passkeys WHERE credential_id = :credentialId")
     fun observeCountForCredential(credentialId: String): Flow<Int>
 
+    /** One-shot form of [observeCountForCredential]. Reads only the plaintext owner column, so it works while locked. */
+    @Query("SELECT COUNT(*) FROM passkeys WHERE credential_id = :credentialId")
+    suspend fun countForCredential(credentialId: String): Int
+
     @Query("DELETE FROM passkeys WHERE id = :id")
     suspend fun deleteById(id: String)
 

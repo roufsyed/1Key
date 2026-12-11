@@ -19,6 +19,7 @@ import com.roufsyed.onekey.core.presentation.monogram.SiteColours
 import com.roufsyed.onekey.core.presentation.monogram.SiteMonogram
 import androidx.compose.material3.*
 import com.roufsyed.onekey.core.presentation.util.oneKeyTopBarColors
+import com.roufsyed.onekey.core.presentation.util.recycleBinRestoreWindow
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -50,8 +51,13 @@ fun TwoFaListScreen(
 ) {
     val entries by viewModel.entries.collectAsStateWithLifecycle()
     val hideTopBarOnScroll by viewModel.hideTopBarOnScroll.collectAsStateWithLifecycle()
+    val binEnabled by viewModel.isRecycleBinEnabled.collectAsStateWithLifecycle()
+    val binRetention by viewModel.recycleBinRetention.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        viewModel.messages.collect { message -> snackbarHostState.showSnackbar(message) }
+    }
     // Store the credential id (saveable) rather than the full entry so the
     // confirm-delete dialog survives rotation. The matching entry is resolved from the
     // current `entriesList` at render time - if the entry has since disappeared, the
@@ -205,11 +211,17 @@ fun TwoFaListScreen(
                 Text(if (entry.isLinkedCredential) "Remove 2FA code?" else "Remove 2FA account?")
             },
             text = {
+                // Must match what removeTotp does for this entry: it reads the same
+                // linked flag and recycle-bin state when Remove is tapped.
                 Text(
-                    if (entry.isLinkedCredential)
-                        "Only 2FA code will be removed from \"${entry.credential.title}\". The linked credential will be untouched."
-                    else
-                        "\"${entry.credential.title}\" will be removed. This cannot be undone."
+                    when {
+                        entry.isLinkedCredential ->
+                            "Only 2FA code will be removed from \"${entry.credential.title}\". The linked credential will be untouched."
+                        binEnabled ->
+                            "\"${entry.credential.title}\" moves to the recycle bin. ${recycleBinRestoreWindow(binRetention)}"
+                        else ->
+                            "\"${entry.credential.title}\" will be removed. This cannot be undone."
+                    }
                 )
             },
             confirmButton = {

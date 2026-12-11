@@ -89,6 +89,9 @@ class PasskeyRepositoryImpl @Inject constructor(
         return rows.mapNotNull { entity -> runCatching { entity.toSummary(key) }.getOrNull() }
     }
 
+    override suspend fun countForCredential(credentialId: String): AppResult<Int> =
+        runCatchingResult { dao.countForCredential(credentialId) }
+
     override suspend fun allForExport(): AppResult<PasskeyRepository.ExportBatch> = runCatchingResult {
         val key = fieldKey()
         var skipped = 0

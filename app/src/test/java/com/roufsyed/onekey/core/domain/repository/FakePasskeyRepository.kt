@@ -54,6 +54,14 @@ class FakePasskeyRepository : PasskeyRepository {
     override fun observeAllActive(): Flow<List<PasskeySummary>> =
         store.map { rows -> rows.byId.values.map { it.toSummary() } }
 
+    /** When set, the next [countForCredential] fails with it, once. */
+    var failNextCount: Throwable? = null
+
+    override suspend fun countForCredential(credentialId: String): AppResult<Int> {
+        failNextCount?.let { failNextCount = null; return AppResult.Error(it) }
+        return AppResult.Success(store.value.byId.values.count { it.credentialId == credentialId })
+    }
+
     override suspend fun allForExport(): AppResult<PasskeyRepository.ExportBatch> =
         AppResult.Success(PasskeyRepository.ExportBatch(all, 0))
 

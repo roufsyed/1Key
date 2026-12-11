@@ -2,19 +2,23 @@ package com.roufsyed.onekey.feature.twofa.presentation.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.roufsyed.onekey.core.di.DefaultDispatcher
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.OtpType
+import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
-import com.roufsyed.onekey.core.domain.usecase.DeleteCredentialUseCase
-import com.roufsyed.onekey.core.domain.usecase.SaveCredentialUseCase
+import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
+import com.roufsyed.onekey.core.domain.usecase.RemoveTwoFaUseCase
+import com.roufsyed.onekey.core.domain.usecase.holdsMoreThanTwoFa
 import com.roufsyed.onekey.core.security.SecureClipboardManager
 import com.roufsyed.onekey.core.security.VaultLockedException
 import com.roufsyed.onekey.feature.twofa.domain.OtpGenerator
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -31,11 +35,18 @@ import javax.inject.Inject
 sealed class TwoFaListEntry {
     abstract val credential: Credential
 
+    /** The entry also holds at least one passkey. */
+    abstract val holdsPasskeys: Boolean
+
+    /**
+     * The entry is more than its 2FA, for example a login with a password or
+     * a passkey ([holdsMoreThanTwoFa]). Remove then takes only the 2FA, and
+     * the row is marked as belonging to a login.
+     */
     val isLinkedCredential: Boolean
-        get() = credential.password.isNotEmpty()
-            || credential.notes.isNotEmpty()
-            || credential.url.isNotEmpty()
-            || credential.customFields.isNotEmpty()
+        get() = credential.holdsMoreThanTwoFa(holdsPasskeys)
+
+    internal abstract fun withHoldsPasskeys(holdsPasskeys: Boolean): TwoFaListEntry
 }
 
 /**
@@ -50,7 +61,11 @@ data class RotatingOtpEntry(
     val nextCode: String,
     val remainingSeconds: Int,
     val progress: Float,
-) : TwoFaListEntry()
+    override val holdsPasskeys: Boolean = false,
+) : TwoFaListEntry() {
+    override fun withHoldsPasskeys(holdsPasskeys: Boolean): RotatingOtpEntry =
+        if (holdsPasskeys == this.holdsPasskeys) this else copy(holdsPasskeys = holdsPasskeys)
+}
 
 /**
  * Counter-based row (HOTP). [code] is null until the user taps "Generate next code"
@@ -62,7 +77,11 @@ data class HotpListEntry(
     override val credential: Credential,
     val code: String? = null,
     val generating: Boolean = false,
-) : TwoFaListEntry()
+    override val holdsPasskeys: Boolean = false,
+) : TwoFaListEntry() {
+    override fun withHoldsPasskeys(holdsPasskeys: Boolean): HotpListEntry =
+        if (holdsPasskeys == this.holdsPasskeys) this else copy(holdsPasskeys = holdsPasskeys)
+}
 
 /**
  * Backwards-compat alias for the old `TotpEntry` name. The screen module still
@@ -76,14 +95,27 @@ typealias TotpEntry = RotatingOtpEntry
 class TwoFaListViewModel @Inject constructor(
     private val credentialRepository: CredentialRepository,
     private val otpGenerator: OtpGenerator,
-    private val deleteCredential: DeleteCredentialUseCase,
-    private val saveCredential: SaveCredentialUseCase,
+    private val removeTwoFa: RemoveTwoFaUseCase,
     private val secureClipboard: SecureClipboardManager,
+    passkeyRepository: PasskeyRepository,
     appPrefs: AppPreferencesRepository,
+    @DefaultDispatcher computeDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
     val hideTopBarOnScroll: StateFlow<Boolean> = appPrefs.isHideTopBarOnScroll()
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    /** Words the Remove dialog and decides what Remove does to an entry that is only a 2FA. */
+    val isRecycleBinEnabled: StateFlow<Boolean> = appPrefs.isRecycleBinEnabled()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    val recycleBinRetention: StateFlow<RecycleBinRetention> = appPrefs.getRecycleBinRetention()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, RecycleBinRetention.DAYS_30)
+
+    private val _messages = Channel<String>(Channel.BUFFERED)
+
+    /** One-shot texts for the screen's snackbar. */
+    val messages: Flow<String> = _messages.receiveAsFlow()
 
     /**
      * Per-second recompute loop for rotating OTP types (TOTP, STEAM). Fed by the
@@ -109,7 +141,7 @@ class TwoFaListViewModel @Inject constructor(
                 delay(TICK_MILLIS)
             }
         }
-        .flowOn(Dispatchers.Default)
+        .flowOn(computeDispatcher)
 
     /**
      * Per-credential transient UI state for HOTP rows: the most recently generated
@@ -145,7 +177,16 @@ class TwoFaListViewModel @Inject constructor(
                 generating = state?.generating ?: false,
             )
         }
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(computeDispatcher)
+
+    /**
+     * Entries holding at least one passkey, from the same source as the vault
+     * list's passkey badges. Such an entry keeps everything but its 2FA when
+     * the 2FA is removed, and its row and the Remove dialog say so.
+     */
+    private val passkeyOwnerIds: Flow<Set<String>> = passkeyRepository.observeAllActive()
+        .map { passkeys -> passkeys.mapTo(HashSet()) { it.credentialId } as Set<String> }
+        .distinctUntilChanged()
 
     /**
      * Combined feed: rotating entries first (sorted by title at the SQL layer),
@@ -153,25 +194,44 @@ class TwoFaListViewModel @Inject constructor(
      * fully interleaving makes the cadence difference legible to the user - all
      * "ticking" codes are together, all "tap to advance" codes are together.
      */
-    val entries: StateFlow<List<TwoFaListEntry>?> = combine(rotating, hotp) { r, h -> r + h }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val entries: StateFlow<List<TwoFaListEntry>?> = combine(rotating, hotp, passkeyOwnerIds) { r, h, owners ->
+        (r + h).map { it.withHoldsPasskeys(it.credential.id in owners) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** Routes through SecureClipboardManager so the 30s clear survives navigation. */
     fun copyCode(code: String) {
         secureClipboard.copySecure("2FA Code", code)
     }
 
+    /**
+     * Removes the 2FA, or the whole entry when it is nothing but a 2FA. What
+     * happens to such an entry follows what the dialog showed, read from the
+     * same state it was drawn with; [RemoveTwoFaUseCase] then re-checks the
+     * stored entry and never removes more than that.
+     */
     fun removeTotp(entry: TwoFaListEntry) {
+        val id = entry.credential.id
+        val ifOnlyTwoFa = when {
+            entry.isLinkedCredential -> RemoveTwoFaUseCase.IfOnlyTwoFa.KEEP_ENTRY
+            isRecycleBinEnabled.value -> RemoveTwoFaUseCase.IfOnlyTwoFa.MOVE_TO_BIN
+            else -> RemoveTwoFaUseCase.IfOnlyTwoFa.DELETE_PERMANENTLY
+        }
         viewModelScope.launch {
-            if (entry.isLinkedCredential) {
-                saveCredential(entry.credential.copy(otpParams = null))
-            } else {
-                deleteCredential(entry.credential.id)
+            when (val result = removeTwoFa(id, ifOnlyTwoFa)) {
+                is AppResult.Success -> {
+                    // Drop any cached HOTP UI state for the removed row so a re-add of the
+                    // same credential id (rare, but possible via import dedup) doesn't show
+                    // the previous session's code.
+                    hotpUiState.update { it - id }
+                }
+                is AppResult.Error -> {
+                    // A lock fails before anything is written, and NavGraph is already
+                    // routing to the lock screen, so a message would only flash behind it.
+                    if (result.exception !is VaultLockedException) {
+                        _messages.send("Couldn't remove the 2FA. Try again.")
+                    }
+                }
             }
-            // Drop any cached HOTP UI state for the removed row so a re-add of the
-            // same credential id (rare, but possible via import dedup) doesn't show
-            // the previous session's code.
-            hotpUiState.update { it - entry.credential.id }
         }
     }
 

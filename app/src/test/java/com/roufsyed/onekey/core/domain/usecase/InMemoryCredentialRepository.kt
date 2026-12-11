@@ -3,6 +3,7 @@ package com.roufsyed.onekey.core.domain.usecase
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
+import com.roufsyed.onekey.core.domain.model.OtpType
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -13,8 +14,9 @@ import java.util.UUID
  * recycle-bin rows in one map keyed by id (bin = `deletedAt != null`) and mirrors
  * the write semantics the use cases rely on: save and import upsert by id
  * (REPLACE, blank ids get a UUID like the production repository), restore clears
- * `deletedAt`, purge removes the row. Observe methods return static flows; the
- * use cases under test never collect them.
+ * `deletedAt`, purge removes the row, and [getCredential] sees active rows only,
+ * as the production DAO's `getById` does. Observe methods return a static
+ * snapshot of the rows at the moment they are called.
  */
 @Suppress("DEPRECATION")
 class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : CredentialRepository {
@@ -49,7 +51,8 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
     override suspend fun getAllInRecycleBin(): AppResult<List<Credential>> = AppResult.Success(inBin())
 
     override suspend fun getCredential(id: String): AppResult<Credential> =
-        rows[id]?.let { AppResult.Success(it) } ?: AppResult.Error(NoSuchElementException(id))
+        rows[id]?.takeIf { it.deletedAt == null }?.let { AppResult.Success(it) }
+            ?: AppResult.Error(NoSuchElementException(id))
 
     override suspend fun deleteCredential(id: String): AppResult<Unit> {
         rows[id]?.let { rows[id] = it.copy(deletedAt = System.currentTimeMillis()) }
@@ -105,8 +108,10 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
         flowOf(active())
     override fun observeFavoritesSorted(sortOrder: CredentialSortOrder): Flow<List<Credential>> =
         flowOf(active().filter { it.isFavorite })
-    override fun observeRotatingOtp(): Flow<List<Credential>> = flowOf(emptyList())
-    override fun observeHotpEntries(): Flow<List<Credential>> = flowOf(emptyList())
+    override fun observeRotatingOtp(): Flow<List<Credential>> =
+        flowOf(active().filter { cred -> cred.otpParams.let { it != null && it.type != OtpType.HOTP } })
+    override fun observeHotpEntries(): Flow<List<Credential>> =
+        flowOf(active().filter { it.otpParams?.type == OtpType.HOTP })
 
     private fun withId(credential: Credential): Credential =
         if (credential.id.isBlank()) credential.copy(id = UUID.randomUUID().toString()) else credential

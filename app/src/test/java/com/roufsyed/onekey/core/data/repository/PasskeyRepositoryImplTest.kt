@@ -175,6 +175,19 @@ class PasskeyRepositoryImplTest {
         assertTrue(racing.observeForCredential("c-1").first().isEmpty())
     }
 
+    @Test fun countForCredential_reads_the_owner_column_even_while_locked() = runBlocking {
+        repo.save(passkey(credentialId = "cred-9"))
+        repo.save(passkey(credentialId = "cred-9", userName = "second"))
+        repo.save(passkey(credentialId = "other"))
+        assertEquals(2, (repo.countForCredential("cred-9") as AppResult.Success).data)
+
+        // The observers go empty while locked; the count must not, or a caller
+        // deciding whether an entry still holds passkeys would be told "none".
+        keyHolder.lock()
+        assertEquals(2, (repo.countForCredential("cred-9") as AppResult.Success).data)
+        assertEquals(0, (repo.countForCredential("missing") as AppResult.Success).data)
+    }
+
     // ── mutations ──────────────────────────────────────────────────────────
 
     @Test fun delete_reassign_touch_and_markBackedUp_hit_the_dao() = runBlocking {
@@ -237,6 +250,8 @@ class PasskeyRepositoryImplTest {
             changes.map { rows.values.filter { it.credentialId !in deletedCredentialIds }.sortedBy { it.createdAt } }
         override fun observeCountForCredential(credentialId: String): Flow<Int> =
             changes.map { rows.values.count { it.credentialId == credentialId } }
+        override suspend fun countForCredential(credentialId: String): Int =
+            rows.values.count { it.credentialId == credentialId }
         override suspend fun deleteById(id: String) { rows.remove(id); bump() }
         override suspend fun deleteForCredential(credentialId: String) {
             rows.values.filter { it.credentialId == credentialId }.forEach { rows.remove(it.id) }; bump()
