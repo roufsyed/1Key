@@ -154,6 +154,7 @@ fun RecycleBinScreen(
         RestoreConflictDialog(
             title = conflict.binItem.title,
             username = conflict.binItem.username,
+            canMerge = conflict.canMerge,
             onMerge = viewModel::resolveConflictByMerging,
             onKeepBoth = viewModel::resolveConflictByKeepingBoth,
             onCancel = viewModel::cancelConflict,

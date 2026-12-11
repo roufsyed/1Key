@@ -26,6 +26,16 @@ class RestoreFromRecycleBinUseCase @Inject constructor(
         return active.firstOrNull { it.title.trim() to it.username.trim() == key }
     }
 
+    /**
+     * False when merging [binItem] into [existing] would pair a password with a
+     * website that neither entry held it with ([newlyBindsPassword]). Such a pair
+     * is offered only Keep both: the merge here fills blanks without asking.
+     */
+    fun canMerge(existing: Credential, binItem: Credential): Boolean {
+        val merged = merge(existing, binItem)
+        return !newlyBindsPassword(merged.password, merged.url, listOf(existing, binItem))
+    }
+
     /** Plain restore - caller has confirmed no conflict, or explicitly chose "keep both". */
     suspend fun restore(id: String): AppResult<Unit> = credentialRepository.restoreCredential(id)
 
@@ -37,6 +47,7 @@ class RestoreFromRecycleBinUseCase @Inject constructor(
      * trusts, so losing it would lock the user out of that site.
      */
     suspend fun mergeInto(existing: Credential, binItem: Credential): AppResult<Unit> {
+        if (!canMerge(existing, binItem)) return AppResult.Error(IllegalStateException(CANNOT_MERGE), CANNOT_MERGE)
         val merged = merge(existing, binItem)
         val saveResult = credentialRepository.saveCredential(merged)
         if (saveResult is AppResult.Error) return saveResult
@@ -60,4 +71,11 @@ class RestoreFromRecycleBinUseCase @Inject constructor(
         // "unset" would resurrect a colour the user reverted on purpose.
         deletedAt = null,
     )
+
+    companion object {
+        /** Shown when [canMerge] is false; the restore dialog then offers only Keep both and Cancel. */
+        const val CANNOT_MERGE =
+            "These entries have different sign-in details, so they can't be merged here. " +
+                "Restore it as a separate entry."
+    }
 }

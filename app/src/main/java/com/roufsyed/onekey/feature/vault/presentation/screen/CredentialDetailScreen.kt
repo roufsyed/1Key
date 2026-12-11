@@ -236,6 +236,7 @@ fun CredentialDetailScreen(
         RestoreConflictDialog(
             title = conflict.binItem.title,
             username = conflict.binItem.username,
+            canMerge = conflict.canMerge,
             onMerge = viewModel::resolveRestoreByMerging,
             onKeepBoth = viewModel::resolveRestoreByKeepingBoth,
             onCancel = viewModel::cancelRestoreConflict,

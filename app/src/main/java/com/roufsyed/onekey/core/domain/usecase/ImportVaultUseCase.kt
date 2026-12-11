@@ -286,6 +286,9 @@ class ImportVaultUseCase @Inject constructor(
      *
      * Single-value fields: equal-or-one-side-empty is compatible. Both non-empty + differ = conflict.
      * Tags / custom fields: must match exactly to be compatible (no auto-union - too ambiguous).
+     * Website: a clash when filling a blank would pair a password with a website that neither
+     * row held it with ([newlyBindsPassword]), so the pair is listed on the import review
+     * instead of merging silently, and "Add as separate" keeps the incoming row whole.
      */
     private fun conflictingFields(existing: Credential, incoming: Credential): List<String> {
         val clashes = mutableListOf<String>()
@@ -295,6 +298,7 @@ class ImportVaultUseCase @Inject constructor(
         if (clashesNullableString(existing.otpParams?.secret, incoming.otpParams?.secret)) clashes.add("2FA secret")
         if (clashesList(existing.tags, incoming.tags)) clashes.add("tags")
         if (clashesCustomFields(existing.customFields, incoming.customFields)) clashes.add("custom fields")
+        if (fillingBindsPassword(existing, incoming)) clashes.add("website")
         return clashes
     }
 
@@ -319,10 +323,24 @@ class ImportVaultUseCase @Inject constructor(
     }
 
     /**
-     * Existing wins on every set field; incoming fills only fields that existing left empty.
-     * If [existing] was soft-deleted, the result is automatically active (deletedAt = null).
+     * Existing wins on every set field; incoming fills only fields that existing left empty,
+     * except a blank website or password whose filling would pair a password with a website
+     * that neither row held it with: that blank stays as it is ([conflictingFields] lists the
+     * pair as a "website" clash). If [existing] was soft-deleted, the result is active.
      */
-    private fun merged(existing: Credential, incoming: Credential): Credential = existing.copy(
+    private fun merged(existing: Credential, incoming: Credential): Credential {
+        val filled = filledBlanks(existing, incoming)
+        if (!fillingBindsPassword(existing, incoming)) return filled
+        return filled.copy(password = existing.password, url = existing.url)
+    }
+
+    private fun fillingBindsPassword(existing: Credential, incoming: Credential): Boolean {
+        val filled = filledBlanks(existing, incoming)
+        return newlyBindsPassword(filled.password, filled.url, listOf(existing, incoming))
+    }
+
+    /** Existing wins on every set field; incoming fills the fields existing left empty. */
+    private fun filledBlanks(existing: Credential, incoming: Credential): Credential = existing.copy(
         username = existing.username.takeIf { it.isNotBlank() } ?: incoming.username,
         password = existing.password.takeIf { it.isNotBlank() } ?: incoming.password,
         url = existing.url.takeIf { it.isNotBlank() } ?: incoming.url,

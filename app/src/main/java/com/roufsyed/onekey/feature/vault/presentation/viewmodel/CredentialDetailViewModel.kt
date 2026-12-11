@@ -342,7 +342,7 @@ class CredentialDetailViewModel @Inject constructor(
         viewModelScope.launch {
             val conflict = restoreFromBin.findConflict(current)
             if (conflict != null) {
-                _pendingRestoreConflict.value = RestoreConflict(current, conflict)
+                _pendingRestoreConflict.value = RestoreConflict(current, conflict, restoreFromBin.canMerge(conflict, current))
                 return@launch
             }
             val result = restoreFromBin.restore(current.id)
@@ -354,7 +354,7 @@ class CredentialDetailViewModel @Inject constructor(
     }
 
     fun resolveRestoreByMerging() {
-        val conflict = _pendingRestoreConflict.value ?: return
+        val conflict = _pendingRestoreConflict.value?.takeIf { it.canMerge } ?: return
         viewModelScope.launch {
             val result = restoreFromBin.mergeInto(conflict.existing, conflict.binItem)
             _pendingRestoreConflict.value = null
@@ -427,7 +427,8 @@ class CredentialDetailViewModel @Inject constructor(
         viewModelScope.launch { credentialRepository.markAccessed(id) }
     }
 
-    data class RestoreConflict(val binItem: Credential, val existing: Credential)
+    /** [canMerge] is false when a merge would pair a password with a new website; the dialog then offers only Keep both. */
+    data class RestoreConflict(val binItem: Credential, val existing: Credential, val canMerge: Boolean)
 
     fun toggleFavorite() {
         val state = _uiState.value as? CredentialDetailUiState.Success ?: return

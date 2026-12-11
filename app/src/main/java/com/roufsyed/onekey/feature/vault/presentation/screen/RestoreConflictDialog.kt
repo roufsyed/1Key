@@ -5,6 +5,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import com.roufsyed.onekey.core.domain.usecase.RestoreFromRecycleBinUseCase
 import com.roufsyed.onekey.core.presentation.lockaware.LockAwareDialog
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -13,11 +14,15 @@ import androidx.compose.ui.unit.dp
  * Two-option conflict dialog shown when the user tries to restore a recycle-bin item
  * whose (title, username) matches an existing active credential. Mirrors the import
  * flow's merge-vs-keep-separate language so users see one consistent pattern.
+ *
+ * When [canMerge] is false, a merge would pair a password with a website it was
+ * never saved for, so the dialog explains that and offers only Keep both and Cancel.
  */
 @Composable
 fun RestoreConflictDialog(
     title: String,
     username: String,
+    canMerge: Boolean,
     onMerge: () -> Unit,
     onKeepBoth: () -> Unit,
     onCancel: () -> Unit,
@@ -40,12 +45,20 @@ fun RestoreConflictDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Text(
-                    "• Merge: keep your current values, only fill in fields the existing " +
-                        "item didn't have. The bin copy is deleted.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (canMerge) {
+                    Text(
+                        "• Merge: keep your current values, only fill in fields the existing " +
+                            "item didn't have. The bin copy is deleted.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        RestoreFromRecycleBinUseCase.CANNOT_MERGE,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Text(
                     "• Keep both: restore the bin copy as a separate item alongside the existing one.",
                     style = MaterialTheme.typography.bodySmall,
@@ -54,11 +67,15 @@ fun RestoreConflictDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onMerge) { Text("Merge") }
+            if (canMerge) {
+                TextButton(onClick = onMerge) { Text("Merge") }
+            } else {
+                TextButton(onClick = onKeepBoth) { Text("Keep both") }
+            }
         },
         dismissButton = {
             Row {
-                TextButton(onClick = onKeepBoth) { Text("Keep both") }
+                if (canMerge) TextButton(onClick = onKeepBoth) { Text("Keep both") }
                 TextButton(onClick = onCancel) { Text("Cancel") }
             }
         },

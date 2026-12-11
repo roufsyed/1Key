@@ -43,6 +43,8 @@ sealed class RecycleBinEvent {
 data class RestoreConflict(
     val binItem: Credential,
     val existing: Credential,
+    /** False when a merge would pair a password with a new website; the dialog then offers only Keep both. */
+    val canMerge: Boolean,
 )
 
 @HiltViewModel
@@ -78,7 +80,7 @@ class RecycleBinViewModel @Inject constructor(
             _isWorking.value = true
             val conflict = restoreFromBin.findConflict(item.credential)
             if (conflict != null) {
-                _pendingConflict.value = RestoreConflict(item.credential, conflict)
+                _pendingConflict.value = RestoreConflict(item.credential, conflict, restoreFromBin.canMerge(conflict, item.credential))
                 _isWorking.value = false
                 return@launch
             }
@@ -91,7 +93,7 @@ class RecycleBinViewModel @Inject constructor(
     }
 
     fun resolveConflictByMerging() {
-        val conflict = _pendingConflict.value ?: return
+        val conflict = _pendingConflict.value?.takeIf { it.canMerge } ?: return
         viewModelScope.launch {
             _isWorking.value = true
             when (val result = restoreFromBin.mergeInto(conflict.existing, conflict.binItem)) {
