@@ -4,6 +4,7 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.CombineCommit
 import com.roufsyed.onekey.core.domain.model.CombineCommitResult
 import com.roufsyed.onekey.core.domain.model.CombineSource
+import com.roufsyed.onekey.core.domain.model.EntryNotActiveException
 import com.roufsyed.onekey.core.domain.model.PasskeyMoveResult
 
 /** Combining two entries into one, and moving one passkey to another entry. */
@@ -11,7 +12,8 @@ interface CombineRepository {
 
     /**
      * Reads two different active entries for the combine review. Fails with
-     * [NoSuchElementException] when either is in the recycle bin or gone.
+     * [EntryNotActiveException], naming the entry, when either is in the
+     * recycle bin or gone.
      */
     suspend fun load(survivorId: String, absorbedId: String): AppResult<CombineSource>
 

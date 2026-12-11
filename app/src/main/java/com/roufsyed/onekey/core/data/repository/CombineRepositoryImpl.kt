@@ -15,6 +15,7 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.CombineCommit
 import com.roufsyed.onekey.core.domain.model.CombineCommitResult
 import com.roufsyed.onekey.core.domain.model.CombineSource
+import com.roufsyed.onekey.core.domain.model.EntryNotActiveException
 import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.PasskeyMoveResult
 import com.roufsyed.onekey.core.domain.model.runCatchingResult
@@ -76,8 +77,8 @@ class CombineRepositoryImpl internal constructor(
         val read = db.withTransaction {
             StoredPair(
                 revision = CombineRevision(
-                    survivor = credentialDao.getById(survivorId) ?: throw NoSuchElementException("Entry $survivorId is not active"),
-                    absorbed = credentialDao.getById(absorbedId) ?: throw NoSuchElementException("Entry $absorbedId is not active"),
+                    survivor = credentialDao.getById(survivorId) ?: throw EntryNotActiveException(survivorId),
+                    absorbed = credentialDao.getById(absorbedId) ?: throw EntryNotActiveException(absorbedId),
                     survivorPasskeyIds = passkeyDao.idsForCredential(survivorId).toSet(),
                     absorbedPasskeyIds = passkeyDao.idsForCredential(absorbedId).toSet(),
                 ),

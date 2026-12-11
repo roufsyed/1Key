@@ -18,6 +18,7 @@ import com.roufsyed.onekey.core.domain.model.CombineCommitResult
 import com.roufsyed.onekey.core.domain.model.CombineSource
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialHistoryEntry
+import com.roufsyed.onekey.core.domain.model.EntryNotActiveException
 import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.OtpParams
 import com.roufsyed.onekey.core.domain.model.Passkey
@@ -255,8 +256,8 @@ class CombineRepositoryImplTest {
         seedPair()
         credentials.deleteCredential("a")
 
-        assertTrue((repo.load("s", "a") as AppResult.Error).exception is NoSuchElementException)
-        assertTrue((repo.load("s", "missing") as AppResult.Error).exception is NoSuchElementException)
+        assertEquals("a", ((repo.load("s", "a") as AppResult.Error).exception as EntryNotActiveException).entryId)
+        assertEquals("missing", ((repo.load("s", "missing") as AppResult.Error).exception as EntryNotActiveException).entryId)
         assertTrue((repo.load("s", "s") as AppResult.Error).exception is IllegalArgumentException)
     }
 

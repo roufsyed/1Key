@@ -28,6 +28,9 @@ class CombineSource(
     val revision: EntryRevision,
 )
 
+/** The entry [entryId] is in the recycle bin or gone. */
+class EntryNotActiveException(val entryId: String) : NoSuchElementException("Entry $entryId is not active")
+
 /** One combine, as decided on the review. */
 class CombineCommit(
     /**
