@@ -17,6 +17,7 @@
 • Live-preview Markdown in notes with a helper bar; disable in Settings if you prefer plain text
 • Soft-delete recycle bin (toggle off if you prefer immediate deletion)
 • Credential history preserves previous values on edit
+• Combine two entries for the same account into one, choosing what to keep; move a passkey to another entry
 
 <b>Autofill</b>
 

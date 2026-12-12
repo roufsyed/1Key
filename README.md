@@ -53,6 +53,7 @@ Every major password manager today requires you to:
 - Tag-based organisation with custom categories
 - Favourites tab for frequently used accounts
 - Full-text search across all fields
+- Combine two entries for the same account into one, choosing what to keep, and move a passkey from one entry to another
 
 ### TOTP / 2FA - all in one place
 Most apps make you switch between a password manager and a separate authenticator. 1Key stores both in the same credential entry. Scan a QR code once, and your TOTP codes live alongside the password they protect - no app switching.

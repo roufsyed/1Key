@@ -415,6 +415,21 @@ fun SettingsFaqScreen(
                         "as active items - the only difference is they're filtered out of " +
                         "normal views.",
                 )
+                FaqItem(
+                    question = "What happens to the entry I combine?",
+                    answer = "The entry you started from stays. Where both entries have a title, " +
+                        "sign-in, website or 2FA and they differ, you choose which to keep. " +
+                        "Everything else from the other entry is added: its passkeys, history, " +
+                        "notes, categories and custom fields, and anything this entry lacks. 1Key " +
+                        "asks first before giving a password a website it was never saved with.\n\n" +
+                        "A title, username, password or website you don't keep is saved in this " +
+                        "entry's history. A 2FA you don't keep is not, and the review warns you.\n\n" +
+                        "If the recycle bin is on, the other entry then moves to the bin and stays " +
+                        "as long as the bin keeps deleted items. To get it back as a separate " +
+                        "entry, restore it, and if 1Key says it's already in your vault, choose " +
+                        "Keep both. It comes back without its passkeys. If the bin is off, it is " +
+                        "deleted permanently. The review says which applies before you tap Combine.",
+                )
             }
 
             Spacer(Modifier.height(8.dp))
