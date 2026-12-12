@@ -1,6 +1,6 @@
 # Privacy Policy - 1Key
 
-**Last updated: May 2026**
+**Last updated: December 2026**
 
 1Key is a password manager built on a simple principle: your data belongs to you, not us. This document explains exactly what the app does and does not do with your information - in plain English, not legal boilerplate.
 
@@ -21,7 +21,7 @@
 - App settings and preferences (theme, auto-lock timeout, biometric preference)
 - Tags and categories you create
 
-Everything except a small amount of metadata (timestamps, sort order, tag membership) is encrypted on disk. The encryption key is wrapped by the Android Keystore - meaning it lives in your phone's secure hardware and can only be unwrapped from inside the app, with your master password.
+Everything except a small amount of metadata (timestamps, sort order, tag membership) is encrypted on disk. The encryption key is 256 random bits made on your phone when you create the vault; it is not derived from your master password. It is stored only wrapped by an Android Keystore key, which lives in your phone's secure hardware where it has one, and 1Key asks the Keystore to unwrap it only after your master password, PIN or biometric check passes. (Vaults created by earlier versions keep the key they got at sign-up, which was made from the master password with PBKDF2; 1Key now deletes the salt it was made with, so that key can't be re-made from a password guess.)
 
 ---
 
@@ -128,7 +128,7 @@ A password manager is only as useful as the threats it is honest about. The sect
 
 These are not bugs - they are limits we want you to know about up front.
 
-- **A fully compromised device.** If the OS itself is owned (root malware, a privilege-escalation exploit running with the same uid as 1Key, a debugger attached at the right moment), nothing in user-space can protect the in-memory vault key while the vault is unlocked. The app's sandbox is a guarantee from Android, not from us.
+- **A fully compromised device.** If the OS itself is owned (root malware, a privilege-escalation exploit running with the same uid as 1Key, a debugger attached at the right moment), nothing in user-space can protect the in-memory vault key while the vault is unlocked. Such an attacker can also ask the Android Keystore to unwrap the vault key even while 1Key is locked, because the master password is checked by the app and is not needed to unwrap the key. The app's sandbox is a guarantee from Android, not from us.
 - **Loss of your master password.** There is no reset, no recovery code, no support email. If you forget it, the vault is gone - and so are your encrypted backups, because they are encrypted with the same password. This is intentional: the only path to recovery would be us holding a copy of your password (which we refuse to do), or a multi-secret escrow system (which would need a server we have nowhere to run). Pick a password you can remember and store it somewhere physical if you need to.
 - **Theft of an already-unlocked device.** If someone grabs your phone while the vault is unlocked, before auto-lock fires, the unlocked vault is readable. There is no remote wipe, no kill switch we can fire from elsewhere - we have nowhere to fire it from. Lower the inactivity-lock timeout if this matters to you.
 - **Biometric spoofing on an unlocked device.** Android's class-2 biometric sensors (older fingerprint readers, weaker face unlock) can be fooled by good-quality fakes. If your device's biometric is class-2 and an attacker has high-resolution prints or a 3D model, they may bypass biometric unlock on an unlocked device. The mitigation is to use a strong master password and treat biometric as convenience, not as a second factor.

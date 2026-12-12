@@ -2,10 +2,10 @@
 
 <b>Security</b>
 
-• Vault key derived from your master password with Argon2id (m=64 MiB, t=3, p=1 by default; configurable up to m=256 MiB, t=16)
+• Random 256-bit vault key, kept wrapped by the Android Keystore; master password checked with Argon2id (m=64 MiB, t=3, p=1 by default; configurable up to m=256 MiB, t=16)
 • Every credential field encrypted separately with AES-256-GCM, bound to its row and column via additional authenticated data — an attacker with raw database write access cannot swap ciphertexts between rows
 • Master-password verifier stored in EncryptedSharedPreferences, itself wrapped by an Android Keystore-bound key (TEE or StrongBox where available), so offline brute-force of a leaked device image is not possible
-• Optional 128-bit Secret Key mixed into the KDF for defense-in-depth against a compromised master password
+• 128-bit Secret Key (on by default, can be turned off) mixed into the password check and backups, so a leaked backup can't be opened with the master password alone
 • Biometric unlock backed by hardware-secure key; requires master-password confirmation to enable
 • Tiered attempt limiting: 3, 5, and 10 wrong attempts trigger 30-second, 5-minute, and 1-hour cooldowns; counters survive process kills
 

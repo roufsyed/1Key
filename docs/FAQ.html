@@ -37,7 +37,7 @@
   <p class="lede">Encryption, passwords, backups, sync, and the security model - explained without marketing voice.</p>
   <div class="doc-meta">
     <span class="pill">25 questions</span>
-    <span>Last updated <b>May 2026</b></span>
+    <span>Last updated <b>December 2026</b></span>
   </div>
 </header>
 
@@ -65,7 +65,8 @@
       <summary>How are my passwords encrypted?</summary>
       <div class="qa-body">
         <p>Every credential field is encrypted on disk with <b>AES-256-GCM</b> - the same authenticated cipher used by Signal, WhatsApp, and modern TLS. Authenticated means tampering with the encrypted bytes is detected on decryption rather than producing scrambled output.</p>
-        <p>The encryption key is derived from your master password using <b>Argon2id</b> - a memory-hard algorithm that allocates 64 MiB of RAM per attempt. Memory-hard means it can't be cheaply parallelised on GPUs or rented cloud farms the way older algorithms (like PBKDF2) can. Even with your encrypted blobs in hand, brute-forcing a decent password is unrealistic on consumer hardware.</p>
+        <p>The encryption key is 256 random bits made on your phone when you create the vault - it is not made from your master password. It is stored only wrapped by a key in the Android Keystore, and 1Key asks the Keystore to unwrap it only after your master password, PIN or biometric check passes. (If your vault was created by an earlier version of 1Key, it keeps the key it got back then - see the question about the security update below.)</p>
+        <p>Your master password is checked with <b>Argon2id</b> - a memory-hard algorithm that uses 64 MiB of RAM per attempt by default. Memory-hard means it can't be cheaply parallelised on GPUs or rented cloud farms the way older algorithms (like PBKDF2) can. Backups are encrypted with an Argon2id key made from your master password (plus your Secret Key, if it's on), so even with a backup file in hand, brute-forcing a decent password is unrealistic on consumer hardware.</p>
         <p>Each individual field - title, username, password, URL, notes, custom fields, TOTP secret - is also bound to its row and column when encrypted, so an attacker who somehow tampered with the database file couldn't swap one field's encrypted blob into another column or another account.</p>
       </div>
     </details>
@@ -88,9 +89,10 @@
     <details class="qa">
       <summary>What changed if I had 1Key installed before the recent security update?</summary>
       <div class="qa-body">
-        <p>Existing installs are migrated automatically on the first unlock after the app update:</p>
+        <p>Existing installs are migrated automatically after the app update:</p>
         <ul>
-          <li>If your password verifier was using the older PBKDF2 algorithm, it's silently re-derived under Argon2id.</li>
+          <li>If your vault was created by an earlier version, its encryption key was made once, with PBKDF2, from the master password you chose when you set it up. You keep that key, and your entries stay as they are. 1Key now deletes the salt it was made with when the app starts, so the key can no longer be re-made from a password guess. New vaults get a random key instead.</li>
+          <li>If your password verifier was using the older PBKDF2 algorithm, it's silently re-derived under Argon2id the next time you unlock with your master password.</li>
           <li>Auth metadata (verifier, PIN hash, wrapped vault key) is moved from regular storage into <code>EncryptedSharedPreferences</code>.</li>
           <li>Existing credentials are re-encrypted in the background under the new HKDF subkey scheme with per-field authentication. Your <code>updated_at</code> timestamps are preserved.</li>
         </ul>
@@ -112,7 +114,7 @@
     <details class="qa">
       <summary>Why does unlocking or creating a vault take a few seconds?</summary>
       <div class="qa-body">
-        <p>That delay is <b>Argon2id</b> allocating 64 MiB of RAM and running three passes over it to turn your master password into the encryption key. The slowness <em>is</em> the feature - it makes guessing your password too expensive to be practical, even for an attacker with serious hardware.</p>
+        <p>That delay is <b>Argon2id</b> allocating 64 MiB of RAM and running three passes over it (at the default strength) to check your master password. The slowness <em>is</em> the feature - it makes guessing your password too expensive to be practical, even for an attacker with serious hardware.</p>
       </div>
     </details>
 
@@ -144,7 +146,7 @@
     <details class="qa">
       <summary>Can the developer (or anyone else) see my passwords?</summary>
       <div class="qa-body">
-        <p>No. Your data never leaves your device, so there's literally no path for anyone - developer, Google, your network - to access it. Decryption requires your master password, which only you have.</p>
+        <p>No. Your data never leaves your device, so there's literally no path for anyone - developer, Google, your network - to access it. Opening the vault needs your master password (or the PIN or biometric you set up on this phone), which only you have.</p>
       </div>
     </details>
 
