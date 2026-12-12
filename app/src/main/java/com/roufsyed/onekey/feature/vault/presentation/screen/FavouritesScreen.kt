@@ -18,6 +18,7 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import com.roufsyed.onekey.core.presentation.util.oneKeyTopBarColors
+import com.roufsyed.onekey.core.presentation.util.showDeleteMessage
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.FrameRateCategory
@@ -110,10 +111,9 @@ fun FavouritesScreen(
                             if (n == 1) "Deleted"
                             else "$n credentials deleted"
                     }
-                    val result = snackbarHostState.showSnackbar(
+                    val result = snackbarHostState.showDeleteMessage(
                         message = message,
-                        actionLabel = if (event.kind == DeleteKind.SOFT) "Undo" else null,
-                        withDismissAction = false,
+                        undoable = event.kind == DeleteKind.SOFT,
                     )
                     if (result == SnackbarResult.ActionPerformed &&
                         event.kind == DeleteKind.SOFT

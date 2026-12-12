@@ -36,6 +36,7 @@ import androidx.navigation.navArgument
 import com.roufsyed.onekey.core.domain.model.CredentialType
 import com.roufsyed.onekey.core.presentation.animation.UnlockOverlay
 import com.roufsyed.onekey.core.presentation.chip.SyncChip
+import com.roufsyed.onekey.core.presentation.util.showDeleteMessage
 import com.roufsyed.onekey.core.presentation.viewmodel.AppViewModel
 import com.roufsyed.onekey.feature.auth.presentation.screen.ChangePasswordScreen
 import com.roufsyed.onekey.feature.auth.presentation.screen.LockScreen
@@ -376,13 +377,12 @@ fun OneKeyNavGraph(
                             // an Undo action that restores the credential via AppViewModel
                             // (which holds the use case across the back-stack pop).
                             snackbarScope.launch {
-                                val result = snackbarHostState.showSnackbar(
+                                val result = snackbarHostState.showDeleteMessage(
                                     message = when (kind) {
                                         DeleteKind.SOFT -> "Moved to recycle bin"
                                         DeleteKind.HARD -> "Deleted"
                                     },
-                                    actionLabel = if (kind == DeleteKind.SOFT) "Undo" else null,
-                                    withDismissAction = false,
+                                    undoable = kind == DeleteKind.SOFT,
                                 )
                                 if (result == SnackbarResult.ActionPerformed &&
                                     kind == DeleteKind.SOFT
