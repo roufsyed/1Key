@@ -1,6 +1,7 @@
 package com.roufsyed.onekey.core.presentation.message
 
 import com.roufsyed.onekey.core.domain.usecase.CombineOutcome
+import com.roufsyed.onekey.core.domain.usecase.PasskeyMoveOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -142,6 +143,26 @@ class AppMessageCenterTest {
         val gone = appMessageDisplay(AppMessage.CombineEntryGone) { error("no title is read") }
         assertEquals("This entry is no longer in the vault.", gone.text)
         assertFalse(gone.long)
+    }
+
+    @Test fun a_passkey_move_names_the_entry_it_moved_to_when_shown() = runTest {
+        val read = mutableListOf<String>()
+        val moved = AppMessage.PasskeyMoveEnded(PasskeyMoveOutcome.MOVED, "t")
+        assertEquals(AppMessageDisplay("Passkey moved to \"GitHub\"", long = false), appMessageDisplay(moved) { id -> read += id; "GitHub" })
+        assertEquals(listOf("t"), read)
+        assertEquals("Passkey moved.", appMessageDisplay(moved) { null }.text)
+    }
+
+    @Test fun a_passkey_move_that_changed_nothing_says_so_and_stays_up_longer() = runTest {
+        val texts = mapOf(
+            PasskeyMoveOutcome.CHANGED to "This passkey or one of the entries changed. Nothing was moved.",
+            PasskeyMoveOutcome.NOT_READY to "1Key is still updating your vault. Try again in a moment.",
+            PasskeyMoveOutcome.FAILED to "Couldn't move this passkey. Nothing was moved.",
+        )
+        texts.forEach { (outcome, text) ->
+            val display = appMessageDisplay(AppMessage.PasskeyMoveEnded(outcome, "t")) { error("no title is read") }
+            assertEquals(AppMessageDisplay(text, long = true), display)
+        }
     }
 
     private companion object {

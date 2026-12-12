@@ -60,6 +60,9 @@ import com.roufsyed.onekey.feature.twofa.presentation.screen.QrScannerScreen
 import com.roufsyed.onekey.feature.twofa.presentation.screen.TwoFaListScreen
 import com.roufsyed.onekey.feature.vault.presentation.combine.CombineScreen
 import com.roufsyed.onekey.feature.vault.presentation.combine.CombineViewModel
+import com.roufsyed.onekey.feature.vault.presentation.movepasskey.MovePasskeyScreen
+import com.roufsyed.onekey.feature.vault.presentation.movepasskey.MovePasskeyViewModel
+import com.roufsyed.onekey.feature.vault.presentation.movepasskey.PasskeyMovedResult
 import com.roufsyed.onekey.feature.vault.presentation.screen.CredentialDetailScreen
 import com.roufsyed.onekey.feature.vault.presentation.screen.FavouritesScreen
 import com.roufsyed.onekey.feature.vault.presentation.screen.passkey.PasskeyListScreen
@@ -94,6 +97,12 @@ sealed class Screen(val route: String) {
     /** Combining [CombineViewModel.SURVIVOR_ID_ARG], the entry that stays, with one picked on the screen. */
     data object Combine : Screen("combine/{${CombineViewModel.SURVIVOR_ID_ARG}}") {
         fun createRoute(survivorId: String) = "combine/$survivorId"
+    }
+    /** Moving passkey [MovePasskeyViewModel.PASSKEY_ID_ARG] from entry [MovePasskeyViewModel.CREDENTIAL_ID_ARG] to one picked on the screen. */
+    data object MovePasskey : Screen(
+        "passkey/move/{${MovePasskeyViewModel.CREDENTIAL_ID_ARG}}/{${MovePasskeyViewModel.PASSKEY_ID_ARG}}",
+    ) {
+        fun createRoute(credentialId: String, passkeyId: String) = "passkey/move/$credentialId/$passkeyId"
     }
     data object TwoFaList : Screen("two_fa_list")
     data object Passkeys : Screen("passkeys")
@@ -351,7 +360,11 @@ fun OneKeyNavGraph(
                         navArgument("initialTag") { type = NavType.StringType; defaultValue = "" },
                         navArgument("initialType") { type = NavType.StringType; defaultValue = "" },
                     ),
-                ) {
+                ) { backStackEntry ->
+                    // Where one of this entry's passkeys just moved, left by the move screen.
+                    val movedResults = backStackEntry.savedStateHandle
+                    val passkeyMovedTo by remember(movedResults) { PasskeyMovedResult.observe(movedResults) }
+                        .collectAsStateWithLifecycle()
                     CredentialDetailScreen(
                         onBack = { navController.popBackStack() },
                         onDeleted = { kind, credentialId ->
@@ -388,6 +401,15 @@ fun OneKeyNavGraph(
                             navController.navigate(Screen.CredentialDetail.createRoute(newId))
                         },
                         onCombine = { id -> navController.navigate(Screen.Combine.createRoute(id)) },
+                        onMovePasskey = { credentialId, passkeyId ->
+                            // Single top, so a double tap on the button opens one screen.
+                            navController.navigate(Screen.MovePasskey.createRoute(credentialId, passkeyId)) {
+                                launchSingleTop = true
+                            }
+                        },
+                        passkeyMovedTo = passkeyMovedTo,
+                        // Read when the message ends: a lock that cut it short keeps it for after unlock.
+                        onPasskeyMovedEnded = { PasskeyMovedResult.ended(movedResults, vaultUnlocked = isUnlocked) },
                     )
                 }
 
@@ -400,6 +422,30 @@ fun OneKeyNavGraph(
                             // Pops this screen only, back to the entry that stays. The close
                             // request arrives only while this screen is resumed, so it is on top.
                             if (navController.currentBackStackEntry?.id == backStackEntry.id) navController.popBackStack()
+                        },
+                    )
+                }
+
+                composable(
+                    route = Screen.MovePasskey.route,
+                    arguments = listOf(
+                        navArgument(MovePasskeyViewModel.CREDENTIAL_ID_ARG) { type = NavType.StringType },
+                        navArgument(MovePasskeyViewModel.PASSKEY_ID_ARG) { type = NavType.StringType },
+                    ),
+                ) { backStackEntry ->
+                    MovePasskeyScreen(
+                        onClose = {
+                            if (navController.currentBackStackEntry?.id == backStackEntry.id) navController.popBackStack()
+                        },
+                        onMoved = { targetId ->
+                            // The entry the passkey left, under this screen, says where it went.
+                            // The result arrives only while this screen is resumed, so it is on top.
+                            val onTop = navController.currentBackStackEntry?.id == backStackEntry.id
+                            if (onTop) {
+                                navController.previousBackStackEntry?.savedStateHandle?.let { PasskeyMovedResult.leave(it, targetId) }
+                                navController.popBackStack()
+                            }
+                            onTop
                         },
                     )
                 }

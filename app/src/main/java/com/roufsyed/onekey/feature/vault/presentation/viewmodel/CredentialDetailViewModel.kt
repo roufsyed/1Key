@@ -18,6 +18,8 @@ import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.CredentialHistoryRepository
 import com.roufsyed.onekey.core.domain.model.PasskeySummary
 import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
+import com.roufsyed.onekey.feature.vault.presentation.movepasskey.PasskeyMovedMessage
+import com.roufsyed.onekey.feature.vault.presentation.movepasskey.PasskeyMovedMessageReader
 import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import com.roufsyed.onekey.core.domain.repository.NotesDisplayPrefsRepository
@@ -78,6 +80,7 @@ class CredentialDetailViewModel @Inject constructor(
     private val autoLockManager: AutoLockManager,
     private val appPrefs: AppPreferencesRepository,
     private val notesDisplayPrefs: NotesDisplayPrefsRepository,
+    private val passkeyMovedMessageReader: PasskeyMovedMessageReader,
 ) : ViewModel() {
 
     /**
@@ -199,6 +202,14 @@ class CredentialDetailViewModel @Inject constructor(
     fun deletePasskey(passkeyId: String) {
         viewModelScope.launch { passkeyRepository.deleteById(passkeyId) }
     }
+
+    /**
+     * The message after one of this entry's passkeys moved to [targetId]: that
+     * entry's title, and whether anything is left here. Read when it is shown,
+     * so it describes this entry as it is then.
+     */
+    suspend fun passkeyMovedMessage(targetId: String): PasskeyMovedMessage =
+        passkeyMovedMessageReader.read((_uiState.value as? CredentialDetailUiState.Success)?.credential, targetId)
 
     init {
         if (credentialId == null) {

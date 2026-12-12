@@ -66,6 +66,7 @@ import com.roufsyed.onekey.core.domain.model.OtpParams
 import com.roufsyed.onekey.core.domain.model.OtpType
 import com.roufsyed.onekey.core.domain.model.Tag
 import com.roufsyed.onekey.core.presentation.lockaware.LockAwareDialog
+import com.roufsyed.onekey.feature.vault.presentation.movepasskey.PasskeyMovedMessage
 import com.roufsyed.onekey.feature.vault.presentation.screen.passkey.PasskeysSection
 import com.roufsyed.onekey.core.domain.model.PasskeySummary
 import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
@@ -155,6 +156,10 @@ fun CredentialDetailScreen(
     onDeleted: (DeleteKind, String) -> Unit,
     onSavedNew: (String) -> Unit,
     onCombine: (String) -> Unit,
+    onMovePasskey: (credentialId: String, passkeyId: String) -> Unit,
+    /** The entry one of this entry's passkeys just moved to, until [onPasskeyMovedEnded]. */
+    passkeyMovedTo: String?,
+    onPasskeyMovedEnded: () -> Unit,
     viewModel: CredentialDetailViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -223,6 +228,10 @@ fun CredentialDetailScreen(
                     onBack = onBack,
                     onToggleFavorite = viewModel::toggleFavorite,
                     onCombine = { onCombine(state.credential.id) },
+                    onMovePasskey = { passkeyId -> onMovePasskey(state.credential.id, passkeyId) },
+                    passkeyMovedTo = passkeyMovedTo,
+                    passkeyMovedMessage = viewModel::passkeyMovedMessage,
+                    onPasskeyMovedEnded = onPasskeyMovedEnded,
                 )
             }
         }
@@ -277,6 +286,10 @@ private fun CredentialViewContent(
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
     onCombine: () -> Unit,
+    onMovePasskey: (String) -> Unit,
+    passkeyMovedTo: String?,
+    passkeyMovedMessage: suspend (String) -> PasskeyMovedMessage,
+    onPasskeyMovedEnded: () -> Unit,
 ) {
     // rememberSaveable so config changes (rotation, multi-window resize, fold) don't
     // collapse the delete-confirm dialog, drop the password back to masked, or fold the
@@ -335,6 +348,26 @@ private fun CredentialViewContent(
     LaunchedEffect(notesEvent) {
         notesEvent.collect { message ->
             snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    // A passkey just moved from this entry: say where it went, and when nothing
+    // else is left here, offer Delete, which only opens the delete dialog.
+    val inRecycleBinNow by rememberUpdatedState(isInRecycleBin)
+    LaunchedEffect(passkeyMovedTo) {
+        val targetId = passkeyMovedTo ?: return@LaunchedEffect
+        try {
+            val message = passkeyMovedMessage(targetId)
+            val result = snackbarHostState.showSnackbar(
+                message = message.text,
+                actionLabel = if (message.offersDelete) "Delete" else null,
+                withDismissAction = message.offersDelete,
+                duration = if (message.offersDelete) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed && !inRecycleBinNow) showDeleteDialog = true
+        } finally {
+            // Shown, dismissed, or cut short by Edit or by leaving this screen.
+            onPasskeyMovedEnded()
         }
     }
 
@@ -513,7 +546,12 @@ private fun CredentialViewContent(
             }
             // Passkeys owned by this entry (view mode only; nothing to edit, only delete).
             if (passkeys.isNotEmpty()) {
-                PasskeysSection(passkeys = passkeys, onDelete = onDeletePasskey)
+                PasskeysSection(
+                    passkeys = passkeys,
+                    onDelete = onDeletePasskey,
+                    // An entry in the recycle bin is restored before its passkeys move.
+                    onMove = if (isInRecycleBin) null else onMovePasskey,
+                )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
             }
             // Fields without a value are never saved any more; skip any an earlier

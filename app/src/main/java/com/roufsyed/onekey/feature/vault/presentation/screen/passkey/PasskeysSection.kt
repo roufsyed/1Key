@@ -21,12 +21,14 @@ import com.roufsyed.onekey.core.domain.model.PasskeySummary
  * Read-only list of the passkeys attached to a credential, in view mode of the
  * detail screen: one card per passkey with the full record laid out line by
  * line. Rows and the delete confirmation are shared with the Passkeys tab
- * ([PasskeyRow], [DeletePasskeyDialog]).
+ * ([PasskeyRow], [DeletePasskeyDialog]). A row has a move button only when
+ * [onMove] is supplied; it is not for an entry in the recycle bin.
  */
 @Composable
 internal fun PasskeysSection(
     passkeys: List<PasskeySummary>,
     onDelete: (String) -> Unit,
+    onMove: ((String) -> Unit)? = null,
 ) {
     var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -41,6 +43,7 @@ internal fun PasskeysSection(
             Card(modifier = Modifier.fillMaxWidth()) {
                 PasskeyRow(
                     passkey = passkey,
+                    onMove = onMove?.let { move -> { move(passkey.id) } },
                     onDelete = { pendingDelete = passkey.id },
                     detailed = true,
                     modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 14.dp, bottom = 16.dp),

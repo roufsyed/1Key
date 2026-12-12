@@ -1,6 +1,7 @@
 package com.roufsyed.onekey.core.presentation.message
 
 import com.roufsyed.onekey.core.domain.usecase.CombineOutcome
+import com.roufsyed.onekey.core.domain.usecase.PasskeyMoveOutcome
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +24,9 @@ sealed interface AppMessage {
 
     /** The entry a combine review started from left the vault, so the review closed. */
     data object CombineEntryGone : AppMessage
+
+    /** A passkey move ended with [outcome] after its screen was gone; [targetId] is the entry it was moving to. */
+    data class PasskeyMoveEnded(val outcome: PasskeyMoveOutcome, val targetId: String) : AppMessage
 }
 
 /**

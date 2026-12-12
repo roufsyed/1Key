@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Key
@@ -46,13 +47,15 @@ import com.roufsyed.onekey.core.presentation.util.toFormattedDateTime
  * Shared by the Passkeys tab (compact: one context line, no actions; the row's
  * container opens the vault entry) and the credential detail section
  * ([detailed]: created, last used and where it works on their own lines, with
- * a delete button that the caller confirms through [DeletePasskeyDialog]).
- * The button appears only when [onDelete] is supplied.
+ * a move button and a delete button that the caller confirms through
+ * [DeletePasskeyDialog]). Each button appears only when its action
+ * ([onMove], [onDelete]) is supplied.
  */
 @Composable
 internal fun PasskeyRow(
     passkey: PasskeySummary,
     modifier: Modifier = Modifier,
+    onMove: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     detailed: Boolean = false,
 ) {
@@ -82,6 +85,11 @@ internal fun PasskeyRow(
                 Text(site, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (showDomain) {
                     Text(passkey.rpId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onMove != null) {
+                IconButton(onClick = onMove) {
+                    Icon(Icons.AutoMirrored.Outlined.DriveFileMove, contentDescription = "Move passkey for ${passkey.rpId} to another entry")
                 }
             }
             if (onDelete != null) {
