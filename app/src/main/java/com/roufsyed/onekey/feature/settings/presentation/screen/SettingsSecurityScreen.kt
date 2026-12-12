@@ -905,8 +905,9 @@ fun SettingsSecurityScreen(
                         color = MaterialTheme.colorScheme.error,
                     )
                     Text(
-                        "These settings control how encryption keys are derived from " +
-                            "your master password. Higher values generally increase " +
+                        "These settings control how hard Argon2id works when it checks " +
+                            "your master password and when it makes the key for backups " +
+                            "you export. Higher values generally increase " +
                             "resistance to offline attacks but may increase unlock " +
                             "times and battery usage.",
                         color = MaterialTheme.colorScheme.error,

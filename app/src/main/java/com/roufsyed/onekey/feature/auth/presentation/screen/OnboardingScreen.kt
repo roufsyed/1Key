@@ -369,7 +369,7 @@ private fun WelcomePage(onNext: () -> Unit) {
         FeatureRow(
             icon = Icons.Default.Security,
             title = "Military-grade encryption",
-            subtitle = "AES-256-GCM with PBKDF2 key derivation",
+            subtitle = "AES-256-GCM with a random 256-bit key",
         )
         Spacer(Modifier.height(20.dp))
         FeatureRow(
@@ -527,7 +527,7 @@ private fun CreateVaultPage(
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                "Your password is never stored. We derive an encryption key from it using PBKDF2 (310,000 iterations). Forget the password - lose access forever.",
+                "Your password is never stored. 1Key checks it with Argon2id before it opens your vault. Forget the password - lose access forever.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -715,7 +715,7 @@ private fun VaultReadyPage(onContinue: () -> Unit) {
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            "Your master password is the only key. Keep it safe - there is no recovery.",
+            "Keep your master password safe - there is no way to recover it.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -856,7 +856,7 @@ private fun VaultSetupStatusLine(isLoading: Boolean) {
     val staticHint = "This takes a few seconds - we're stretching your password so it's hard to crack."
     val loadingMessages = listOf(
         "Securing your vault…",
-        "Encrypting with your master password…",
+        "Stretching your master password…",
         "Almost done…",
     )
 
@@ -998,9 +998,9 @@ private fun SecretKeyCeremonyPage(
         Spacer(Modifier.height(8.dp))
         Text(
             "1Key just generated a 128-bit Secret Key on this device. We will " +
-                "mix it into your master password to derive the vault key, so " +
-                "a stolen backup file cannot be brute-forced from the password " +
-                "alone.",
+                "mix it into your master password when we check your password " +
+                "and when we encrypt your backups, so a stolen backup file " +
+                "cannot be brute-forced from the password alone.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

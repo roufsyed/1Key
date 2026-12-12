@@ -39,7 +39,7 @@ fun SettingsPrivacyPolicyScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                "Last updated: May 2026",
+                "Last updated: December 2026",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 4.dp),
@@ -53,12 +53,12 @@ fun SettingsPrivacyPolicyScreen(
 
             PolicySection("How your data is protected") {
                 PrivacyLine("Field-level encryption. Every credential field - title, username, password, URL, notes, custom fields, TOTP secret - is encrypted separately with AES-256-GCM. Each field's ciphertext is bound to its row and column, so an attacker can't swap encrypted blobs between accounts.")
-                PrivacyLine("Memory-hard password verification. Your master password is checked using Argon2id (64 MiB memory, 3 passes) - the OWASP-recommended algorithm. Even with the encrypted blobs in hand, brute-forcing is unrealistic on consumer hardware.")
+                PrivacyLine("Memory-hard password verification. Your master password is checked using Argon2id (64 MiB memory, 3 passes) - the OWASP-recommended algorithm. Even with a backup file in hand, brute-forcing a decent password is unrealistic on consumer hardware.")
                 PrivacyLine("Verifier kept off-disk-readable. The password verifier and PIN hash live in EncryptedSharedPreferences, encrypted at rest by an Android Keystore-bound key. Without live access to your phone's Keystore, an attacker can't read the verifier - meaning offline brute-forcing is not possible.")
-                PrivacyLine("Hardware-backed wrapping. The vault key is wrapped by a key inside the Android Keystore (TEE / StrongBox on supported devices). On Android 9+ unwrapping additionally requires the device to be unlocked.")
+                PrivacyLine("Random, hardware-wrapped vault key. The vault key is 256 random bits made on this device, not derived from your master password (vaults created by earlier versions keep their original key - see below). It is stored only wrapped by a key inside the Android Keystore (TEE / StrongBox on supported devices), and 1Key asks the Keystore to unwrap it only after your master password, PIN or biometric check passes. On Android 9+ unwrapping additionally requires the device to be unlocked.")
                 PrivacyLine("Subkey separation. Field encryption uses HKDF-derived subkeys, not the raw vault key - so different parts of the data are encrypted under keys derived for that purpose only.")
                 PrivacyLine("Memory hygiene. The unwrapped vault key only exists in memory while the vault is unlocked, and is dropped the moment auto-lock fires or you lock manually.")
-                PrivacyLine("Existing installs migrate automatically. Older vaults using the previous PBKDF2 verifier silently upgrade to Argon2id on the first unlock after the app update.")
+                PrivacyLine("Existing installs migrate automatically. Older vaults using the previous PBKDF2 verifier silently upgrade to Argon2id on the first unlock after the app update. Vaults created by earlier versions keep their vault key, which was made once from the master password with PBKDF2 when they were set up; 1Key now deletes the salt it was made with when the app starts, so the key can't be re-made from a password guess. Your entries stay as they are.")
             }
 
             PolicySection("Permissions we use") {
@@ -94,7 +94,7 @@ fun SettingsPrivacyPolicyScreen(
 
             PolicySection("Threat model - what 1Key does NOT defend against") {
                 PrivacyLine("These are not bugs. They are limits we want you to know about up front.")
-                PrivacyLine("A fully compromised device. If the OS itself is owned (root malware, a privilege-escalation exploit running as the same uid as 1Key, a debugger attached at the right moment), nothing in user-space can protect the in-memory vault key while the vault is unlocked. The app's sandbox is a guarantee from Android, not from us.")
+                PrivacyLine("A fully compromised device. If the OS itself is owned (root malware, a privilege-escalation exploit running as the same uid as 1Key, a debugger attached at the right moment), nothing in user-space can protect the in-memory vault key while the vault is unlocked. Such an attacker can also ask the Android Keystore to unwrap the vault key even while 1Key is locked, because the master password is checked by the app and is not needed to unwrap the key. The app's sandbox is a guarantee from Android, not from us.")
                 PrivacyLine("Loss of your master password. There is no reset, no recovery code, no support email. If you forget it, the vault is gone - and so are your encrypted backups, because they are encrypted with the same password. This is intentional: the only path to recovery would be us holding a copy of your password (which we refuse to do), or a multi-secret escrow system (which would need a server we have nowhere to run). Pick a password you can remember and store it somewhere physical if you need to.")
                 PrivacyLine("Theft of an already-unlocked device. If someone grabs your phone while the vault is unlocked, before auto-lock fires, the unlocked vault is readable. There is no remote wipe, no kill switch we can fire from elsewhere - we have nowhere to fire it from. Lower the inactivity-lock timeout if this matters to you.")
                 PrivacyLine("Biometric spoofing on an unlocked device. Android's class-2 biometric sensors (older fingerprint readers, weaker face unlock) can be fooled by good-quality fakes. The mitigation is to use a strong master password and treat biometric as convenience, not as a second factor.")

@@ -106,16 +106,16 @@ fun SecretKeyEnableExplainerScreen(
                             tint = MaterialTheme.colorScheme.primary,
                         )
                         Text(
-                            "Two-factor key derivation",
+                            "A second secret for your backups",
                             style = MaterialTheme.typography.titleMedium,
                         )
                     }
                     Text(
                         "Secret Key is a 128-bit random value 1Key generates on this " +
-                            "device and mixes into your master password before deriving " +
-                            "the vault key. Without both your master password AND your " +
-                            "Secret Key, nobody can derive the verifier - even if they " +
-                            "steal an encrypted backup file.",
+                            "device and mixes into your master password when it checks " +
+                            "your password and when it encrypts your backups. Without " +
+                            "both your master password AND your Secret Key, nobody can " +
+                            "open a stolen encrypted backup file.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }

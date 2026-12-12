@@ -46,12 +46,21 @@ fun SettingsFaqScreen(
                         "same authenticated cipher used by Signal, WhatsApp, and modern TLS. " +
                         "Authenticated means tampering with the encrypted bytes is detected on " +
                         "decryption rather than producing scrambled output.\n\n" +
-                        "The encryption key is derived from your master password using Argon2id " +
-                        "- a memory-hard algorithm that allocates 64 MiB of RAM per attempt. " +
+                        "The encryption key is 256 random bits made on your phone when you " +
+                        "create the vault - it is not made from your master password. It is " +
+                        "stored only wrapped by a key in the Android Keystore, and 1Key asks " +
+                        "the Keystore to unwrap it only after your master password, PIN or " +
+                        "biometric check passes. (If your vault was created by an earlier " +
+                        "version of 1Key, it keeps the key it got back then - see the " +
+                        "question about the security update below.)\n\n" +
+                        "Your master password is checked with Argon2id - a memory-hard " +
+                        "algorithm that uses 64 MiB of RAM per attempt by default. " +
                         "Memory-hard means it can't be cheaply parallelised on GPUs or rented " +
-                        "cloud farms the way older algorithms (like PBKDF2) can. Even with your " +
-                        "encrypted blobs in hand, brute-forcing a decent password is unrealistic " +
-                        "on consumer hardware.\n\n" +
+                        "cloud farms the way older algorithms (like PBKDF2) can. Backups are " +
+                        "encrypted with an Argon2id key made from your master password (plus " +
+                        "your Secret Key, if it's on), so even with a backup file in hand, " +
+                        "brute-forcing a decent password is unrealistic on consumer " +
+                        "hardware.\n\n" +
                         "Each individual field - title, username, password, URL, notes, custom " +
                         "fields, TOTP secret - is also bound to its row and column when " +
                         "encrypted, so an attacker who somehow tampered with the database file " +
@@ -111,10 +120,17 @@ fun SettingsFaqScreen(
                 )
                 FaqItem(
                     question = "What changed if I had 1Key installed before the recent security update?",
-                    answer = "Existing installs are migrated automatically on the first unlock " +
-                        "after the app update:\n\n" +
+                    answer = "Existing installs are migrated automatically after the app " +
+                        "update:\n\n" +
+                        "• If your vault was created by an earlier version, its encryption " +
+                        "key was made once, with PBKDF2, from the master password you chose " +
+                        "when you set it up. You keep that key, and your entries stay as " +
+                        "they are. 1Key now deletes the salt it was made with when the app " +
+                        "starts, so the key can no longer be re-made from a password guess. New " +
+                        "vaults get a random key instead.\n" +
                         "• If your password verifier was using the older PBKDF2 algorithm, it's " +
-                        "silently re-derived under Argon2id.\n" +
+                        "silently re-derived under Argon2id the next time you unlock with " +
+                        "your master password.\n" +
                         "• Auth metadata (verifier, PIN hash, wrapped vault key) is moved from " +
                         "regular storage into EncryptedSharedPreferences.\n" +
                         "• Existing credentials are re-encrypted in the background under the " +
@@ -125,8 +141,9 @@ fun SettingsFaqScreen(
                 )
                 FaqItem(
                     question = "Encryption strength - what do these settings mean?",
-                    answer = "Argon2id is the memory-hard function that turns your master " +
-                        "password into the AES-256 key that unlocks your vault. \"Memory-hard\" " +
+                    answer = "Argon2id is the memory-hard function that checks your master " +
+                        "password before 1Key unlocks your vault, and that makes the key for " +
+                        "backups you export. \"Memory-hard\" " +
                         "means it needs a large block of RAM to run, not just CPU - that makes " +
                         "it many times more expensive for an attacker to brute-force on GPU " +
                         "farms or rented cloud compute than older algorithms like PBKDF2.\n\n" +
@@ -179,9 +196,10 @@ fun SettingsFaqScreen(
                 FaqItem(
                     question = "Why does unlocking or creating a vault take a few seconds?",
                     answer = "That delay is Argon2id allocating 64 MiB of RAM and running " +
-                        "three passes over it to turn your master password into the encryption " +
-                        "key. The slowness is the feature - it makes guessing your password too " +
-                        "expensive to be practical, even for an attacker with serious hardware.",
+                        "three passes over it (at the default strength) to check your " +
+                        "master password. The slowness is the feature - it makes guessing " +
+                        "your password too expensive to be practical, even for an attacker " +
+                        "with serious hardware.",
                 )
             }
 
@@ -190,17 +208,17 @@ fun SettingsFaqScreen(
                 FaqItem(
                     question = "What is Secret Key, and why does 1Key recommend it?",
                     answer = "Secret Key is a 128-bit random value that 1Key mixes into your " +
-                        "master password before deriving the vault encryption key. It is " +
-                        "generated on this device, stored only on this device (wrapped inside " +
-                        "the Android Keystore), and printed onto your Emergency Kit so you can " +
-                        "keep an offline copy.\n\n" +
+                        "master password when it checks your password and when it encrypts " +
+                        "your backups. It is generated on this device, stored only on this " +
+                        "device (wrapped inside the Android Keystore), and printed onto your " +
+                        "Emergency Kit so you can keep an offline copy.\n\n" +
                         "What it buys you: even if an encrypted backup of your vault is " +
                         "leaked, an attacker needs BOTH your master password AND your Secret " +
                         "Key to decrypt it. A guess at your master password alone - no matter " +
                         "how much GPU time the attacker has - cannot brute-force a " +
                         "Secret-Key-protected backup, because the 128 bits of Secret Key " +
                         "entropy are not in the file.\n\n" +
-                        "This is the same model 1Password has used for years. New 1Key " +
+                        "1Password uses a similar idea. New 1Key " +
                         "installs default it on; existing installs can turn it on in " +
                         "Settings > Security > Secret Key.",
                 )
@@ -224,8 +242,8 @@ fun SettingsFaqScreen(
                         "authenticator app, a hardware key) that you present to a server when " +
                         "you sign in. 1Key has no server and no sign-in - there is nothing to " +
                         "present a 2FA token to.\n\n" +
-                        "Secret Key is a second secret you must possess to derive the vault " +
-                        "encryption key, on top of the master password you must know. In " +
+                        "Secret Key is a second secret you must have to open your encrypted " +
+                        "backups, on top of the master password you must know. In " +
                         "everyday terms it plays a similar role to 2FA (something you have, " +
                         "in addition to something you know), but the mechanism is " +
                         "cryptographic, not protocol-based, and it protects offline files - " +
@@ -279,10 +297,10 @@ fun SettingsFaqScreen(
                 FaqItem(
                     question = "What happens if I lose my master password but still have my Emergency Kit?",
                     answer = "Your data is still unrecoverable. The Secret Key only " +
-                        "supplements the master password; it never replaces it. 1Key derives " +
-                        "the vault encryption key from both inputs combined, and the master " +
-                        "password is the one that can be guessed by a human - the kit alone " +
-                        "carries no information about it.\n\n" +
+                        "supplements the master password; it never replaces it. 1Key checks " +
+                        "your password, and locks your backups, with both inputs combined, " +
+                        "and the master password is the one that can be guessed by a human - " +
+                        "the kit alone carries no information about it.\n\n" +
                         "There is no \"forgot password\" path. The kit is for the OTHER half " +
                         "of the equation: a leaked backup file alone (without the kit) " +
                         "cannot be brute-forced. The reverse - kit alone, without the " +
@@ -360,7 +378,8 @@ fun SettingsFaqScreen(
                     question = "Can the developer (or anyone else) see my passwords?",
                     answer = "No. Your data never leaves your device, so there's literally no " +
                         "path for anyone - developer, Google, your network - to access it. " +
-                        "Decryption requires your master password, which only you have.",
+                        "Opening the vault needs your master password (or the PIN or " +
+                        "biometric you set up on this phone), which only you have.",
                 )
                 FaqItem(
                     question = "Why does the app block screenshots by default?",

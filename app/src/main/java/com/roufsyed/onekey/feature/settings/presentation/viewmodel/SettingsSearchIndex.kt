@@ -222,7 +222,7 @@ internal fun buildSettingsIndex(): List<SettingsEntry> = listOf(
     ),
     SettingsEntry(
         title = "Secret Key",
-        subtitle = "128-bit two-factor key derivation, Emergency Kit, and QR recovery",
+        subtitle = "128-bit second secret, Emergency Kit, and QR recovery",
         sectionLabel = "Security",
         keywords = listOf(
             "secret key", "secret-key", "secretkey",

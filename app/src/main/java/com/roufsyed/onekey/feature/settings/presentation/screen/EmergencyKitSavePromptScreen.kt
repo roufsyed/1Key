@@ -208,7 +208,8 @@ fun EmergencyKitSavePromptScreen(
             Text(
                 "Your Secret Key has been generated. Save your Emergency Kit " +
                     "now - it carries the 128-bit value 1Key uses (alongside " +
-                    "your master password) to derive your vault key.",
+                    "your master password) to check your password and to lock " +
+                    "your backups.",
                 style = MaterialTheme.typography.bodyMedium,
             )
 

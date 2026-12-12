@@ -84,8 +84,8 @@ fun SecretKeyDisableConfirmDialog(
                 Text(
                     "Turning Secret Key off drops the 128-bit Secret Key from " +
                         "this device and re-derives your verifier from your " +
-                        "master password alone. This device returns to " +
-                        "single-factor key derivation.",
+                        "master password alone. Your password check and future " +
+                        "backups will use your master password only.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Text(
