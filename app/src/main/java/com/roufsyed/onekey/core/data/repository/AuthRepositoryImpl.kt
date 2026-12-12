@@ -243,16 +243,45 @@ class AuthRepositoryImpl @Inject constructor(
         if (authPrefs.contains(SP_SALT)) authPrefs.edit().remove(SP_SALT).commit()
     }
 
+    /** A new vault key's wrapped bytes, and which Keystore key wrapped them. */
+    private class WrappedVaultKey(val data: EncryptedData, val upgradedKeystore: Boolean)
+
     /**
-     * Makes the key for a new vault and wraps it with the Keystore key. The key is
+     * Makes the key for a new vault and wraps it with a Keystore key. The key is
      * random ([CryptoManager.generateVaultKey]), not derived from the master password,
-     * so sign-up stores no salt. One function for every sign-up path, so they cannot
-     * drift apart.
+     * so sign-up stores no salt. On API 28+ the wrap uses the upgraded key, which only
+     * works while the phone is unlocked, so a new vault never waits on the legacy key
+     * (no unlocked-device flag) for its first master-password unlock. If the upgraded
+     * key cannot be made, the vault starts on the legacy key, the same tolerance as
+     * [migrateKeystoreKey], and that unlock tries the upgrade again. One function for
+     * every sign-up path, so they cannot drift apart.
      */
-    private fun newWrappedVaultKey(): Pair<javax.crypto.SecretKey, EncryptedData> {
+    private fun newWrappedVaultKey(): Pair<javax.crypto.SecretKey, WrappedVaultKey> {
         val vaultKey = crypto.generateVaultKey()
-        val wrapped = crypto.wrapKey(vaultKey, crypto.getOrCreateLegacyKeystoreKey())
-        return vaultKey to wrapped
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val data = crypto.wrapKey(vaultKey, crypto.createUpgradedKeystoreKey())
+                return vaultKey to WrappedVaultKey(data, upgradedKeystore = true)
+            } catch (_: Exception) {
+                // Fall through to the legacy key; see the KDoc.
+            }
+        }
+        val data = crypto.wrapKey(vaultKey, crypto.getOrCreateLegacyKeystoreKey())
+        return vaultKey to WrappedVaultKey(data, upgradedKeystore = false)
+    }
+
+    /** Writes [wrapped] where [unwrapStoredKey] looks for the Keystore key that made it. */
+    private fun SharedPreferences.Editor.putWrappedVaultKey(wrapped: WrappedVaultKey) {
+        val ct = wrapped.data.ciphertext.encodeBase64()
+        val iv = wrapped.data.iv.encodeBase64()
+        if (wrapped.upgradedKeystore) {
+            putString(SP_WRAPPED_KEY_CT_V2, ct)
+            putString(SP_WRAPPED_KEY_IV_V2, iv)
+        } else {
+            putString(SP_WRAPPED_KEY_CT, ct)
+            putString(SP_WRAPPED_KEY_IV, iv)
+        }
+        putBoolean(SP_KEYSTORE_UPGRADED, wrapped.upgradedKeystore)
     }
 
     override fun isSetupComplete(): Flow<Boolean> = flow {
@@ -274,8 +303,7 @@ class AuthRepositoryImpl @Inject constructor(
 
             authPrefs.edit().apply {
                 putBoolean(SP_SETUP_COMPLETE, true)
-                putString(SP_WRAPPED_KEY_CT, wrapped.ciphertext.encodeBase64())
-                putString(SP_WRAPPED_KEY_IV, wrapped.iv.encodeBase64())
+                putWrappedVaultKey(wrapped)
                 putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
                 putInt(SP_KDF_VERSION, KDF_ARGON2ID)
             }.commit()
@@ -295,7 +323,7 @@ class AuthRepositoryImpl @Inject constructor(
 
         // The vault key is random and comes from neither the password nor the
         // SK; the SK mixes into the verifier only. The wrap is the same as for
-        // every other vault, so the unlock and Keystore upgrade paths are shared.
+        // every other vault (newWrappedVaultKey), so the unlock path is shared.
         val (vaultKey, wrapped) = newWrappedVaultKey()
 
         // Verifier IS SK-aware. K_verifier = Argon2id(MP || SK, salt, Standard
@@ -327,8 +355,7 @@ class AuthRepositoryImpl @Inject constructor(
         // missing - bricking the next unlock attempt.
         authPrefs.edit().apply {
             putBoolean(SP_SETUP_COMPLETE, true)
-            putString(SP_WRAPPED_KEY_CT, wrapped.ciphertext.encodeBase64())
-            putString(SP_WRAPPED_KEY_IV, wrapped.iv.encodeBase64())
+            putWrappedVaultKey(wrapped)
             putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
             putInt(SP_KDF_VERSION, KDF_ARGON2ID)
             putBoolean(SP_SECRET_KEY_ENABLED, true)
@@ -411,8 +438,7 @@ class AuthRepositoryImpl @Inject constructor(
         // the next unlock.
         authPrefs.edit().apply {
             putBoolean(SP_SETUP_COMPLETE, true)
-            putString(SP_WRAPPED_KEY_CT, wrapped.ciphertext.encodeBase64())
-            putString(SP_WRAPPED_KEY_IV, wrapped.iv.encodeBase64())
+            putWrappedVaultKey(wrapped)
             putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
             putInt(SP_KDF_VERSION, KDF_ARGON2ID)
             putBoolean(SP_SECRET_KEY_ENABLED, true)
@@ -830,6 +856,8 @@ class AuthRepositoryImpl @Inject constructor(
     }
 
     // ── Silent Keystore migration (API >= 28) ─────────────────────────────────
+    // For vaults still on the legacy key: made before sign-up switched to the
+    // upgraded key, or whose upgraded key could not be made at sign-up.
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
     private suspend fun migrateKeystoreKey(vaultKey: javax.crypto.SecretKey) {

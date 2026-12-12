@@ -13,6 +13,9 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.security.CapacitySnapshot
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
+import com.roufsyed.onekey.core.security.EncryptedData
+import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V1
+import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V2
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.KdfPreset
@@ -55,10 +58,11 @@ import javax.crypto.spec.SecretKeySpec
  * a random key and keeps no salt, and the salt older versions kept is deleted at start-up.
  * With a salt on the device, anyone who can read the auth store could test guesses at the
  * master password against the vault key at PBKDF2 speed, skipping Argon2id and the Secret
- * Key.
+ * Key. On API 28+ a new vault also starts on the upgraded Keystore key, which works only
+ * while the phone is unlocked, instead of waiting for its first master-password unlock.
  *
- * Runs the real [AuthRepositoryImpl]. Robolectric has no AndroidKeyStore, so a software
- * key stands in for the Keystore key and the Secret Key wrapper keeps the key in memory;
+ * Runs the real [AuthRepositoryImpl]. Robolectric has no AndroidKeyStore, so software
+ * keys stand in for the two Keystore keys and the Secret Key wrapper keeps the key in memory;
  * Argon2id needs a native library the host JVM lacks, so a salted SHA-256 stands in (same
  * password and salt, same key, so the password check still round-trips).
  */
@@ -100,7 +104,7 @@ class AuthRepositoryImplVaultKeyTest {
         val holder = VaultKeyHolder()
         val repo = repo(holder)
         assertSuccess(repo.setupMasterPassword(password.toCharArray()))
-        assertNoPasswordDerivedKey(holder)
+        assertFreshVaultKey(holder)
         assertUnlocksToTheSameKey(repo, holder)
     }
 
@@ -108,7 +112,7 @@ class AuthRepositoryImplVaultKeyTest {
         val holder = VaultKeyHolder()
         val repo = repo(holder)
         assertSuccess(repo.setupMasterPasswordWithSecretKey(password.toCharArray(), secretKey.copyOf()))
-        assertNoPasswordDerivedKey(holder)
+        assertFreshVaultKey(holder)
         assertUnlocksToTheSameKey(repo, holder)
     }
 
@@ -116,8 +120,35 @@ class AuthRepositoryImplVaultKeyTest {
         val holder = VaultKeyHolder()
         val repo = repo(holder)
         assertSuccess(repo.setupWithSecretKeyFromBackup(password.toCharArray(), secretKey.copyOf()))
-        assertNoPasswordDerivedKey(holder)
+        assertFreshVaultKey(holder)
         assertUnlocksToTheSameKey(repo, holder)
+    }
+
+    @Test fun sign_up_wraps_the_key_with_the_keystore_key_that_needs_an_unlocked_phone() = runBlocking {
+        val holder = VaultKeyHolder()
+        assertSuccess(repo(holder).setupMasterPasswordWithSecretKey(password.toCharArray(), secretKey.copyOf()))
+
+        assertTrue("New vaults start on the upgraded key", prefs.getBoolean("ks_upgraded", false))
+        assertFalse("Nothing is wrapped by the legacy key", prefs.contains("wrapped_key_ct"))
+        val stored = EncryptedData(prefs.bytes("wrapped_key_ct_v2"), prefs.bytes("wrapped_key_iv_v2"))
+        assertArrayEquals(holder.requireKey().encoded, crypto.unwrapKey(stored, crypto.upgradedKey).encoded)
+    }
+
+    @Test fun sign_up_falls_back_to_the_legacy_key_and_a_password_unlock_upgrades_it() = runBlocking {
+        crypto.failUpgradedKey = true
+        val holder = VaultKeyHolder()
+        val repo = repo(holder)
+        assertSuccess(repo.setupMasterPassword(password.toCharArray()))
+        assertFalse("Starts on the legacy key", prefs.getBoolean("ks_upgraded", true))
+        assertTrue(prefs.contains("wrapped_key_ct"))
+
+        assertUnlocksToTheSameKey(repo, holder) // the upgrade fails again, quietly
+        assertFalse(prefs.getBoolean("ks_upgraded", true))
+
+        crypto.failUpgradedKey = false
+        assertUnlocksToTheSameKey(repo, holder) // this unlock upgrades it
+        assertTrue("Moved to the upgraded key", prefs.getBoolean("ks_upgraded", false))
+        assertUnlocksToTheSameKey(repo, holder) // and it still opens afterwards
     }
 
     @Test fun a_vault_key_is_32_random_bytes() {
@@ -146,15 +177,18 @@ class AuthRepositoryImplVaultKeyTest {
 
     @Test fun an_older_vault_still_unlocks_to_its_own_key_once_the_salt_is_gone() = runBlocking {
         // The vault an older version left: its key made with PBKDF2 from the password,
-        // wrapped by the Keystore, with the salt kept beside it.
+        // wrapped by the legacy Keystore key, with the salt kept beside it.
         assertSuccess(repo().setupMasterPassword(password.toCharArray()))
         val salt = crypto.generateSalt()
         val oldKey = CryptoManager().deriveKeyFromPassword(password.toCharArray(), salt)
-        val wrapped = crypto.wrapKey(oldKey, crypto.deviceKey)
+        val wrapped = crypto.wrapKey(oldKey, crypto.legacyKey)
         prefs.edit()
             .putString("vault_salt", salt.base64())
             .putString("wrapped_key_ct", wrapped.ciphertext.base64())
             .putString("wrapped_key_iv", wrapped.iv.base64())
+            .putBoolean("ks_upgraded", false)
+            .remove("wrapped_key_ct_v2")
+            .remove("wrapped_key_iv_v2")
             .commit()
 
         // The app starts again on the new version.
@@ -163,6 +197,7 @@ class AuthRepositoryImplVaultKeyTest {
 
         assertFalse("The salt must be gone", prefs.contains("vault_salt"))
         assertArrayEquals("The vault key must not change", oldKey.encoded, holder.requireKey().encoded)
+        assertTrue("The password unlock moves it to the upgraded key", prefs.getBoolean("ks_upgraded", false))
     }
 
     @Test fun a_salt_in_the_oldest_store_is_not_carried_over() = runBlocking {
@@ -182,10 +217,11 @@ class AuthRepositoryImplVaultKeyTest {
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
-    private fun assertNoPasswordDerivedKey(holder: VaultKeyHolder) {
+    private fun assertFreshVaultKey(holder: VaultKeyHolder) {
         assertEquals("Sign-up must not derive the vault key with PBKDF2", 0, crypto.pbkdf2Calls.get())
         assertFalse("Sign-up must not keep a vault salt", prefs.contains("vault_salt"))
         assertEquals(32, holder.requireKey().encoded.size)
+        assertTrue("Sign-up must use the upgraded Keystore key", prefs.getBoolean("ks_upgraded", false))
     }
 
     private suspend fun assertUnlocksToTheSameKey(repo: AuthRepositoryImpl, holder: VaultKeyHolder) {
@@ -217,12 +253,30 @@ class AuthRepositoryImplVaultKeyTest {
     private fun ByteArray.base64(): String =
         android.util.Base64.encodeToString(this, android.util.Base64.NO_WRAP)
 
-    /** Counts PBKDF2 calls; stands in for the Keystore key and for Argon2id. */
+    private fun SharedPreferences.bytes(name: String): ByteArray =
+        android.util.Base64.decode(checkNotNull(getString(name, null)) { "$name is missing" }, android.util.Base64.NO_WRAP)
+
+    /** Counts PBKDF2 calls; stands in for the two Keystore keys and for Argon2id. */
     private class TestCrypto : CryptoManager() {
         val pbkdf2Calls = AtomicInteger()
-        val deviceKey: SecretKey = SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
+        val legacyKey: SecretKey = SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
+        val upgradedKey: SecretKey = SecretKeySpec(ByteArray(32) { (it + 64).toByte() }, "AES")
+        @Volatile var failUpgradedKey = false
+        @Volatile private var upgradedKeyMade = false
 
-        override fun getOrCreateLegacyKeystoreKey(): SecretKey = deviceKey
+        override fun getOrCreateLegacyKeystoreKey(): SecretKey = legacyKey
+
+        override fun createUpgradedKeystoreKey(): SecretKey {
+            if (failUpgradedKey) throw java.security.ProviderException("No upgraded key in this test")
+            upgradedKeyMade = true
+            return upgradedKey
+        }
+
+        override fun loadKeystoreKey(alias: String): SecretKey? = when (alias) {
+            KEYSTORE_ALIAS_V2 -> upgradedKey.takeIf { upgradedKeyMade }
+            KEYSTORE_ALIAS_V1 -> legacyKey
+            else -> null
+        }
 
         override fun deriveKeyFromPassword(password: CharArray, salt: ByteArray): SecretKey {
             pbkdf2Calls.incrementAndGet()

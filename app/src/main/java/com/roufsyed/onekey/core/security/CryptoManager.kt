@@ -21,13 +21,14 @@ import javax.inject.Singleton
 
 private const val ANDROID_KEYSTORE = "AndroidKeyStore"
 
-// Legacy alias - no setUnlockedDeviceRequired. Every sign-up wraps the new vault key
-// under it; on API >= 28 the first master-password unlock moves the key to the
-// upgraded alias. API < 28 devices, where the upgrade cannot be applied, stay on it.
+// Legacy alias - no setUnlockedDeviceRequired. New vaults use it only on API < 28, or
+// when the upgraded key cannot be made at sign-up. Vaults made on it by older versions
+// move to the upgraded alias at their first master-password unlock on API >= 28.
 internal const val KEYSTORE_ALIAS_V1 = "onekey_master"
 
-// Upgraded alias - setUnlockedDeviceRequired(true) on API >= 28. Written during
-// the one-time silent Keystore migration that runs after the first successful unlock.
+// Upgraded alias - setUnlockedDeviceRequired(true) on API >= 28. New vaults are wrapped
+// under it at sign-up; vaults still on the legacy alias move to it during the one-time
+// silent Keystore migration at their first master-password unlock.
 internal const val KEYSTORE_ALIAS_V2 = "onekey_master_v2"
 
 private const val TAG_CRYPTO = "CryptoManager"
@@ -104,9 +105,11 @@ open class CryptoManager @Inject constructor() {
      *  - Any other exception (a true KeyStore failure, an invalid spec, etc.)
      *    propagates to the caller. [AuthRepositoryImpl] wraps the call sites
      *    so the user lands on a setup-failed flow rather than a crash.
-     *  - If BOTH attempts fail, the second exception bubbles up. The migration
-     *    call site in [AuthRepositoryImpl.migrateKeystoreKey] catches it and
-     *    keeps the V1 key for that boot, retrying on the next unlock.
+     *  - If BOTH attempts fail, the second exception bubbles up. For the V2
+     *    alias, sign-up ([AuthRepositoryImpl.newWrappedVaultKey]) catches it and
+     *    starts the vault on the V1 key, and the migration call site
+     *    ([AuthRepositoryImpl.migrateKeystoreKey]) catches it and keeps the V1
+     *    key for that boot, retrying on the next master-password unlock.
      *
      * On API < 28 the StrongBox block is skipped entirely (the
      * `setIsStrongBoxBacked` builder method and `StrongBoxUnavailableException`
@@ -173,17 +176,19 @@ open class CryptoManager @Inject constructor() {
         return keyGenerator.generateKey()
     }
 
-    // Returns the legacy (v1) key, creating it if absent. Used for existing installs
-    // on API < 28 and as the read key before the one-time upgrade migration runs.
+    // Returns the legacy (v1) key, creating it if absent. Wraps new vaults on API < 28
+    // (or when the upgraded key cannot be made), and reads vaults still waiting for the
+    // one-time upgrade migration.
     // `open` so the sign-up tests can supply a software key: Robolectric has no
     // AndroidKeyStore.
     open fun getOrCreateLegacyKeystoreKey(): SecretKey =
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_V1, unlockedDeviceRequired = false)
 
-    // Creates the upgraded (v2) key with setUnlockedDeviceRequired=true on API >= 28.
-    // Only called once, during the silent Keystore migration after successful unlock.
+    // Returns the upgraded (v2) key with setUnlockedDeviceRequired=true, creating it if
+    // absent. Wraps every new vault key on API >= 28 and is the target of the silent
+    // Keystore migration. `open` for the same reason as getOrCreateLegacyKeystoreKey.
     @RequiresApi(Build.VERSION_CODES.P)
-    fun createUpgradedKeystoreKey(): SecretKey =
+    open fun createUpgradedKeystoreKey(): SecretKey =
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_V2, unlockedDeviceRequired = true)
 
     fun deleteKeystoreKey(alias: String) {
