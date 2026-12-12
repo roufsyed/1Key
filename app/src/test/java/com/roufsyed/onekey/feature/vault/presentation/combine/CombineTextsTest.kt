@@ -43,8 +43,11 @@ class CombineTextsTest {
     }
 
     @Test fun a_binned_entry_with_passkeys_warns_that_a_restore_comes_back_without_them() {
+        // A restore meets the "Already in your vault" dialog when an active entry has the
+        // same title and username; only Keep both gives the separate copy.
         assertEquals(
-            "Restoring it later brings back a separate copy without its passkeys.",
+            "Restoring it later brings back a separate copy without its passkeys. " +
+                "If 1Key says it's already in your vault, choose Keep both.",
             CombineTexts.fate(true, RecycleBinRetention.SIX_MONTHS, absorbedHasPasskeys = true).last(),
         )
     }

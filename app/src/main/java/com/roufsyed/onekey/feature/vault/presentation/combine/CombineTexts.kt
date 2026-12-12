@@ -70,7 +70,14 @@ internal object CombineTexts {
                 } else {
                     "Moves to the recycle bin after combining and is removed for good after ${retention.label.lowercase()}."
                 },
-                "Restoring it later brings back a separate copy without its passkeys.".takeIf { absorbedHasPasskeys },
+                if (absorbedHasPasskeys) {
+                    // Restore shows "Already in your vault" when an active entry has the same
+                    // title and username; only Keep both gives back a separate entry there.
+                    "Restoring it later brings back a separate copy without its passkeys. " +
+                        "If 1Key says it's already in your vault, choose Keep both."
+                } else {
+                    null
+                },
             )
         }
 
