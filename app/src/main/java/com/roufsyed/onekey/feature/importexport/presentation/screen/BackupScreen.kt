@@ -1485,10 +1485,11 @@ private fun ReviewPhaseBody(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             plan.conflicts.forEach { conflict ->
+                val fields = conflict.conflictingFields
+                val verb = if (fields.size == 1) "differs" else "differ"
+                val where = if (conflict.restoreFromBin) " · in recycle bin" else ""
                 Text(
-                    "• ${conflict.existing.title.ifBlank { "(untitled)" }} - " +
-                        conflict.conflictingFields.joinToString(", ") + " differ" +
-                        if (conflict.restoreFromBin) " · in recycle bin" else "",
+                    "• ${conflict.existing.title.ifBlank { "(untitled)" }} - ${fields.joinToString(", ")} $verb$where",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
