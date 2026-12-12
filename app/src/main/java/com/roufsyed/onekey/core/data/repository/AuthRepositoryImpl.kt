@@ -45,6 +45,8 @@ import javax.inject.Singleton
 // ── EncryptedSharedPreferences key names (must match legacy DataStore names for migration) ──
 
 private const val SP_SETUP_COMPLETE    = "setup_complete"
+// Written by older versions, which made the vault key with PBKDF2 from the master
+// password. Nothing reads it; it is only named so dropUnusedVaultSalt can delete it.
 private const val SP_SALT              = "vault_salt"
 private const val SP_WRAPPED_KEY_CT    = "wrapped_key_ct"
 private const val SP_WRAPPED_KEY_IV    = "wrapped_key_iv"
@@ -120,6 +122,9 @@ class AuthRepositoryImpl @Inject constructor(
             try {
                 migrateFromDataStoreIfNeeded()
             } finally {
+                // Before any auth read can run. runCatching so a failure here can
+                // never keep auth waiting; the next launch tries again.
+                runCatching { dropUnusedVaultSalt() }
                 migrationComplete.complete(Unit)
             }
         }
@@ -186,7 +191,8 @@ class AuthRepositoryImpl @Inject constructor(
         if (needsCopy) {
             authPrefs.edit().apply {
                 putBoolean(SP_SETUP_COMPLETE, setupComplete!!)
-                old[DS_SALT]?.let              { putString(SP_SALT, it) }
+                // DS_SALT is not copied: nothing reads the vault salt (see
+                // dropUnusedVaultSalt). Phase 2 still removes it from DataStore.
                 old[DS_WRAPPED_KEY_CT]?.let    { putString(SP_WRAPPED_KEY_CT, it) }
                 old[DS_WRAPPED_KEY_IV]?.let    { putString(SP_WRAPPED_KEY_IV, it) }
                 old[DS_PASSWORD_VERIFIER]?.let { putString(SP_PASSWORD_VERIFIER, it) }
@@ -225,6 +231,30 @@ class AuthRepositoryImpl @Inject constructor(
         }
     }
 
+    /**
+     * Deletes the salt that older versions saved when they made the vault key with
+     * PBKDF2 from the master password. Nothing reads it: every unlock checks the
+     * password with Argon2id and then takes the vault key from the Keystore. Kept, it
+     * would only let someone who can read this store test guesses at the first master
+     * password against the vault key at PBKDF2 speed, skipping Argon2id and the Secret
+     * Key. Idempotent; runs on every start.
+     */
+    private fun dropUnusedVaultSalt() {
+        if (authPrefs.contains(SP_SALT)) authPrefs.edit().remove(SP_SALT).commit()
+    }
+
+    /**
+     * Makes the key for a new vault and wraps it with the Keystore key. The key is
+     * random ([CryptoManager.generateVaultKey]), not derived from the master password,
+     * so sign-up stores no salt. One function for every sign-up path, so they cannot
+     * drift apart.
+     */
+    private fun newWrappedVaultKey(): Pair<javax.crypto.SecretKey, EncryptedData> {
+        val vaultKey = crypto.generateVaultKey()
+        val wrapped = crypto.wrapKey(vaultKey, crypto.getOrCreateLegacyKeystoreKey())
+        return vaultKey to wrapped
+    }
+
     override fun isSetupComplete(): Flow<Boolean> = flow {
         migrationComplete.await()
         emitAll(authPrefs.watchBoolean(SP_SETUP_COMPLETE, false))
@@ -236,10 +266,7 @@ class AuthRepositoryImpl @Inject constructor(
         runCatchingResult {
             migrationComplete.await()
 
-            val vaultSalt = crypto.generateSalt()
-            val vaultKey = crypto.deriveKeyFromPassword(password, vaultSalt)
-            val keystoreKey = crypto.getOrCreateLegacyKeystoreKey()
-            val wrapped = crypto.wrapKey(vaultKey, keystoreKey)
+            val (vaultKey, wrapped) = newWrappedVaultKey()
 
             val verifierSalt = crypto.generateSalt()
             val verifierKey = crypto.deriveKeyFromPasswordArgon2id(password, verifierSalt)
@@ -247,7 +274,6 @@ class AuthRepositoryImpl @Inject constructor(
 
             authPrefs.edit().apply {
                 putBoolean(SP_SETUP_COMPLETE, true)
-                putString(SP_SALT, vaultSalt.encodeBase64())
                 putString(SP_WRAPPED_KEY_CT, wrapped.ciphertext.encodeBase64())
                 putString(SP_WRAPPED_KEY_IV, wrapped.iv.encodeBase64())
                 putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
@@ -267,13 +293,10 @@ class AuthRepositoryImpl @Inject constructor(
             "Secret Key must be ${SecretKeyHolder.SECRET_KEY_RAW_LENGTH} bytes, was ${secretKey.size}"
         }
 
-        // Vault key derivation is unchanged - the SK only mixes into the
-        // verifier, not the vault key wrap. The wrap path stays compatible
-        // with V4 sync backups and the legacy unwrap path.
-        val vaultSalt = crypto.generateSalt()
-        val vaultKey = crypto.deriveKeyFromPassword(password, vaultSalt)
-        val keystoreKey = crypto.getOrCreateLegacyKeystoreKey()
-        val wrapped = crypto.wrapKey(vaultKey, keystoreKey)
+        // The vault key is random and comes from neither the password nor the
+        // SK; the SK mixes into the verifier only. The wrap is the same as for
+        // every other vault, so the unlock and Keystore upgrade paths are shared.
+        val (vaultKey, wrapped) = newWrappedVaultKey()
 
         // Verifier IS SK-aware. K_verifier = Argon2id(MP || SK, salt, Standard
         // params). New installs land on Argon2id Standard which uses the
@@ -304,7 +327,6 @@ class AuthRepositoryImpl @Inject constructor(
         // missing - bricking the next unlock attempt.
         authPrefs.edit().apply {
             putBoolean(SP_SETUP_COMPLETE, true)
-            putString(SP_SALT, vaultSalt.encodeBase64())
             putString(SP_WRAPPED_KEY_CT, wrapped.ciphertext.encodeBase64())
             putString(SP_WRAPPED_KEY_IV, wrapped.iv.encodeBase64())
             putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
@@ -328,7 +350,7 @@ class AuthRepositoryImpl @Inject constructor(
         password: CharArray,
     ): AppResult<Unit> {
         // Delegate to the regular MP-only setup. setupMasterPassword writes
-        // SETUP_COMPLETE, salt, wrapped vault key, and verifier in one commit;
+        // SETUP_COMPLETE, wrapped vault key, and verifier in one commit;
         // a separate commit stamps the opt-out flag.
         val result = setupMasterPassword(password)
         if (result is AppResult.Success) {
@@ -351,17 +373,14 @@ class AuthRepositoryImpl @Inject constructor(
             "Secret Key must be ${SecretKeyHolder.SECRET_KEY_RAW_LENGTH} bytes, was ${secretKey.size}"
         }
 
-        // Vault key derivation. The vault key wrap is identical to
-        // setupMasterPasswordWithSecretKey - SK does not mix into the wrap
-        // path, only the verifier. We MUST take the wrap step here (not via
-        // setupMasterPassword) so the salt, wrapped key, and verifier are
-        // all committed in a single edit() - the regular setupMasterPassword
-        // would write its own MP-only verifier that the SK-aware unlock path
-        // would then fail to validate against.
-        val vaultSalt = crypto.generateSalt()
-        val vaultKey = crypto.deriveKeyFromPassword(password, vaultSalt)
-        val keystoreKey = crypto.getOrCreateLegacyKeystoreKey()
-        val wrapped = crypto.wrapKey(vaultKey, keystoreKey)
+        // A new random vault key, wrapped exactly as in
+        // setupMasterPasswordWithSecretKey - SK does not mix into the vault
+        // key, only the verifier. We MUST take the wrap step here (not via
+        // setupMasterPassword) so the wrapped key and verifier are committed
+        // in a single edit() - the regular setupMasterPassword would write
+        // its own MP-only verifier that the SK-aware unlock path would then
+        // fail to validate against.
+        val (vaultKey, wrapped) = newWrappedVaultKey()
 
         // SK-aware verifier derivation under Argon2id Standard, matching the
         // shape produced by setupMasterPasswordWithSecretKey. The backup's
@@ -392,7 +411,6 @@ class AuthRepositoryImpl @Inject constructor(
         // the next unlock.
         authPrefs.edit().apply {
             putBoolean(SP_SETUP_COMPLETE, true)
-            putString(SP_SALT, vaultSalt.encodeBase64())
             putString(SP_WRAPPED_KEY_CT, wrapped.ciphertext.encodeBase64())
             putString(SP_WRAPPED_KEY_IV, wrapped.iv.encodeBase64())
             putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))

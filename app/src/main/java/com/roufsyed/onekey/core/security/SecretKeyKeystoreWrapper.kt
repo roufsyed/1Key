@@ -214,8 +214,11 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
      *
      * @throws IllegalArgumentException if [skRaw] is not exactly 16
      *   bytes, or if [targetVersion] is < 1.
+     *
+     * `open` so the sign-up tests can stand in for the Keystore, which
+     * Robolectric lacks.
      */
-    fun wrap(skRaw: ByteArray, targetVersion: Int): String {
+    open fun wrap(skRaw: ByteArray, targetVersion: Int): String {
         require(skRaw.size == SecretKeyHolder.SECRET_KEY_RAW_LENGTH) {
             "Secret Key must be ${SecretKeyHolder.SECRET_KEY_RAW_LENGTH} bytes, was ${skRaw.size}"
         }
@@ -339,8 +342,10 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
      * not enabled on this install) OR when [SP_SK_ACTIVE_ALIAS_VERSION]
      * is 0. See [unwrapBlob] for the memory hygiene contract on the
      * returned array.
+     *
+     * `open` for the same reason as [wrap].
      */
-    fun unwrap(): ByteArray? {
+    open fun unwrap(): ByteArray? {
         val version = activeVersion()
         if (version == 0) return null
         val blob = activeBlob() ?: return null

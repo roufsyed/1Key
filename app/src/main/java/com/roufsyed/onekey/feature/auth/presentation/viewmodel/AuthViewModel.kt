@@ -214,8 +214,9 @@ class AuthViewModel @Inject constructor(
     fun setup(password: CharArray) {
         viewModelScope.launch {
             _state.value = AuthUiState.Loading
-            // Two PBKDF2 derivations (~600-1600ms total) - keep them off Main so the
-            // Loading spinner actually paints and the button visibly transitions.
+            // One Argon2id derivation for the verifier (the vault key is random) -
+            // keep it off Main so the Loading spinner actually paints and the button
+            // visibly transitions.
             val result = withContext(Dispatchers.Default) { setupMasterPassword(password) }
             if (result is AppResult.Success) {
                 appPrefs.setLastMasterPasswordTimestamp(System.currentTimeMillis())

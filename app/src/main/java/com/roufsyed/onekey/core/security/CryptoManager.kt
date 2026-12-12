@@ -21,8 +21,9 @@ import javax.inject.Singleton
 
 private const val ANDROID_KEYSTORE = "AndroidKeyStore"
 
-// Legacy alias - no setUnlockedDeviceRequired. Kept for reading wrapped blobs on
-// existing installs and on API < 28 devices where the upgrade cannot be applied.
+// Legacy alias - no setUnlockedDeviceRequired. Every sign-up wraps the new vault key
+// under it; on API >= 28 the first master-password unlock moves the key to the
+// upgraded alias. API < 28 devices, where the upgrade cannot be applied, stay on it.
 internal const val KEYSTORE_ALIAS_V1 = "onekey_master"
 
 // Upgraded alias - setUnlockedDeviceRequired(true) on API >= 28. Written during
@@ -34,11 +35,15 @@ private const val TAG_CRYPTO = "CryptoManager"
 private const val AES_GCM = "AES/GCM/NoPadding"
 private const val GCM_TAG_LENGTH = 128
 
-// PBKDF2 - kept for reading existing verifiers (kdf_version=0 rows).
-// New verifiers always use Argon2id.
+// PBKDF2 - kept only to read old data: verifiers and PINs from before Argon2id
+// (kdf_version=0 rows) and V1/V2 backup files. Vault keys made by older versions
+// also came from it; new vault keys are random (see generateVaultKey).
 private const val PBKDF2_ITERATIONS = 310_000
 private const val PBKDF2_KEY_LENGTH = 256
 private const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
+
+// Vault key length: AES-256.
+private const val VAULT_KEY_BYTES = 32
 
 // Argon2id parameters (OWASP 2023 interactive-auth recommendation).
 private const val ARGON2_T_COST = 3
@@ -170,7 +175,9 @@ open class CryptoManager @Inject constructor() {
 
     // Returns the legacy (v1) key, creating it if absent. Used for existing installs
     // on API < 28 and as the read key before the one-time upgrade migration runs.
-    fun getOrCreateLegacyKeystoreKey(): SecretKey =
+    // `open` so the sign-up tests can supply a software key: Robolectric has no
+    // AndroidKeyStore.
+    open fun getOrCreateLegacyKeystoreKey(): SecretKey =
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_V1, unlockedDeviceRequired = false)
 
     // Creates the upgraded (v2) key with setUnlockedDeviceRequired=true on API >= 28.
@@ -245,7 +252,10 @@ open class CryptoManager @Inject constructor() {
         return keyStore.getKey(alias, null) as? SecretKey
     }
 
-    // ── PBKDF2 key derivation (backward-compat read path only) ───────────────
+    // ── PBKDF2 key derivation (read path only) ───────────────────────────────
+    // Callers: verifiers and PINs still on kdf_version=0 (migrated to Argon2id on
+    // their next successful unlock) and V1/V2 backup files. Nothing makes a vault
+    // key with it any more; see generateVaultKey.
 
     // `open` so the Secret Key V5 decrypt test can subclass and prove the
     // derivation was NOT called before the SK-required guard fires (challenger
@@ -405,6 +415,20 @@ open class CryptoManager @Inject constructor() {
     }
 
     // ── Wrap/unwrap vault key (key-encryption-key pattern) ───────────────────
+
+    /**
+     * A new vault key: 256 random bits. It is never derived from the master password
+     * or the Secret Key, so no salt is kept and nothing on the device lets anyone test
+     * password guesses against it. It only ever rests wrapped by a Keystore key
+     * ([wrapKey]); the master password is checked separately, with Argon2id.
+     */
+    fun generateVaultKey(): SecretKey {
+        val raw = ByteArray(VAULT_KEY_BYTES)
+        java.security.SecureRandom().nextBytes(raw)
+        val key = SecretKeySpec(raw, "AES")
+        raw.fill(0)
+        return key
+    }
 
     fun wrapKey(vaultKey: SecretKey, keystoreKey: SecretKey): EncryptedData =
         encrypt(vaultKey.encoded, keystoreKey)
