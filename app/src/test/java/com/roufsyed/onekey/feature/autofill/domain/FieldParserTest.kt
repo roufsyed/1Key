@@ -213,6 +213,44 @@ class FieldParserTest {
         assertEquals(1, parsed.username?.autofillId?.let { extractViewId(it) })
     }
 
+    @Test fun html_form_named_login_does_not_take_the_username_slot() {
+        // Chrome reports the form itself first, with its own name, then its fields.
+        val nodes = listOf(
+            webForm(id = 1, name = "login"),
+            textNode(id = 2, htmlAttributes = listOf("name" to "username", "type" to "text")),
+            textNode(id = 3, htmlAttributes = listOf("name" to "password", "type" to "password")),
+        )
+        val parsed = assertNotNull(parser.parse(nodes, packageName = "com.android.chrome"))
+        assertEquals(2, parsed.username?.autofillId?.let { extractViewId(it) })
+        assertEquals(3, parsed.password?.autofillId?.let { extractViewId(it) })
+    }
+
+    @Test fun html_form_named_like_a_password_takes_no_slot() {
+        val nodes = listOf(
+            webForm(id = 1, name = "password_reset"),
+            textNode(id = 2, htmlAttributes = listOf("name" to "email", "type" to "email")),
+        )
+        val parsed = assertNotNull(parser.parse(nodes, packageName = "com.android.chrome"))
+        assertNull("The form must not become the password box", parsed.password)
+        assertEquals(2, parsed.email?.autofillId?.let { extractViewId(it) })
+    }
+
+    @Test fun html_elements_other_than_input_are_never_fields() {
+        val nodes = listOf(
+            textNode(id = 1, htmlTag = "textarea", htmlAttributes = listOf("name" to "username")),
+            textNode(id = 2, htmlTag = "select", htmlAttributes = listOf("name" to "login")),
+        )
+        assertNull(parser.parse(nodes, packageName = "com.android.chrome"))
+    }
+
+    @Test fun html_input_tag_matches_in_any_case() {
+        val nodes = listOf(
+            textNode(id = 1, htmlTag = "INPUT", htmlAttributes = listOf("autocomplete" to "username")),
+        )
+        val parsed = assertNotNull(parser.parse(nodes, packageName = "com.android.chrome"))
+        assertEquals(1, parsed.username?.autofillId?.let { extractViewId(it) })
+    }
+
     @Test fun web_domain_normalisation_strips_www_and_lowercases() {
         val nodes = listOf(
             textNode(id = 1, hints = listOf(View.AUTOFILL_HINT_USERNAME), webDomain = "WWW.Example.COM"),
@@ -258,6 +296,8 @@ class FieldParserTest {
         hint: String? = null,
         inputType: Int = InputType.TYPE_CLASS_TEXT,
         htmlAttributes: List<Pair<String, String>> = emptyList(),
+        // A browser reports attributes together with the element's tag.
+        htmlTag: String? = if (htmlAttributes.isEmpty()) null else "input",
         webDomain: String? = null,
         className: String? = "android.widget.EditText",
     ): RawNode = RawNode(
@@ -267,9 +307,19 @@ class FieldParserTest {
         hint = hint,
         inputType = inputType,
         htmlAttributes = htmlAttributes,
+        htmlTag = htmlTag,
         webDomain = webDomain,
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES,
         className = className,
+    )
+
+    /** The form node a browser reports ahead of its fields, on the web view itself. */
+    private fun webForm(id: Int, name: String): RawNode = textNode(
+        id = id,
+        inputType = 0,
+        htmlAttributes = listOf("name" to name),
+        htmlTag = "form",
+        className = "android.webkit.WebView",
     )
 
     /**

@@ -24,6 +24,11 @@ data class RawNode(
     val inputType: Int,
     /** HTML attributes `(name, value)` for nodes rendered inside a WebView. */
     val htmlAttributes: List<Pair<String, String>>,
+    /**
+     * HTML tag of a node rendered inside a WebView, such as `input` or `form`; null for
+     * a native view. Browsers report the form itself as a node with its own attributes.
+     */
+    val htmlTag: String? = null,
     /** First non-null `webDomain` seen along the ancestor chain. */
     val webDomain: String?,
     /** `importantForAutofill` value as reported by the structure. */

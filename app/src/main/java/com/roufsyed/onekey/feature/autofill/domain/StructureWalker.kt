@@ -69,6 +69,7 @@ class StructureWalker @Inject constructor() {
                             val second = p.second ?: return@mapNotNull null
                             first to second
                         }.orEmpty(),
+                        htmlTag = node.htmlInfo?.tag,
                         webDomain = effectiveWebDomain,
                         importantForAutofill = importance,
                         className = node.className,

@@ -14,7 +14,7 @@ import javax.inject.Singleton
  *  1. `View.AUTOFILL_HINT_*` constants take precedence - they're what the
  *     host app explicitly told us.
  *  2. WebView nodes use HTML `name` / `type` / `autocomplete` attributes
- *     against a small, well-known vocabulary.
+ *     against a small, well-known vocabulary, on `<input>` elements only.
  *  3. `inputType` flags catch native password fields that omit hints.
  *  4. As a last resort, substring matching on lower-cased `idEntry` + `hint`.
  *  5. Username-rescue: if a password is found but no username, only the
@@ -116,8 +116,10 @@ class FieldParser @Inject constructor() {
                     return AutofillField.Type.EMAIL
             }
         }
-        // HTML attributes for WebView fields.
-        if (node.htmlAttributes.isNotEmpty()) {
+        // HTML attributes for WebView fields. Only an <input> element is a field: browsers
+        // also report the <form> itself with its own attributes, and a form named "login"
+        // would otherwise take the username slot ahead of the real username box.
+        if (node.htmlAttributes.isNotEmpty() && node.htmlTag.equals(HTML_INPUT_TAG, ignoreCase = true)) {
             val attrType = node.htmlAttributes.findValue("type")?.lowercase()
             val attrName = node.htmlAttributes.findValue("name")?.lowercase()
             val attrAutocomplete = node.htmlAttributes.findValue("autocomplete")?.lowercase()
@@ -212,6 +214,9 @@ class FieldParser @Inject constructor() {
         // AutofillService. We list it as a literal string so the codebase doesn't
         // accidentally trip a future deprecation that splits hint constants.
         const val HINT_NEW_PASSWORD = "newPassword"
+
+        /** The one HTML element whose attributes describe a fillable field. */
+        const val HTML_INPUT_TAG = "input"
 
         val PASSWORD_KEYWORDS: Set<String> = setOf(
             "password", "passwd", "pswd", "pass_word", "pwd",
