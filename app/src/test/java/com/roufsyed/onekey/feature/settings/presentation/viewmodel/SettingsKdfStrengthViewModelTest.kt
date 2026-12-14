@@ -32,6 +32,7 @@ import com.roufsyed.onekey.core.domain.usecase.DeleteTagUseCase
 import com.roufsyed.onekey.core.domain.usecase.ResetVaultUseCase
 import com.roufsyed.onekey.core.domain.usecase.SeedDataUseCase
 import com.roufsyed.onekey.core.security.AuthAttemptsStore
+import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.CapacitySnapshot
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
@@ -166,9 +167,10 @@ class SettingsKdfStrengthViewModelTest {
         // the Keystore until wrap()/unwrap() is called. The KDF-migration
         // tests in this file never exercise an SK transition, so the wrapper
         // injection is satisfied with a thin instance over the same
-        // in-memory SharedPreferences.
-        val secretKeyWrapper = com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper(authPrefs)
-        migrator = KdfMigrator(authPrefs, NoKeystoreCryptoManager(), detector, secretKeyWrapper)
+        // in-memory SharedPreferences. One guard serves both, as in the app.
+        val guard = AuthStoreGuard(authPrefs)
+        val secretKeyWrapper = com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper(authPrefs, guard)
+        migrator = KdfMigrator(authPrefs, NoKeystoreCryptoManager(), detector, secretKeyWrapper, guard)
 
         // Stub the ActivityManager so HardwareKeyIsolationProbe (constructed
         // inside the VM via its dependency) sees a coherent device state if

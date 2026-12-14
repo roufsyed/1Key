@@ -88,9 +88,11 @@ class KdfMigrationE2ETest {
         // SK wrapper is the 4th constructor arg added when the Secret Key
         // feature shipped. Required for the migrator's runSecretKeyTransition
         // path even though this test only exercises the KDF-preset migrateTo
-        // path; the constructor will reject a null.
-        skWrapper = SecretKeyKeystoreWrapper(authPrefs)
-        migrator = KdfMigrator(authPrefs, crypto, detector, skWrapper)
+        // path; the constructor will reject a null. Every save of both goes
+        // through one AuthStoreGuard, as in the app.
+        val guard = AuthStoreGuard(authPrefs)
+        skWrapper = SecretKeyKeystoreWrapper(authPrefs, guard)
+        migrator = KdfMigrator(authPrefs, crypto, detector, skWrapper, guard)
     }
 
     @After fun tearDown() {

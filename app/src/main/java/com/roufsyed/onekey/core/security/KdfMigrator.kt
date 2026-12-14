@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.util.Base64
 import android.util.Log
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -16,74 +17,6 @@ import javax.inject.Named
 import javax.inject.Singleton
 
 private const val TAG_MIGRATOR = "KdfMigrator"
-
-// ── Active config keys in authPrefs (mirror AuthRepositoryImpl's private constants) ──
-//
-// These names MUST match the strings declared as `private const val SP_*` in
-// AuthRepositoryImpl. Keeping a duplicate set here (instead of widening
-// AuthRepositoryImpl's visibility) limits the impl-detail surface of the auth
-// repository; this file only reads/writes the verifier + KDF version + custom
-// params - it does NOT touch the wrapped-key columns, salt, PIN, or anything
-// else. A single grep for any name catches both files.
-
-private const val SP_PASSWORD_VERIFIER = "password_verifier"
-private const val SP_KDF_VERSION       = "kdf_version"
-private const val SP_KDF_CUSTOM_M      = "kdf_custom_m"
-private const val SP_KDF_CUSTOM_T      = "kdf_custom_t"
-
-// ── Pending (staging) keys ────────────────────────────────────────────────
-//
-// Phase 1 writes the proposed new verifier + new KDF identity into these
-// pending keys. Phase 2 atomically copies them into the active keys and
-// removes the pending ones in a single SharedPreferences.commit().
-//
-// On any failure (Phase 1 throws, app dies between Phase 1 and Phase 2, etc.)
-// the active keys are still pointing at the OLD config; the pending keys are
-// dormant data the recovery path (`resumeIfPending`) discards on next launch.
-//
-// `_started_at` is a debug breadcrumb only. The crash window is sub-second in
-// practice (Phase 2 is one synchronous SharedPreferences write), but the
-// timestamp lets logcat tell us "this pending state has been hanging around
-// for 6 hours" if a real user lands in that state.
-//
-// `_digest` is an integrity sanity-check on the staged verifier blob. The
-// verifier ciphertext is already GCM-authenticated under the new verifier key,
-// so corrupting it would just cause Phase 2 to fail verification. The digest
-// is belt-and-braces: if a non-atomic disk failure clipped the staged blob
-// across an EncryptedSharedPreferences boundary (the underlying file is one
-// XML doc; we don't expect a half-written value to survive Android's atomic
-// rename, but defence in depth costs little). Recovery uses this digest to
-// detect staging-corruption and force a rollback rather than trying to
-// salvage half-baked staging data.
-
-private const val SP_KDF_PENDING_VERSION    = "kdf_pending_version"
-private const val SP_KDF_PENDING_CUSTOM_M   = "kdf_pending_custom_m"
-private const val SP_KDF_PENDING_CUSTOM_T   = "kdf_pending_custom_t"
-private const val SP_KDF_PENDING_VERIFIER   = "kdf_pending_verifier"
-private const val SP_KDF_PENDING_STARTED_AT = "kdf_pending_started_at"
-private const val SP_KDF_PENDING_DIGEST     = "kdf_pending_digest"
-
-// ── Secret Key transition (staging) keys ───────────────────────────────────
-//
-// The Secret Key (SK) transitions (Enable / Disable / Rotate) reuse the same
-// two-phase commit pattern as KDF preset migration but with a disjoint set of
-// pending keys. Sharing keys would let a concurrent KDF migration and SK
-// transition stomp on each other's staging state - the mutex serialises them,
-// but the SP entries are also independent so a half-committed SK transition
-// recovery cannot accidentally clear a half-committed KDF migration's data.
-//
-// `_transition_type` is an Int code (0=Enable, 1=Disable, 2=Rotate). Used by
-// the recovery path (`resumePendingInternal`) to log loudly and by the Phase
-// 2 commit to decide whether to copy the pending SK blob into the active
-// slot or clear the active slot (Disable). Persisted as Int rather than a
-// string so a non-malicious bit flip cannot map to an unintended transition
-// (the only valid values are 0, 1, 2).
-
-private const val SP_SK_PENDING_VERIFIER        = "sk_pending_verifier"
-private const val SP_SK_PENDING_DIGEST          = "sk_pending_digest"
-private const val SP_SK_PENDING_STARTED_AT      = "sk_pending_started_at"
-private const val SP_SK_PENDING_TRANSITION_TYPE = "sk_pending_transition_type"
-private const val SP_SK_PENDING_ENABLED         = "sk_pending_enabled"
 
 // Transition type codes persisted to SP_SK_PENDING_TRANSITION_TYPE.
 private const val SK_TRANSITION_NONE    = -1
@@ -272,6 +205,10 @@ open class KdfMigrator @Inject constructor(
     // the new one, matching the "drop old SK on rotate" property locked by
     // the design.
     private val secretKeyKeystoreWrapper: SecretKeyKeystoreWrapper,
+    // Every save goes through the guard, which undoes a failed save in memory
+    // and latches. While it is latched, changes are refused before they start,
+    // and the wrapper deletes no Keystore alias.
+    private val guard: AuthStoreGuard,
 ) {
 
     /**
@@ -318,6 +255,8 @@ open class KdfMigrator @Inject constructor(
      * @return [AppResult.Success] only when the active config now reflects
      *         [newParams]. On any failure returns [AppResult.Error] with a
      *         user-actionable message and leaves the active config unchanged.
+     *         A save that fails or is refused gives an [AuthFailure]; while
+     *         the guard is latched the change is refused before any work.
      *
      * Threading: the Argon2id derivation runs on [Dispatchers.Default]. The
      * SharedPreferences writes use the platform's built-in I/O.
@@ -329,6 +268,10 @@ open class KdfMigrator @Inject constructor(
     ): AppResult<Unit> = withContext(Dispatchers.Default) {
         mutex.withLock {
             try {
+                // A latched guard refuses every save, so refuse the change
+                // before any recovery or derivation work.
+                guard.requireWritable()
+
                 // First sweep any leftover pending state from a prior aborted
                 // migration. We refuse to start a new migration on top of a
                 // half-committed one: the recovery path strictly rolls back,
@@ -398,33 +341,32 @@ open class KdfMigrator @Inject constructor(
                 val encodedStaging = encodeVerifier(newVerifierSalt, newVerifierBlob)
                 val digest = sha256(encodedStaging)
 
-                authPrefs.edit().apply {
-                    putInt(SP_KDF_PENDING_VERSION, presetToKdfVersionInt(newPreset))
-                    if (newPreset == KdfPreset.CUSTOM) {
-                        // mCostKiB -> MiB for storage parity with the slider
-                        // (which exposes MiB) - on read we multiply back.
-                        putInt(SP_KDF_PENDING_CUSTOM_M, newParams.mCostKiB / 1024)
-                        putInt(SP_KDF_PENDING_CUSTOM_T, newParams.tCost)
-                    } else {
-                        // Defensive: clear any stale custom pending values
-                        // from a prior aborted custom -> non-custom attempt.
-                        remove(SP_KDF_PENDING_CUSTOM_M)
-                        remove(SP_KDF_PENDING_CUSTOM_T)
-                    }
-                    putString(SP_KDF_PENDING_VERIFIER, encodedStaging)
-                    putString(SP_KDF_PENDING_DIGEST, digest)
-                    putLong(SP_KDF_PENDING_STARTED_AT, System.currentTimeMillis())
-                }.commit().let { ok ->
+                guard.commit(
+                    AuthChanges().apply {
+                        putInt(SP_KDF_PENDING_VERSION, presetToKdfVersionInt(newPreset))
+                        if (newPreset == KdfPreset.CUSTOM) {
+                            // mCostKiB -> MiB for storage parity with the slider
+                            // (which exposes MiB) - on read we multiply back.
+                            putInt(SP_KDF_PENDING_CUSTOM_M, newParams.mCostKiB / 1024)
+                            putInt(SP_KDF_PENDING_CUSTOM_T, newParams.tCost)
+                        } else {
+                            // Defensive: clear any stale custom pending values
+                            // from a prior aborted custom -> non-custom attempt.
+                            remove(SP_KDF_PENDING_CUSTOM_M)
+                            remove(SP_KDF_PENDING_CUSTOM_T)
+                        }
+                        putString(SP_KDF_PENDING_VERIFIER, encodedStaging)
+                        putString(SP_KDF_PENDING_DIGEST, digest)
+                        putLong(SP_KDF_PENDING_STARTED_AT, System.currentTimeMillis())
+                    },
+                ).let { ok ->
                     if (!ok) {
-                        // commit() returning false is rare (out-of-disk-ish)
-                        // but the contract: if Phase 1 didn't actually land
-                        // we cannot move to Phase 2. Recovery on next launch
-                        // will see incomplete (or no) pending state and
-                        // wipe whatever is there; here we just bail.
-                        return@withLock failure(
-                            IllegalStateException("Phase 1 commit failed"),
-                            "Could not stage the new encryption settings. Try again.",
-                        )
+                        // Phase 1 did not reach storage, so we cannot move to
+                        // Phase 2. The guard undid the save in memory and
+                        // latched, so nothing is staged and nothing more is
+                        // saved until 1Key restarts.
+                        val failed = AuthFailure.AuthStorageWrite()
+                        return@withLock failure(failed, failed.message)
                     }
                 }
 
@@ -462,30 +404,36 @@ open class KdfMigrator @Inject constructor(
                 // config (active untouched + pending dormant) or the NEW
                 // config (active replaced + pending gone). There is no
                 // intermediate observable state.
-                val phase2Ok = authPrefs.edit().apply {
-                    putString(SP_PASSWORD_VERIFIER, encodedStaging)
-                    putInt(SP_KDF_VERSION, presetToKdfVersionInt(newPreset))
-                    if (newPreset == KdfPreset.CUSTOM) {
-                        putInt(SP_KDF_CUSTOM_M, newParams.mCostKiB / 1024)
-                        putInt(SP_KDF_CUSTOM_T, newParams.tCost)
-                    } else {
-                        remove(SP_KDF_CUSTOM_M)
-                        remove(SP_KDF_CUSTOM_T)
-                    }
-                    remove(SP_KDF_PENDING_VERSION)
-                    remove(SP_KDF_PENDING_CUSTOM_M)
-                    remove(SP_KDF_PENDING_CUSTOM_T)
-                    remove(SP_KDF_PENDING_VERIFIER)
-                    remove(SP_KDF_PENDING_DIGEST)
-                    remove(SP_KDF_PENDING_STARTED_AT)
-                }.commit()
+                val phase2Ok = guard.commit(
+                    AuthChanges().apply {
+                        putString(SP_PASSWORD_VERIFIER, encodedStaging)
+                        putInt(SP_KDF_VERSION, presetToKdfVersionInt(newPreset))
+                        if (newPreset == KdfPreset.CUSTOM) {
+                            putInt(SP_KDF_CUSTOM_M, newParams.mCostKiB / 1024)
+                            putInt(SP_KDF_CUSTOM_T, newParams.tCost)
+                        } else {
+                            remove(SP_KDF_CUSTOM_M)
+                            remove(SP_KDF_CUSTOM_T)
+                        }
+                        remove(SP_KDF_PENDING_VERSION)
+                        remove(SP_KDF_PENDING_CUSTOM_M)
+                        remove(SP_KDF_PENDING_CUSTOM_T)
+                        remove(SP_KDF_PENDING_VERIFIER)
+                        remove(SP_KDF_PENDING_DIGEST)
+                        remove(SP_KDF_PENDING_STARTED_AT)
+                    },
+                )
 
                 if (!phase2Ok) {
-                    // The pending state survives, recovery on next launch
-                    // will wipe it, the active config never moved.
+                    // The guard undid the save in memory and latched, so
+                    // memory holds the Phase 1 state again: the old active
+                    // config plus the staged keys. Nothing more is saved
+                    // until 1Key restarts, and recovery at the next start
+                    // rolls the staged change back.
                     return@withLock failure(
-                        IllegalStateException("Phase 2 commit failed"),
-                        "Could not apply the new encryption settings. Try again.",
+                        AuthFailure.AuthStorageWrite(),
+                        "Could not change the encryption strength. Nothing was changed. " +
+                            "Close 1Key completely and open it again.",
                     )
                 }
 
@@ -499,7 +447,7 @@ open class KdfMigrator @Inject constructor(
                 runCatching { clearPendingKeys() }
                 throw ce
             } catch (t: Throwable) {
-                Log.w(TAG_MIGRATOR, "Migration failed", t)
+                logFailure("Migration failed", t)
                 runCatching { clearPendingKeys() }
                 failure(t, t.message ?: "Could not change encryption strength.")
             } finally {
@@ -539,7 +487,12 @@ open class KdfMigrator @Inject constructor(
      *
      * On any failure the pending keys are cleaned up (including the wrapper's
      * pending blob) and, if the wrap step ran but Phase 2 never landed, the
-     * Keystore alias is removed. Active state is untouched.
+     * Keystore alias is removed. Active state is untouched. Once a save has
+     * failed, the guard is latched, so the cleanup save is refused and no
+     * alias is deleted until 1Key restarts; recovery at the next start then
+     * rolls back a staged transition and sweeps the unused alias. A save
+     * that fails or is refused gives an [AuthFailure]; while the guard is
+     * latched the transition is refused before any work.
      *
      * @param masterPassword Caller-owned CharArray. Zeroed in the finally
      *                       block (filled with ' '), success and failure
@@ -555,6 +508,10 @@ open class KdfMigrator @Inject constructor(
     ): AppResult<Unit> = withContext(Dispatchers.Default) {
         mutex.withLock {
             try {
+                // A latched guard refuses every save, so refuse the change
+                // before any recovery or derivation work.
+                guard.requireWritable()
+
                 // Phase 0: sweep any leftover pending state from a prior
                 // aborted transition (or migration). Starting on top of a
                 // half-committed pending set would either confuse Phase 2's
@@ -625,24 +582,26 @@ open class KdfMigrator @Inject constructor(
 
                 // Phase 1f: stage. SP_SK_PENDING_WRAPPED and
                 // SP_SK_PENDING_ALIAS_VERSION are written via the wrapper
-                // helper in one edit(); the rest of the pending keys are
-                // migrator-owned.
+                // helper in one guarded save, which throws when the save
+                // fails; the rest of the pending keys are migrator-owned.
                 if (wrappedSkBlob != null) {
                     secretKeyKeystoreWrapper.persistPending(wrappedSkBlob, pendingVersion)
                 }
                 val futureEnabled = transition !is SecretKeyTransition.Disable
                 val transitionCode = transitionToCode(transition)
-                val phase1Ok = authPrefs.edit().apply {
-                    putString(SP_SK_PENDING_VERIFIER, encodedStaging)
-                    putString(SP_SK_PENDING_DIGEST, digest)
-                    putLong(SP_SK_PENDING_STARTED_AT, System.currentTimeMillis())
-                    putInt(SP_SK_PENDING_TRANSITION_TYPE, transitionCode)
-                    putBoolean(SP_SK_PENDING_ENABLED, futureEnabled)
-                }.commit()
+                val phase1Ok = guard.commit(
+                    AuthChanges()
+                        .putString(SP_SK_PENDING_VERIFIER, encodedStaging)
+                        .putString(SP_SK_PENDING_DIGEST, digest)
+                        .putLong(SP_SK_PENDING_STARTED_AT, System.currentTimeMillis())
+                        .putInt(SP_SK_PENDING_TRANSITION_TYPE, transitionCode)
+                        .putBoolean(SP_SK_PENDING_ENABLED, futureEnabled),
+                )
                 if (!phase1Ok) {
+                    val failed = AuthFailure.AuthStorageWrite()
                     return@withLock rollbackSk(
-                        IllegalStateException("SK Phase 1 commit failed"),
-                        "Could not stage the new Secret Key settings. Try again.",
+                        failed,
+                        failed.message,
                         pendingVersionToCleanUp = if (wrappedSkBlob != null) pendingVersion else 0,
                     )
                 }
@@ -672,38 +631,38 @@ open class KdfMigrator @Inject constructor(
                 // sees either the OLD config (active untouched + pending
                 // dormant) or the NEW config (active replaced + pending
                 // gone); never an intermediate state.
-                val phase2Ok = authPrefs.edit().apply {
-                    putString(SP_PASSWORD_VERIFIER, encodedStaging)
-                    putBoolean(SP_SECRET_KEY_ENABLED, futureEnabled)
-                    if (wrappedSkBlob != null) {
-                        putString(SP_SECRET_KEY_WRAPPED, wrappedSkBlob)
-                        putInt(SP_SK_ACTIVE_ALIAS_VERSION, pendingVersion)
-                    } else {
-                        remove(SP_SECRET_KEY_WRAPPED)
-                        remove(SP_SK_ACTIVE_ALIAS_VERSION)
-                    }
-                    remove(SP_SK_PENDING_VERIFIER)
-                    remove(SP_SK_PENDING_DIGEST)
-                    remove(SP_SK_PENDING_STARTED_AT)
-                    remove(SP_SK_PENDING_TRANSITION_TYPE)
-                    remove(SP_SK_PENDING_ENABLED)
-                    remove(SP_SK_PENDING_WRAPPED)
-                    remove(SP_SK_PENDING_ALIAS_VERSION)
-                }.commit()
+                val phase2Ok = guard.commit(
+                    AuthChanges().apply {
+                        putString(SP_PASSWORD_VERIFIER, encodedStaging)
+                        putBoolean(SP_SECRET_KEY_ENABLED, futureEnabled)
+                        if (wrappedSkBlob != null) {
+                            putString(SP_SECRET_KEY_WRAPPED, wrappedSkBlob)
+                            putInt(SP_SK_ACTIVE_ALIAS_VERSION, pendingVersion)
+                        } else {
+                            remove(SP_SECRET_KEY_WRAPPED)
+                            remove(SP_SK_ACTIVE_ALIAS_VERSION)
+                        }
+                        remove(SP_SK_PENDING_VERIFIER)
+                        remove(SP_SK_PENDING_DIGEST)
+                        remove(SP_SK_PENDING_STARTED_AT)
+                        remove(SP_SK_PENDING_TRANSITION_TYPE)
+                        remove(SP_SK_PENDING_ENABLED)
+                        remove(SP_SK_PENDING_WRAPPED)
+                        remove(SP_SK_PENDING_ALIAS_VERSION)
+                    },
+                )
                 if (!phase2Ok) {
-                    // Phase 2 commit failed: the active SP keys are
-                    // either fully old (if the apply atomically rolled
-                    // back) or partially updated (rare on SP - the
-                    // file write is atomic via rename, so apply() is
-                    // all-or-nothing on disk). Either way, the pending
-                    // alias minted in Phase 1e is now orphaned: the
-                    // OLD wrapped blob in SP still decrypts under the
-                    // OLD active alias, and the new pending alias is
-                    // never going to be referenced from SP. Drop it so
-                    // a retry starts clean.
+                    // The guard undid the save in memory and latched, so
+                    // memory holds the Phase 1 state again: the OLD
+                    // wrapped blob still decrypts under the OLD active
+                    // alias. While the guard is latched, rollbackSk's
+                    // clear is refused and its alias delete is skipped,
+                    // so the staged keys and the new alias stay until
+                    // recovery at the next start removes them.
                     return@withLock rollbackSk(
-                        IllegalStateException("SK Phase 2 commit failed"),
-                        "Could not apply the new Secret Key settings. Try again.",
+                        AuthFailure.AuthStorageWrite(),
+                        "Could not update Secret Key. Nothing was changed. " +
+                            "Close 1Key completely and open it again.",
                         pendingVersionToCleanUp = if (wrappedSkBlob != null) pendingVersion else 0,
                     )
                 }
@@ -728,7 +687,7 @@ open class KdfMigrator @Inject constructor(
                 runCatching { clearSkPendingKeys() }
                 throw ce
             } catch (t: Throwable) {
-                Log.w(TAG_MIGRATOR, "Secret Key transition failed", t)
+                logFailure("Secret Key transition failed", t)
                 runCatching { clearSkPendingKeys() }
                 // If a Phase 1e wrap landed before the failure, drop
                 // the dormant pending alias so the next attempt starts
@@ -786,7 +745,7 @@ open class KdfMigrator @Inject constructor(
      */
     private fun rollbackSk(
         cause: Throwable,
-        message: String,
+        message: String?,
         pendingVersionToCleanUp: Int,
     ): AppResult<Unit> {
         runCatching { clearSkPendingKeys() }
@@ -809,6 +768,11 @@ open class KdfMigrator @Inject constructor(
      * Returns `true` iff pending state existed and was rolled back (so the
      * caller can surface a one-shot snackbar / SettingsEvent). Returns
      * `false` for the no-op path.
+     *
+     * @throws AuthFailure when a recovery save did not reach storage (the
+     *   guard undid it in memory and latched), was refused because the guard
+     *   was already latched, or could not read a value. The pending state
+     *   then stays for the next start.
      */
     suspend fun resumeIfPending(): Boolean = mutex.withLock {
         resumePendingInternal()
@@ -832,6 +796,9 @@ open class KdfMigrator @Inject constructor(
      * accumulate dormant wrapping keys across rotate-then-rollback
      * cycles. We use [SecretKeyKeystoreWrapper.sweepOrphanAliases]
      * with the active version as the keep-set; SP keys stay untouched.
+     * The wrapper skips the sweep while the guard is latched.
+     *
+     * @throws AuthFailure as [resumeIfPending] does; the sweep does not run.
      */
     private fun resumePendingInternal(): Boolean {
         val pendingVersion = authPrefs.getInt(SP_KDF_PENDING_VERSION, 0)
@@ -901,9 +868,6 @@ open class KdfMigrator @Inject constructor(
      * currently-active KDF params and (when enabled) the currently-active
      * Secret Key. Returns Success only when the decrypted plaintext equals
      * the literal "VALID".
-     *
-     * The KDF version int is read here so the migrator does not need a
-     * cross-module dependency on AuthRepositoryImpl's private constants.
      *
      * SK awareness: when [SP_SECRET_KEY_ENABLED] is true, the current SK is
      * unwrapped from the Keystore and mixed into the Argon2id input via
@@ -1080,15 +1044,26 @@ open class KdfMigrator @Inject constructor(
 
     // ── Pending-state lifecycle helpers ───────────────────────────────────
 
+    /**
+     * Removes every KDF preset migration staging key in one guarded save.
+     *
+     * @throws AuthFailure.AuthStorageWrite when the save did not reach
+     *   storage; the guard undid it in memory and latched.
+     * @throws AuthFailure.AuthStateReadOnly when the guard was already
+     *   latched; nothing was written.
+     * @throws AuthFailure.CorruptAuthState when a staging value could not
+     *   be read; nothing was written.
+     */
     private fun clearPendingKeys() {
-        authPrefs.edit().apply {
-            remove(SP_KDF_PENDING_VERSION)
-            remove(SP_KDF_PENDING_CUSTOM_M)
-            remove(SP_KDF_PENDING_CUSTOM_T)
-            remove(SP_KDF_PENDING_VERIFIER)
-            remove(SP_KDF_PENDING_DIGEST)
-            remove(SP_KDF_PENDING_STARTED_AT)
-        }.commit()
+        save(
+            AuthChanges()
+                .remove(SP_KDF_PENDING_VERSION)
+                .remove(SP_KDF_PENDING_CUSTOM_M)
+                .remove(SP_KDF_PENDING_CUSTOM_T)
+                .remove(SP_KDF_PENDING_VERIFIER)
+                .remove(SP_KDF_PENDING_DIGEST)
+                .remove(SP_KDF_PENDING_STARTED_AT),
+        )
     }
 
     /**
@@ -1097,19 +1072,41 @@ open class KdfMigrator @Inject constructor(
      * wiped in the same recovery sweep. Does NOT touch the Keystore alias -
      * the orphan-alias sweep in [resumePendingInternal] handles that with a
      * separate heuristic.
+     *
+     * @throws AuthFailure as [clearPendingKeys] does, for either save; when
+     *   the first one fails, the second does not run.
      */
     private fun clearSkPendingKeys() {
-        authPrefs.edit().apply {
-            remove(SP_SK_PENDING_VERIFIER)
-            remove(SP_SK_PENDING_DIGEST)
-            remove(SP_SK_PENDING_STARTED_AT)
-            remove(SP_SK_PENDING_TRANSITION_TYPE)
-            remove(SP_SK_PENDING_ENABLED)
-        }.commit()
+        save(
+            AuthChanges()
+                .remove(SP_SK_PENDING_VERIFIER)
+                .remove(SP_SK_PENDING_DIGEST)
+                .remove(SP_SK_PENDING_STARTED_AT)
+                .remove(SP_SK_PENDING_TRANSITION_TYPE)
+                .remove(SP_SK_PENDING_ENABLED),
+        )
         // The pending wrapped blob lives under a wrapper-owned key. Clear it
         // via the wrapper's helper so the SP key string stays a single source
         // of truth inside the wrapper.
         secretKeyKeystoreWrapper.clearPending()
+    }
+
+    /** Saves [changes] through the guard, and throws when the save did not reach storage. */
+    private fun save(changes: AuthChanges) {
+        if (!guard.commit(changes)) throw AuthFailure.AuthStorageWrite()
+    }
+
+    /**
+     * Logs why a strength change or Secret Key transition failed. An
+     * [AuthFailure] is logged by class name only; any other throwable is
+     * logged with its stack trace.
+     */
+    private fun logFailure(message: String, t: Throwable) {
+        if (t is AuthFailure) {
+            Log.w(TAG_MIGRATOR, "$message: ${t.javaClass.simpleName}")
+        } else {
+            Log.w(TAG_MIGRATOR, message, t)
+        }
     }
 
     private fun rollback(cause: Throwable, message: String): AppResult<Unit> {
@@ -1117,7 +1114,7 @@ open class KdfMigrator @Inject constructor(
         return failure(cause, message)
     }
 
-    private fun failure(cause: Throwable, message: String): AppResult<Unit> =
+    private fun failure(cause: Throwable, message: String?): AppResult<Unit> =
         AppResult.Error(cause, message)
 
     // ── Encoding & hashing helpers ────────────────────────────────────────

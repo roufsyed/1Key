@@ -3,6 +3,9 @@ package com.roufsyed.onekey.core.security
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.testing.InMemorySkWrapper
+import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,12 +32,16 @@ import java.security.KeyStoreException
  *    KEYSTORE_ALIAS_SECRET_KEY_V1 alias literal. These strings ship in the
  *    app's encrypted preferences file; renaming any of them would brick
  *    existing installs that already enabled the Secret Key feature.
- *  - The persistActive / persistPending / activeBlob / pendingBlob round
- *    trip through the SharedPreferences interface. The methods touch
- *    nothing else than the named keys.
- *  - clearActive / clearPending / clearAll's selective SharedPreferences
+ *  - The persistPending / activeBlob / pendingBlob round trip through the
+ *    SharedPreferences interface. The methods touch nothing else than the
+ *    named keys.
+ *  - clearActive / clearPending's selective SharedPreferences
  *    behaviour - clearActive must leave the pending slot alone and
- *    vice-versa, clearAll wipes both.
+ *    vice-versa.
+ *  - Every save goes through the [AuthStoreGuard]: a save that does not
+ *    reach storage is undone in memory, latches the guard and throws
+ *    AuthStorageWrite; while latched, saves are refused and no Keystore
+ *    delete or sweep runs.
  *  - The constructor does NOT eagerly touch AndroidKeyStore (a
  *    construction-time keystore call would crash app startup on a fresh
  *    install where the alias has not been minted yet).
@@ -62,6 +69,7 @@ import java.security.KeyStoreException
 class SecretKeyKeystoreWrapperTest {
 
     private lateinit var authPrefs: SharedPreferences
+    private lateinit var guard: AuthStoreGuard
     private lateinit var wrapper: SecretKeyKeystoreWrapper
 
     @Before fun setUp() {
@@ -75,7 +83,8 @@ class SecretKeyKeystoreWrapperTest {
             Context.MODE_PRIVATE,
         )
         authPrefs.edit().clear().commit()
-        wrapper = SecretKeyKeystoreWrapper(authPrefs)
+        guard = AuthStoreGuard(authPrefs)
+        wrapper = SecretKeyKeystoreWrapper(authPrefs, guard)
     }
 
     @After fun tearDown() {
@@ -110,7 +119,7 @@ class SecretKeyKeystoreWrapperTest {
         // new install on cold boot. The setUp() block has already
         // constructed an instance; we re-construct here explicitly so the
         // assertion ties to the construction event itself.
-        val fresh = SecretKeyKeystoreWrapper(authPrefs)
+        val fresh = SecretKeyKeystoreWrapper(authPrefs, guard)
         assertNotNull(fresh)
         // No SharedPreferences should have been touched either.
         assertNull(authPrefs.getString(SP_SECRET_KEY_WRAPPED, null))
@@ -136,29 +145,21 @@ class SecretKeyKeystoreWrapperTest {
         assertEquals("1key_secret_key_v1", KEYSTORE_ALIAS_SECRET_KEY_V1)
     }
 
-    // -- persistActive / activeBlob round trip -----------------------------
+    // -- active slot readers / persistPending round trip -------------------
 
-    @Test fun persistActive_writes_only_SP_SECRET_KEY_WRAPPED_and_version() {
-        wrapper.persistActive("blob-active", 3)
-        assertEquals("blob-active", authPrefs.getString(SP_SECRET_KEY_WRAPPED, null))
-        assertEquals(
-            "persistActive must record the alias version atomically with the blob",
-            3,
-            authPrefs.getInt(SP_SK_ACTIVE_ALIAS_VERSION, 0),
-        )
-        assertNull(
-            "persistActive must NOT touch the pending slot",
-            authPrefs.getString(SP_SK_PENDING_WRAPPED, null),
-        )
-        assertEquals(
-            "persistActive must NOT touch the pending alias version",
-            0,
-            authPrefs.getInt(SP_SK_PENDING_ALIAS_VERSION, 0),
-        )
+    @Test fun activeBlob_and_activeVersion_read_only_the_active_slot() {
+        seedActive("blob-active", 3)
         assertEquals("blob-active", wrapper.activeBlob())
         assertEquals(3, wrapper.activeVersion())
-        assertNull(wrapper.pendingBlob())
-        assertEquals(0, wrapper.pendingVersion())
+        assertNull(
+            "The active slot must not read as a pending blob",
+            wrapper.pendingBlob(),
+        )
+        assertEquals(
+            "The active alias version must not read as a pending version",
+            0,
+            wrapper.pendingVersion(),
+        )
     }
 
     @Test fun persistPending_writes_only_SP_SK_PENDING_WRAPPED_and_version() {
@@ -182,12 +183,6 @@ class SecretKeyKeystoreWrapperTest {
         assertEquals(5, wrapper.pendingVersion())
         assertNull(wrapper.activeBlob())
         assertEquals(0, wrapper.activeVersion())
-    }
-
-    @Test fun persistActive_rejects_version_below_1() {
-        assertThrows(IllegalArgumentException::class.java) {
-            wrapper.persistActive("blob", 0)
-        }
     }
 
     @Test fun persistPending_rejects_version_below_1() {
@@ -218,10 +213,10 @@ class SecretKeyKeystoreWrapperTest {
         assertNull(wrapper.pendingBlob())
     }
 
-    // -- clearActive / clearPending / clearAll selectivity -----------------
+    // -- clearActive / clearPending selectivity ----------------------------
 
     @Test fun clearActive_removes_only_the_active_slot() {
-        wrapper.persistActive("active-data", 1)
+        seedActive("active-data", 1)
         wrapper.persistPending("pending-data", 2)
 
         wrapper.clearActive()
@@ -235,7 +230,7 @@ class SecretKeyKeystoreWrapperTest {
     }
 
     @Test fun clearPending_removes_only_the_pending_slot() {
-        wrapper.persistActive("active-data", 1)
+        seedActive("active-data", 1)
         wrapper.persistPending("pending-data", 2)
 
         wrapper.clearPending()
@@ -248,34 +243,8 @@ class SecretKeyKeystoreWrapperTest {
         assertNull(wrapper.pendingBlob())
     }
 
-    @Test fun clearAll_removes_both_SP_slots() {
-        wrapper.persistActive("active-data", 1)
-        wrapper.persistPending("pending-data", 2)
-
-        // clearAll also deletes the Keystore alias. The Keystore call
-        // throws under Robolectric (no provider), so wrap it; the SP
-        // deletion is what we assert here. The Keystore-side deletion
-        // is covered on physical device tests.
-        runCatching { wrapper.clearAll() }
-
-        assertNull(wrapper.activeBlob())
-        assertNull(wrapper.pendingBlob())
-    }
-
-    @Test fun clearAll_is_safe_when_slots_are_already_empty() {
-        // clearAll must be idempotent so it can run from the vault-reset
-        // path without first checking whether the SK feature was even
-        // enabled. The SP-side calls are idempotent by construction; the
-        // Keystore deletion is wrapped in runCatching at the call site
-        // because the Robolectric provider is absent.
-        runCatching { wrapper.clearAll() }
-
-        assertNull(wrapper.activeBlob())
-        assertNull(wrapper.pendingBlob())
-    }
-
     @Test fun deleteAliasVersion_does_not_touch_SharedPreferences() {
-        wrapper.persistActive("active-data", 1)
+        seedActive("active-data", 1)
         wrapper.persistPending("pending-data", 2)
 
         // Robolectric will throw inside the Keystore call; we catch it
@@ -302,7 +271,7 @@ class SecretKeyKeystoreWrapperTest {
     }
 
     @Test fun clearActive_removes_blob_AND_alias_version() {
-        wrapper.persistActive("active-data", 7)
+        seedActive("active-data", 7)
         wrapper.clearActive()
         assertNull(wrapper.activeBlob())
         assertEquals(
@@ -411,5 +380,115 @@ class SecretKeyKeystoreWrapperTest {
         // existing-install data after a version bump.
         assertEquals("sk_active_alias_version", SP_SK_ACTIVE_ALIAS_VERSION)
         assertEquals("sk_pending_alias_version", SP_SK_PENDING_ALIAS_VERSION)
+    }
+
+    // -- Saves and deletes go through the guard ----------------------------
+
+    @Test fun a_failed_save_is_undone_in_memory_latches_the_guard_and_throws_AuthStorageWrite() {
+        for ((name, write) in writes) {
+            val disk = SimulatedDiskPrefs()
+            val diskGuard = AuthStoreGuard(disk)
+            val recorder = InMemorySkWrapper(disk, diskGuard)
+            seedBothSlots(disk)
+            val before = disk.all
+            disk.failNextCommit()
+
+            assertThrows(name, AuthFailure.AuthStorageWrite::class.java) { write(recorder) }
+
+            assertEquals("$name: memory must hold what it held before the save", before, disk.all)
+            assertEquals("$name: the disk must hold the same", before, disk.onDisk())
+            assertTrue("$name: a failed save must latch the guard", diskGuard.latched)
+            assertFalse("$name: the undo must be confirmed", diskGuard.failedClosed)
+            assertEquals(
+                "$name: no Keystore delete may follow a failed save",
+                emptyList<InMemorySkWrapper.KeystoreCall>(),
+                recorder.keystoreCalls,
+            )
+        }
+    }
+
+    @Test fun saves_are_refused_while_the_guard_is_latched_and_write_nothing() {
+        for ((name, write) in writes) {
+            val disk = SimulatedDiskPrefs()
+            val diskGuard = AuthStoreGuard(disk)
+            val recorder = InMemorySkWrapper(disk, diskGuard)
+            seedBothSlots(disk)
+            latch(disk, diskGuard)
+            val before = disk.all
+
+            assertThrows(name, AuthFailure.AuthStateReadOnly::class.java) { write(recorder) }
+
+            assertEquals("$name: a refused save must change nothing in memory", before, disk.all)
+            assertEquals("$name: a refused save must change nothing on disk", before, disk.onDisk())
+            assertEquals(
+                "$name: no Keystore delete may follow a refused save",
+                emptyList<InMemorySkWrapper.KeystoreCall>(),
+                recorder.keystoreCalls,
+            )
+        }
+    }
+
+    @Test fun deletes_and_sweeps_reach_the_Keystore_while_the_guard_is_clear() {
+        // Robolectric has no AndroidKeyStore, so a call that reaches it throws.
+        assertThrows(KeyStoreException::class.java) { wrapper.deleteAliasVersion(1) }
+        assertThrows(KeyStoreException::class.java) { wrapper.deleteAllSkAliases() }
+        assertThrows(KeyStoreException::class.java) { wrapper.sweepOrphanAliases(setOf(1)) }
+    }
+
+    @Test fun deletes_and_sweeps_do_not_reach_the_Keystore_while_the_guard_is_latched() {
+        val disk = SimulatedDiskPrefs()
+        val diskGuard = AuthStoreGuard(disk)
+        val recorder = InMemorySkWrapper(disk, diskGuard)
+        latch(disk, diskGuard)
+
+        // Each would throw KeyStoreException here if it reached the Keystore.
+        recorder.deleteAliasVersion(1)
+        recorder.deleteAllSkAliases()
+        recorder.sweepOrphanAliases(setOf(1))
+
+        assertEquals(
+            listOf("deleteAliasVersion(1)", "deleteAllSkAliases", "sweepOrphanAliases([1])").map {
+                InMemorySkWrapper.KeystoreCall(it, reachedKeystore = false, whileLatched = true)
+            },
+            recorder.keystoreCalls,
+        )
+    }
+
+    // -- helpers ------------------------------------------------------------
+
+    /** Every method that writes the auth store, by name. */
+    private val writes: List<Pair<String, (SecretKeyKeystoreWrapper) -> Unit>> = listOf(
+        "persistPending" to { w -> w.persistPending("new-pending", 3) },
+        "clearActive" to { w -> w.clearActive() },
+        "clearPending" to { w -> w.clearPending() },
+    )
+
+    /** Writes the active slot the way vault creation and a Secret Key change do: in one save. */
+    private fun seedActive(blob: String, version: Int) {
+        assertTrue(
+            guard.commit(
+                AuthChanges()
+                    .putString(SP_SECRET_KEY_WRAPPED, blob)
+                    .putInt(SP_SK_ACTIVE_ALIAS_VERSION, version),
+            ),
+        )
+    }
+
+    private fun seedBothSlots(disk: SimulatedDiskPrefs) {
+        assertTrue(
+            disk.edit()
+                .putString(SP_SECRET_KEY_WRAPPED, "active-data")
+                .putInt(SP_SK_ACTIVE_ALIAS_VERSION, 1)
+                .putString(SP_SK_PENDING_WRAPPED, "pending-data")
+                .putInt(SP_SK_PENDING_ALIAS_VERSION, 2)
+                .commit(),
+        )
+    }
+
+    /** Fails one save, which latches [diskGuard] until the process restarts. */
+    private fun latch(disk: SimulatedDiskPrefs, diskGuard: AuthStoreGuard) {
+        disk.failNextCommit()
+        assertFalse(diskGuard.commit(AuthChanges().putBoolean(SP_SETUP_COMPLETE, true)))
+        assertTrue(diskGuard.latched)
     }
 }

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.EncryptedData
 import com.roufsyed.onekey.core.security.KdfMigrator
@@ -65,6 +66,7 @@ class AuthRepositoryImplVaultKeyTest {
     private lateinit var prefs: SharedPreferences
     private lateinit var dataStore: DataStore<Preferences>
     private lateinit var crypto: TestCrypto
+    private lateinit var guard: AuthStoreGuard
     private lateinit var skWrapper: InMemorySkWrapper
     private val scopes = mutableListOf<CoroutineScope>()
 
@@ -79,7 +81,8 @@ class AuthRepositoryImplVaultKeyTest {
         val file = File(tempFolder.root, "auth_vault_key_test.preferences_pb")
         dataStore = PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file })
         crypto = TestCrypto()
-        skWrapper = InMemorySkWrapper(prefs)
+        guard = AuthStoreGuard(prefs)
+        skWrapper = InMemorySkWrapper(prefs, guard)
     }
 
     @After fun tearDown() {
@@ -227,11 +230,12 @@ class AuthRepositoryImplVaultKeyTest {
     private fun repo(holder: VaultKeyHolder = VaultKeyHolder()) = AuthRepositoryImpl(
         dataStore = dataStore,
         authPrefs = prefs,
+        guard = guard,
         crypto = crypto,
         keyHolder = holder,
         vaultVersionTracker = VaultVersionTracker(dataStore),
         syncEngine = NoSync,
-        kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper),
+        kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard),
         secretKeyWrapper = skWrapper,
         secretKeyHolder = SecretKeyHolder(),
         appScope = newScope(),

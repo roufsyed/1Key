@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
 import com.roufsyed.onekey.core.security.KdfMigrator
@@ -43,6 +44,7 @@ class SecretKeyDisableUseCaseTest {
 
     private lateinit var authPrefs: SharedPreferences
     private lateinit var crypto: CryptoManager
+    private lateinit var guard: AuthStoreGuard
     private lateinit var wrapper: SecretKeyKeystoreWrapper
     private lateinit var detector: DeviceCapacityDetector
     private lateinit var holder: SecretKeyHolder
@@ -57,10 +59,11 @@ class SecretKeyDisableUseCaseTest {
         )
         authPrefs.edit().clear().commit()
         crypto = CryptoManager()
-        wrapper = SecretKeyKeystoreWrapper(authPrefs)
+        guard = AuthStoreGuard(authPrefs)
+        wrapper = SecretKeyKeystoreWrapper(authPrefs, guard)
         detector = DeviceCapacityDetector(context)
         holder = SecretKeyHolder()
-        recordingMigrator = RecordingMigrator(authPrefs, crypto, detector, wrapper)
+        recordingMigrator = RecordingMigrator(authPrefs, crypto, detector, wrapper, guard)
         useCase = SecretKeyDisableUseCase(
             migrator = recordingMigrator,
             holder = holder,
@@ -147,7 +150,8 @@ class SecretKeyDisableUseCaseTest {
         crypto: CryptoManager,
         detector: DeviceCapacityDetector,
         wrapper: SecretKeyKeystoreWrapper,
-    ) : KdfMigrator(authPrefs, crypto, detector, wrapper) {
+        guard: AuthStoreGuard,
+    ) : KdfMigrator(authPrefs, crypto, detector, wrapper, guard) {
         var responseFactory: () -> AppResult<Unit> = { AppResult.Success(Unit) }
         var capturedTransition: SecretKeyTransition? = null
 

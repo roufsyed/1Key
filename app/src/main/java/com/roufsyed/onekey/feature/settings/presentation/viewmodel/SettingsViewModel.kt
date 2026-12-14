@@ -27,19 +27,14 @@ import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.KdfPreset
 import com.roufsyed.onekey.core.security.LockReason
 import com.roufsyed.onekey.core.security.LockReasonStore
+import com.roufsyed.onekey.core.security.SP_SK_GENERATED_AT
+import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Named
-
-// SP keys exposed read-only here so the Security row's subtitle can show
-// "Generated <date>" without re-deriving from the SecretKey-Settings VM.
-// The single source of truth for these names lives in
-// SecretKeySettingsViewModel; this constant pair mirrors it.
-private const val SP_SK_GENERATED_AT = "sk_generated_at"
-private const val SP_SK_LAST_KIT_DOWNLOAD_AT = "sk_last_kit_download_at"
 
 sealed class SettingsEvent {
     data object PinRemoved : SettingsEvent()

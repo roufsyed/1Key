@@ -8,15 +8,21 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.security.AutoLockManager
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthAttemptsStore
+import com.roufsyed.onekey.core.security.AuthChanges
+import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.HardwareKeyIsolationProbe
 import com.roufsyed.onekey.core.security.HardwareKeyIsolationStatus
 import com.roufsyed.onekey.core.security.HardwareKeyIsolationTier
 import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_SECRET_KEY_PREFIX
 import com.roufsyed.onekey.core.security.LockReason
 import com.roufsyed.onekey.core.security.LockReasonStore
+import com.roufsyed.onekey.core.security.SP_SK_GENERATED_AT
+import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
+import com.roufsyed.onekey.core.security.SP_SK_OPTED_OUT
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyDisableUseCase
@@ -43,25 +49,6 @@ import javax.inject.Inject
 import javax.inject.Named
 
 private const val TAG = "SecretKeySettingsVM"
-
-/**
- * SharedPreferences key for the wall-clock timestamp (ms epoch) of the
- * fresh-SK generation event. Lets the Secret Key screen render "Generated
- * <date>" so a user knows roughly when this SK was minted.
- *
- * The flag is wall-clock, not monotonic. A device-time backjump would
- * surface as a "Generated in the future" subtitle; that is cosmetic only -
- * the SK itself is unaffected by clock skew.
- */
-private const val SP_SK_GENERATED_AT = "sk_generated_at"
-
-/**
- * SharedPreferences key for the wall-clock timestamp of the most recent
- * successful Emergency Kit save (PDF written to a user-chosen URI). The
- * post-rotate banner reads this against [SP_SK_GENERATED_AT] to decide
- * whether the user has saved a fresh kit since the last rotate.
- */
-private const val SP_SK_LAST_KIT_DOWNLOAD_AT = "sk_last_kit_download_at"
 
 /**
  * Backup envelope version stamped into the QR `ver=` parameter. Locked at 5
@@ -194,6 +181,7 @@ class SecretKeySettingsViewModel @Inject constructor(
     private val hardwareKeyIsolationProbe: HardwareKeyIsolationProbe,
     private val autoLockManager: AutoLockManager,
     @Named("auth") private val authPrefs: SharedPreferences,
+    private val authStoreGuard: AuthStoreGuard,
 ) : ViewModel() {
 
     /**
@@ -309,12 +297,20 @@ class SecretKeySettingsViewModel @Inject constructor(
      * [init] and after each successful transition. Reads are cheap enough
      * (one EncryptedSharedPreferences fetch per field) that we do not
      * memoise.
+     *
+     * @param unsaved the metadata a transition meant to save when that save did not
+     *   reach storage. The guard has then put the old values back in memory, so they
+     *   are not read back: an old kit stamp would count as a kit saved for the new
+     *   Secret Key.
      */
-    private fun refreshState() {
+    private fun refreshState(unsaved: UnsavedMetadata? = null) {
         viewModelScope.launch {
             val isPresent = authRepository.isSecretKeyEnabled()
-            val generationDateMs = readLongOrNull(SP_SK_GENERATED_AT)
-            val lastKitDownloadAtMs = readLongOrNull(SP_SK_LAST_KIT_DOWNLOAD_AT)
+            val generationDateMs =
+                if (unsaved != null) unsaved.generatedAtMs else readLongOrNull(SP_SK_GENERATED_AT)
+            // Every transition removes the kit stamp.
+            val lastKitDownloadAtMs =
+                if (unsaved != null) null else readLongOrNull(SP_SK_LAST_KIT_DOWNLOAD_AT)
             val kitNotYetSavedAfterRotation = isPresent &&
                 generationDateMs != null &&
                 (lastKitDownloadAtMs == null || lastKitDownloadAtMs < generationDateMs)
@@ -328,11 +324,23 @@ class SecretKeySettingsViewModel @Inject constructor(
                 storageBacking = storageBacking,
                 kitNotYetSavedAfterRotation = kitNotYetSavedAfterRotation,
                 corruptionDetected = corruptionDetected,
-                optedOut = !isPresent && authPrefs.getBoolean(SP_SK_OPTED_OUT, false),
+                optedOut = !isPresent &&
+                    (unsaved?.optedOut ?: authPrefs.getBoolean(SP_SK_OPTED_OUT, false)),
             )
             _lastKitDownloadAt.value = lastKitDownloadAtMs
         }
     }
+
+    /**
+     * The Secret Key metadata a transition meant to save, for [refreshState] when that
+     * save did not reach storage. A transition also always removes the kit stamp.
+     *
+     * @property generatedAtMs the generation time it meant to save, or null when it
+     *   meant to remove it.
+     * @property optedOut the opt-out flag it meant to leave, or null when it does not
+     *   change the flag.
+     */
+    private class UnsavedMetadata(val generatedAtMs: Long?, val optedOut: Boolean?)
 
     /**
      * Resolves the SK Keystore alias' storage tier. Uses [KeyInfo] +
@@ -448,17 +456,21 @@ class SecretKeySettingsViewModel @Inject constructor(
                         // Stamp the generation timestamp. The post-success
                         // SP commit in the migrator does not write this -
                         // it is metadata for the Settings UI, not for the
-                        // crypto path - so we own it here.
-                        val now = System.currentTimeMillis()
-                        authPrefs.edit()
-                            .putLong(SP_SK_GENERATED_AT, now)
-                            .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
-                            .remove(SP_SK_OPTED_OUT)
-                            .commit()
+                        // crypto path - so we own it here, in a save of
+                        // its own.
+                        val generatedAt = System.currentTimeMillis()
+                        val saved = saveSecretKeyMetadata(
+                            AuthChanges()
+                                .putLong(SP_SK_GENERATED_AT, generatedAt)
+                                .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
+                                .remove(SP_SK_OPTED_OUT),
+                        )
                         _canonicalKitPrintedForm.value =
                             formatCanonicalSkForPrint(bytesToCanonicalSk(result.data))
                         result.data.fill(0)
-                        refreshState()
+                        refreshState(
+                            if (saved) null else UnsavedMetadata(generatedAtMs = generatedAt, optedOut = false),
+                        )
                         _event.emit(SecretKeySettingsEvent.EnableSucceeded)
                     }
                     is AppResult.Error -> handleTransitionError(result)
@@ -485,13 +497,14 @@ class SecretKeySettingsViewModel @Inject constructor(
                 when (val result = disableUseCase(password)) {
                     is AppResult.Success -> {
                         authAttemptsStore.resetSecretKey()
-                        authPrefs.edit()
-                            .remove(SP_SK_GENERATED_AT)
-                            .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
-                            .putBoolean(SP_SK_OPTED_OUT, true)
-                            .commit()
+                        val saved = saveSecretKeyMetadata(
+                            AuthChanges()
+                                .remove(SP_SK_GENERATED_AT)
+                                .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
+                                .putBoolean(SP_SK_OPTED_OUT, true),
+                        )
                         _canonicalKitPrintedForm.value = null
-                        refreshState()
+                        refreshState(if (saved) null else UnsavedMetadata(generatedAtMs = null, optedOut = true))
                         _event.emit(SecretKeySettingsEvent.DisableSucceeded)
                     }
                     is AppResult.Error -> handleTransitionError(result)
@@ -519,15 +532,18 @@ class SecretKeySettingsViewModel @Inject constructor(
                 when (val result = rotateUseCase(password)) {
                     is AppResult.Success -> {
                         authAttemptsStore.resetSecretKey()
-                        val now = System.currentTimeMillis()
-                        authPrefs.edit()
-                            .putLong(SP_SK_GENERATED_AT, now)
-                            .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
-                            .commit()
+                        val generatedAt = System.currentTimeMillis()
+                        val saved = saveSecretKeyMetadata(
+                            AuthChanges()
+                                .putLong(SP_SK_GENERATED_AT, generatedAt)
+                                .remove(SP_SK_LAST_KIT_DOWNLOAD_AT),
+                        )
                         _canonicalKitPrintedForm.value =
                             formatCanonicalSkForPrint(bytesToCanonicalSk(result.data))
                         result.data.fill(0)
-                        refreshState()
+                        refreshState(
+                            if (saved) null else UnsavedMetadata(generatedAtMs = generatedAt, optedOut = null),
+                        )
                         _event.emit(SecretKeySettingsEvent.RotateSucceeded)
                     }
                     is AppResult.Error -> handleTransitionError(result)
@@ -598,7 +614,9 @@ class SecretKeySettingsViewModel @Inject constructor(
      * the raw bytes, so the renderer never sees an unmasked SK.
      *
      * On success the kit-download timestamp is committed and
-     * [SecretKeySettingsEvent.KitSaved] is emitted.
+     * [SecretKeySettingsEvent.KitSaved] is emitted. When that timestamp
+     * cannot be saved, the kit file is still written, so the save still
+     * counts for [lastKitDownloadAt] and KitSaved is still emitted.
      */
     fun saveKitToUri(uri: Uri, context: Context) {
         if (_isSavingKit.value) return
@@ -617,9 +635,14 @@ class SecretKeySettingsViewModel @Inject constructor(
                     } ?: error("Could not open output stream for selected location")
                 }
                 val now = System.currentTimeMillis()
-                authPrefs.edit().putLong(SP_SK_LAST_KIT_DOWNLOAD_AT, now).commit()
+                val stampSaved = saveSecretKeyMetadata(
+                    AuthChanges().putLong(SP_SK_LAST_KIT_DOWNLOAD_AT, now),
+                )
                 _lastKitDownloadAt.value = now
-                refreshState()
+                // refreshState re-reads the stored timestamp, which would
+                // undo the line above when the save failed and keep the
+                // prompt's Done button off although the kit was written.
+                if (stampSaved) refreshState()
                 _event.emit(SecretKeySettingsEvent.KitSaved)
             } catch (t: Throwable) {
                 Log.w(TAG, "Save Emergency Kit failed", t)
@@ -733,6 +756,27 @@ class SecretKeySettingsViewModel @Inject constructor(
     }
 
     /**
+     * Saves Secret Key metadata through the guard, after the Secret Key
+     * change or the kit file it describes has already happened. A save that
+     * fails or is refused is logged by class name and does not stop the
+     * flow: that change stands either way. The guard has then undone a
+     * failed save in memory and latched, so nothing more is saved until
+     * 1Key restarts.
+     *
+     * @return true when the save reached storage.
+     */
+    private fun saveSecretKeyMetadata(changes: AuthChanges): Boolean {
+        val saved = try {
+            authStoreGuard.commit(changes)
+        } catch (e: AuthFailure) {
+            Log.w(TAG, "Secret Key metadata not saved: ${e.javaClass.simpleName}")
+            return false
+        }
+        if (!saved) Log.w(TAG, "Secret Key metadata not saved: the save did not reach storage")
+        return saved
+    }
+
+    /**
      * Resolved HW isolation status used by the screen's storage-backing
      * tile. Re-exposed here (instead of injecting both VMs) so the SK
      * screen does not need a parallel SettingsViewModel instance just to
@@ -740,14 +784,4 @@ class SecretKeySettingsViewModel @Inject constructor(
      */
     val hardwareKeyIsolationStatus: StateFlow<HardwareKeyIsolationStatus?>
         get() = hardwareKeyIsolationProbe.status
-
-    companion object {
-        /**
-         * SharedPreferences flag set when a user explicitly opts out of
-         * Secret Key (via the Settings disable path or the onboarding
-         * skip dialog). Drives the optional "you have opted out" tile
-         * shown in state A of the Settings screen.
-         */
-        internal const val SP_SK_OPTED_OUT = "sk_opted_out"
-    }
 }

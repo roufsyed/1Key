@@ -57,6 +57,7 @@ class KdfMigratorTest {
     private lateinit var authPrefs: SharedPreferences
     private lateinit var crypto: CryptoManager
     private lateinit var detector: FakeDeviceCapacityDetector
+    private lateinit var guard: AuthStoreGuard
     private lateinit var secretKeyWrapper: SecretKeyKeystoreWrapper
 
     @Before fun setUp() {
@@ -75,7 +76,8 @@ class KdfMigratorTest {
         // KDF-only paths don't trigger any wrapper Keystore calls; the SK
         // transition tests live in a separate test file that uses a stub
         // wrapper to avoid Robolectric's AndroidKeyStore absence.
-        secretKeyWrapper = SecretKeyKeystoreWrapper(authPrefs)
+        guard = AuthStoreGuard(authPrefs)
+        secretKeyWrapper = SecretKeyKeystoreWrapper(authPrefs, guard)
         detector = FakeDeviceCapacityDetector(
             snapshot = CapacitySnapshot(
                 totalRamMb = 4_096L,
@@ -101,7 +103,7 @@ class KdfMigratorTest {
     // ── resumeIfPending: no-op when no pending state exists ────────────────
 
     @Test fun resumeIfPending_returns_false_when_no_pending_state() = runBlocking {
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val rolledBack = migrator.resumeIfPending()
 
@@ -121,7 +123,7 @@ class KdfMigratorTest {
             putInt(SP_KDF_VERSION, KDF_V3_STANDARD)
         }.commit()
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         migrator.resumeIfPending()
 
         assertEquals("salt_b64:ct_b64:iv_b64", authPrefs.getString(SP_PASSWORD_VERIFIER, null))
@@ -143,7 +145,7 @@ class KdfMigratorTest {
             startedAtMs = System.currentTimeMillis(),
         )
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val rolledBack = migrator.resumeIfPending()
 
         assertTrue(
@@ -175,7 +177,7 @@ class KdfMigratorTest {
             startedAtMs = System.currentTimeMillis(),
         )
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         migrator.resumeIfPending()
 
         assertEquals(
@@ -205,7 +207,7 @@ class KdfMigratorTest {
             pendingCustomT = 5,
         )
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         migrator.resumeIfPending()
 
         assertEquals(0, authPrefs.getInt(SP_KDF_PENDING_CUSTOM_M, 0))
@@ -225,7 +227,7 @@ class KdfMigratorTest {
             startedAtMs = twoDaysAgo,
         )
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val rolledBack = migrator.resumeIfPending()
 
         assertTrue("Stale pending state must still trigger rollback", rolledBack)
@@ -245,7 +247,7 @@ class KdfMigratorTest {
             startedAtMs = anHourFromNow,
         )
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val rolledBack = migrator.resumeIfPending()
 
         assertTrue(rolledBack)
@@ -264,7 +266,7 @@ class KdfMigratorTest {
             startedAtMs = System.currentTimeMillis(),
         )
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val firstRollback = migrator.resumeIfPending()
         val secondRollback = migrator.resumeIfPending()
 
@@ -283,7 +285,7 @@ class KdfMigratorTest {
         // The error path returns Error AND leaves everything on disk
         // untouched.
         seedActiveVerifier()
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.migrateTo(
             newParams = KdfPreset.MAXIMUM.toKdfParams(),
@@ -322,7 +324,7 @@ class KdfMigratorTest {
         // start with NO active verifier - the migrator's verify step will
         // fail with "No verifier stored", proving the gate let CUSTOM
         // through past the enabled-set check.
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.migrateTo(
             newParams = KdfParams(mCostKiB = 96 * 1024, tCost = 5, parallelism = 1),
@@ -349,7 +351,7 @@ class KdfMigratorTest {
         // disabled-preset gate (no Argon2id needed) and confirm the array
         // is all-spaces after.
         seedActiveVerifier()
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val password = "secretmasterpassword".toCharArray()
 
         migrator.migrateTo(
@@ -370,7 +372,7 @@ class KdfMigratorTest {
         // It must be a sentence (not an exception stack tag), and it must
         // identify the actionable problem. Pin the string shape.
         seedActiveVerifier()
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.migrateTo(
             newParams = KdfPreset.MAXIMUM.toKdfParams(),
@@ -392,7 +394,7 @@ class KdfMigratorTest {
         // verify step throws "No verifier stored" which the migrator
         // surfaces as Error. Confirms the early-bail path doesn't write
         // any pending state.
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.migrateTo(
             newParams = KdfPreset.HARDENED.toKdfParams(),
@@ -414,7 +416,7 @@ class KdfMigratorTest {
             putString(SP_PASSWORD_VERIFIER, "only_one_part")
             putInt(SP_KDF_VERSION, KDF_V3_STANDARD)
         }.commit()
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.migrateTo(
             newParams = KdfPreset.HARDENED.toKdfParams(),
@@ -524,7 +526,7 @@ class KdfMigratorTest {
     // are unit-testable here; the happy-path coverage lives in androidTest.
 
     @Test fun runSecretKeyTransition_zeros_the_master_password_array() = runBlocking {
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val password = "anothermasterpassword".toCharArray()
 
         // No active verifier -> verifyAgainstActive returns Error -> the
@@ -546,7 +548,7 @@ class KdfMigratorTest {
         // contradictory transition without doing any crypto work either way.
         seedActiveVerifier()
         authPrefs.edit().putBoolean(SP_SECRET_KEY_ENABLED, true).commit()
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.runSecretKeyTransition(
             masterPassword = "x".toCharArray(),
@@ -567,7 +569,7 @@ class KdfMigratorTest {
     @Test fun runSecretKeyTransition_Disable_refuses_when_SK_is_already_disabled() = runBlocking {
         seedActiveVerifier()
         // SP_SECRET_KEY_ENABLED defaults to false on a fresh test SP.
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.runSecretKeyTransition(
             masterPassword = "x".toCharArray(),
@@ -586,7 +588,7 @@ class KdfMigratorTest {
 
     @Test fun runSecretKeyTransition_Rotate_refuses_when_SK_is_not_enabled() = runBlocking {
         seedActiveVerifier()
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.runSecretKeyTransition(
             masterPassword = "x".toCharArray(),
@@ -609,7 +611,7 @@ class KdfMigratorTest {
         // verifyAgainstActive call. The exception flows out via the catch-
         // all in the try/finally and is surfaced as Error.
         seedActiveVerifier()
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.runSecretKeyTransition(
             masterPassword = "x".toCharArray(),
@@ -626,7 +628,7 @@ class KdfMigratorTest {
         // verifyAgainstActive's "No verifier stored" branch fires when
         // SP_PASSWORD_VERIFIER is absent. The migrator surfaces Error and
         // does NOT write any pending SK state.
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val result = migrator.runSecretKeyTransition(
             masterPassword = "x".toCharArray(),
@@ -645,7 +647,7 @@ class KdfMigratorTest {
         // Recovery must report a non-trivial sweep so any UI snackbar can
         // surface the rollback to the user.
         seedSkPendingState(transition = 0, startedAtMs = System.currentTimeMillis())
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val rolledBack = migrator.resumeIfPending()
 
@@ -657,7 +659,7 @@ class KdfMigratorTest {
 
     @Test fun resumeIfPending_clears_all_SK_pending_keys_when_state_exists() = runBlocking {
         seedSkPendingState(transition = 2, startedAtMs = System.currentTimeMillis())
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         migrator.resumeIfPending()
 
@@ -679,7 +681,7 @@ class KdfMigratorTest {
             putString(SP_PASSWORD_VERIFIER, "active-verifier")
         }.commit()
         seedSkPendingState(transition = 2, startedAtMs = System.currentTimeMillis())
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         migrator.resumeIfPending()
 
@@ -702,7 +704,7 @@ class KdfMigratorTest {
     @Test fun resumeIfPending_handles_stale_SK_pending_state_without_crashing() = runBlocking {
         val twoDaysAgo = System.currentTimeMillis() - (48L * 60L * 60L * 1000L)
         seedSkPendingState(transition = 1, startedAtMs = twoDaysAgo)
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val rolledBack = migrator.resumeIfPending()
 
@@ -722,7 +724,7 @@ class KdfMigratorTest {
         )
         seedSkPendingState(transition = 0, startedAtMs = System.currentTimeMillis())
 
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val rolledBack = migrator.resumeIfPending()
 
         assertTrue(rolledBack)
@@ -734,7 +736,7 @@ class KdfMigratorTest {
 
     @Test fun resumeIfPending_is_idempotent_under_repeated_SK_pending_calls() = runBlocking {
         seedSkPendingState(transition = 0, startedAtMs = System.currentTimeMillis())
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
 
         val first = migrator.resumeIfPending()
         val second = migrator.resumeIfPending()
@@ -760,7 +762,7 @@ class KdfMigratorTest {
         // assertion is more robust here.
         val mutexField = KdfMigrator::class.java.getDeclaredField("mutex")
         mutexField.isAccessible = true
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper)
+        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
         val mutexInstance = mutexField.get(migrator)
         assertNotNull(
             "KdfMigrator must hold a non-null mutex field",

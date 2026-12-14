@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import java.nio.ByteBuffer
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -66,65 +67,6 @@ internal const val KEYSTORE_ALIAS_SECRET_KEY_PREFIX = "1key_secret_key_v"
 internal const val KEYSTORE_ALIAS_SECRET_KEY_V1 = "1key_secret_key_v1"
 
 /**
- * SharedPreferences key for the currently-active wrapped Secret Key blob.
- * Stored as a base64 string of `IV (12 bytes) || ciphertext (16 bytes) ||
- * GCM auth tag (16 bytes)`. Lives in the existing `onekey_auth`
- * EncryptedSharedPreferences namespace, so the underlying bytes on disk
- * are encrypted-at-rest by the Jetpack security library before they ever
- * reach the filesystem.
- */
-internal const val SP_SECRET_KEY_WRAPPED = "secret_key_wrapped"
-
-/**
- * SharedPreferences key for the pending wrapped Secret Key blob written
- * during Phase 1 of a Secret Key transition (enable / disable / rotate).
- * Phase 2 copies the pending blob into [SP_SECRET_KEY_WRAPPED] in the same
- * synchronous `edit().commit()` that swaps the verifier, so a crash
- * between the two phases leaves the active SK pointing at the OLD value.
- */
-internal const val SP_SK_PENDING_WRAPPED = "sk_pending_wrapped"
-
-/**
- * SharedPreferences boolean key marking whether the Secret Key feature is
- * currently active on this device. `true` means [SP_SECRET_KEY_WRAPPED] is
- * populated and the unlock path mixes the unwrapped SK into the Argon2id
- * input; `false` means the device is running the MP-only verifier and the
- * SK Keystore alias should be absent.
- *
- * Lives in the existing `onekey_auth` EncryptedSharedPreferences namespace
- * so the flag, the wrapped SK blob, the verifier, and the wrapped vault
- * key are all in the same atomic-on-disk file. Phase 2 of an SK transition
- * flips this in the same `edit().commit()` that swaps the verifier and the
- * SK blob, so observers never see a half-state.
- */
-internal const val SP_SECRET_KEY_ENABLED = "secret_key_enabled"
-
-/**
- * SharedPreferences int key for the generation number of the alias under
- * which [SP_SECRET_KEY_WRAPPED] is encrypted. 0 means "no SK installed";
- * `>=1` means the active alias is
- * `"${KEYSTORE_ALIAS_SECRET_KEY_PREFIX}${value}"`. Phase 2 of a Secret
- * Key transition copies [SP_SK_PENDING_ALIAS_VERSION] into this key in
- * the same `edit().commit()` that swaps the wrapped blob, so observers
- * never see a blob/version mismatch.
- *
- * The counter is monotonically increasing across the lifetime of the
- * install. Disable resets it to 0 (deleting the active alias as part of
- * the post-commit GC); a subsequent Enable starts at 1 again. Rotate
- * goes N -> N+1.
- */
-internal const val SP_SK_ACTIVE_ALIAS_VERSION = "sk_active_alias_version"
-
-/**
- * SharedPreferences int key for the generation number of the alias that
- * Phase 1 of an in-flight SK transition just minted. 0 means "no
- * transition pending". Written by [persistPending] alongside the new
- * wrapped blob; copied into [SP_SK_ACTIVE_ALIAS_VERSION] by Phase 2;
- * cleared by [clearPending] (rollback) or Phase 2 commit (success).
- */
-internal const val SP_SK_PENDING_ALIAS_VERSION = "sk_pending_alias_version"
-
-/**
  * Wraps the 16-byte plaintext Secret Key with an AES-256-GCM key minted in
  * the Android Keystore under [KEYSTORE_ALIAS_SECRET_KEY_V1]. The wrapping
  * key prefers StrongBox isolation and silently falls back to TEE-backed
@@ -134,11 +76,11 @@ internal const val SP_SK_PENDING_ALIAS_VERSION = "sk_pending_alias_version"
  * # Why a separate wrapper class (and not just methods on CryptoManager)
  *
  * Persistence concerns - the on-disk blob's base64 envelope, the
- * EncryptedSharedPreferences key constants, the active/pending two-phase
- * commit semantics - are SK-specific and would clutter [CryptoManager]'s
- * surface. Pulling them into a dedicated `@Singleton` keeps `CryptoManager`
- * focused on raw crypto primitives and lets the SK use cases interact
- * with persistence through one named DI dependency.
+ * active/pending two-phase commit semantics - are SK-specific and would
+ * clutter [CryptoManager]'s surface. Pulling them into a dedicated
+ * `@Singleton` keeps `CryptoManager` focused on raw crypto primitives and
+ * lets the SK use cases interact with persistence through one named DI
+ * dependency.
  *
  * # Two-phase commit API
  *
@@ -156,11 +98,12 @@ internal const val SP_SK_PENDING_ALIAS_VERSION = "sk_pending_alias_version"
  *
  * [wrap] returns the base64 blob string and touches the Keystore (creates
  * the wrapping alias on first use) but NEVER writes to SharedPreferences.
- * Persistence is opted into explicitly via [persistActive] (for the
- * final committed slot) or [persistPending] (for the Phase 1 staging
- * slot). This separation is required by the challenger response Issue 3:
- * a single `wrapAndPersist` cannot represent the two-phase pattern
- * without surprising side-effects on rollback.
+ * Persistence is opted into explicitly: [persistPending] writes the
+ * Phase 1 staging slot, and the active slot is written by the save that
+ * commits a Secret Key change (in [KdfMigrator]) or creates the vault.
+ * This separation is required by the challenger response Issue 3: a
+ * single `wrapAndPersist` cannot represent the two-phase pattern without
+ * surprising side-effects on rollback.
  *
  * On rotate or re-enable, [wrap] mints a NEW versioned alias
  * (`v${activeVersion+1}`) and leaves the active alias untouched. The
@@ -171,6 +114,15 @@ internal const val SP_SK_PENDING_ALIAS_VERSION = "sk_pending_alias_version"
  * Phase 2 commit fails or the process dies before it lands, the prior
  * alias is still on disk and the prior wrapped blob still decrypts -
  * which is exactly the recoverable state we want.
+ *
+ * # Saves and deletes go through the guard
+ *
+ * Every write to the auth store goes through [AuthStoreGuard], so a save
+ * that does not reach storage is undone in memory and latches the guard.
+ * Each write method throws [AuthFailure] when its save did not reach
+ * storage, was refused because the guard is latched, or could not read a
+ * value it changes. A Keystore delete or sweep runs only while
+ * [AuthStoreGuard.mayDeleteKeys] is true, and is skipped otherwise.
  *
  * # Memory hygiene
  *
@@ -186,18 +138,21 @@ internal const val SP_SK_PENDING_ALIAS_VERSION = "sk_pending_alias_version"
  *   the rest of the auth stack already writes to. Injected (not
  *   constructed) so the SK blob lives next to the verifier, the wrapped
  *   vault key, and the KDF version int - one atomic-on-disk file.
+ * @param guard the [AuthStoreGuard] every write to [authPrefs] goes
+ *   through, and which decides whether a Keystore alias may be deleted.
  */
 @Singleton
 open class SecretKeyKeystoreWrapper @Inject constructor(
     @Named("auth") private val authPrefs: SharedPreferences,
+    private val guard: AuthStoreGuard,
 ) {
 
     /**
      * Wraps [skRaw] under a freshly-minted AES-256-GCM Keystore key bound
      * to alias `v${targetVersion}` and returns the base64-encoded
      * `IV || ciphertext || tag` blob. The blob is suitable for direct
-     * persistence via [persistPending] (Phase 1) and eventually
-     * [persistActive] (Phase 2). NO other alias is touched.
+     * persistence via [persistPending] (Phase 1) and eventually the
+     * active slot (Phase 2). NO other alias is touched.
      *
      * [targetVersion] MUST be >= 1 and SHOULD be `activeVersion() + 1`
      * (Phase 1 of an SK transition reads [activeVersion] and increments).
@@ -255,34 +210,26 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
     }
 
     /**
-     * Persists [blob] into [SP_SECRET_KEY_WRAPPED] alongside its alias
-     * generation [version] into [SP_SK_ACTIVE_ALIAS_VERSION], in a
-     * single synchronous `edit().commit()`. Used by direct enablement
-     * paths that do not run through the migrator's two-phase commit
-     * (e.g., initial vault setup, where there is no prior verifier to
-     * swap and the active SP keys can be written in one shot).
-     */
-    fun persistActive(blob: String, version: Int) {
-        require(version >= 1) { "SK alias version must be >= 1, was $version" }
-        authPrefs.edit().apply {
-            putString(SP_SECRET_KEY_WRAPPED, blob)
-            putInt(SP_SK_ACTIVE_ALIAS_VERSION, version)
-        }.commit()
-    }
-
-    /**
      * Persists [blob] into [SP_SK_PENDING_WRAPPED] alongside its alias
-     * generation [version] into [SP_SK_PENDING_ALIAS_VERSION], in a
-     * single synchronous `edit().commit()`. Used in Phase 1 of an SK
-     * transition; Phase 2 copies the pending pair into the active pair
-     * in the same edit() that swaps the verifier.
+     * generation [version] into [SP_SK_PENDING_ALIAS_VERSION], in one
+     * guarded save. Used in Phase 1 of an SK transition; Phase 2 copies
+     * the pending pair into the active pair in the same save that swaps
+     * the verifier.
+     *
+     * @throws AuthFailure.AuthStorageWrite when the save did not reach
+     *   storage; the guard undid it in memory and latched.
+     * @throws AuthFailure.AuthStateReadOnly when the guard was already
+     *   latched; nothing was written.
+     * @throws AuthFailure.CorruptAuthState when a value the save touches
+     *   could not be read; nothing was written.
      */
     fun persistPending(blob: String, version: Int) {
         require(version >= 1) { "SK alias version must be >= 1, was $version" }
-        authPrefs.edit().apply {
-            putString(SP_SK_PENDING_WRAPPED, blob)
-            putInt(SP_SK_PENDING_ALIAS_VERSION, version)
-        }.commit()
+        save(
+            AuthChanges()
+                .putString(SP_SK_PENDING_WRAPPED, blob)
+                .putInt(SP_SK_PENDING_ALIAS_VERSION, version),
+        )
     }
 
     /** Returns the active wrapped blob or `null` when no SK is installed. */
@@ -293,8 +240,10 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
 
     /**
      * Returns the active alias generation, or 0 if no SK is installed.
-     * Always read alongside [activeBlob] (they are kept consistent by
-     * [persistActive] / [clearActive] / [KdfMigrator]'s Phase 2 commit).
+     * Always read alongside [activeBlob] (every save that writes one of
+     * them removes or writes both: vault creation, [clearActive], the
+     * clear of the whole auth store on a vault reset, and [KdfMigrator]'s
+     * Phase 2 commit).
      */
     fun activeVersion(): Int = authPrefs.getInt(SP_SK_ACTIVE_ALIAS_VERSION, 0)
 
@@ -353,40 +302,33 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
     }
 
     /**
-     * Removes [SP_SECRET_KEY_WRAPPED] AND [SP_SK_ACTIVE_ALIAS_VERSION]
-     * without touching the pending slot or any Keystore alias.
+     * Removes [SP_SECRET_KEY_WRAPPED] AND [SP_SK_ACTIVE_ALIAS_VERSION] in
+     * one guarded save, without touching the pending slot or any Keystore
+     * alias.
+     *
+     * @throws AuthFailure as [persistPending] does.
      */
     fun clearActive() {
-        authPrefs.edit().apply {
-            remove(SP_SECRET_KEY_WRAPPED)
-            remove(SP_SK_ACTIVE_ALIAS_VERSION)
-        }.commit()
+        save(
+            AuthChanges()
+                .remove(SP_SECRET_KEY_WRAPPED)
+                .remove(SP_SK_ACTIVE_ALIAS_VERSION),
+        )
     }
 
     /**
-     * Removes [SP_SK_PENDING_WRAPPED] AND [SP_SK_PENDING_ALIAS_VERSION]
-     * without touching the active slot or any Keystore alias.
+     * Removes [SP_SK_PENDING_WRAPPED] AND [SP_SK_PENDING_ALIAS_VERSION] in
+     * one guarded save, without touching the active slot or any Keystore
+     * alias.
+     *
+     * @throws AuthFailure as [persistPending] does.
      */
     fun clearPending() {
-        authPrefs.edit().apply {
-            remove(SP_SK_PENDING_WRAPPED)
-            remove(SP_SK_PENDING_ALIAS_VERSION)
-        }.commit()
-    }
-
-    /**
-     * Removes all SK SP entries AND deletes every `1key_secret_key_v*`
-     * alias in the Keystore. Called from the vault reset flow so a
-     * wiped vault leaves no SK artefacts behind.
-     */
-    fun clearAll() {
-        authPrefs.edit().apply {
-            remove(SP_SECRET_KEY_WRAPPED)
-            remove(SP_SK_ACTIVE_ALIAS_VERSION)
-            remove(SP_SK_PENDING_WRAPPED)
-            remove(SP_SK_PENDING_ALIAS_VERSION)
-        }.commit()
-        deleteAllSkAliases()
+        save(
+            AuthChanges()
+                .remove(SP_SK_PENDING_WRAPPED)
+                .remove(SP_SK_PENDING_ALIAS_VERSION),
+        )
     }
 
     /**
@@ -396,11 +338,12 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
      * GC); rollback paths call it on the pending version when Phase 1
      * minted an alias that the failure should remove.
      *
-     * No-op when [version] is < 1 (sentinel for "no SK installed") or
-     * when the alias does not exist on disk.
+     * No-op when [version] is < 1 (sentinel for "no SK installed"), when
+     * the alias does not exist on disk, or while the guard is latched.
      */
     open fun deleteAliasVersion(version: Int) {
         if (version < 1) return
+        if (!mayDeleteAliases()) return
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val alias = aliasFor(version)
         if (keyStore.containsAlias(alias)) {
@@ -410,10 +353,13 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
 
     /**
      * Deletes every `1key_secret_key_v*` alias the Keystore currently
-     * holds. Used by [clearAll]. Failure to delete an individual alias
-     * does not abort the sweep - we make best effort and continue.
+     * holds. The vault reset and the clear of all auth data call this
+     * after their guarded clear of the auth store reached storage.
+     * Failure to delete an individual alias does not abort the sweep -
+     * we make best effort and continue. No-op while the guard is latched.
      */
     open fun deleteAllSkAliases() {
+        if (!mayDeleteAliases()) return
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val toDelete = keyStore.aliases().toList()
             .filter { it.startsWith(KEYSTORE_ALIAS_SECRET_KEY_PREFIX) }
@@ -432,9 +378,10 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
      * Pass a set containing the current active version (and, if a
      * legitimate pending transition is in flight that the caller is
      * about to resume rather than roll back, the pending version too).
-     * Versions less than 1 are ignored.
+     * Versions less than 1 are ignored. No-op while the guard is latched.
      */
     open fun sweepOrphanAliases(keepVersions: Set<Int>) {
+        if (!mayDeleteAliases()) return
         val keepNames = keepVersions
             .filter { it >= 1 }
             .map { aliasFor(it) }
@@ -445,6 +392,18 @@ open class SecretKeyKeystoreWrapper @Inject constructor(
         for (alias in toDelete) {
             runCatching { keyStore.deleteEntry(alias) }
         }
+    }
+
+    /** Saves [changes] through the guard, and throws when the save did not reach storage. */
+    private fun save(changes: AuthChanges) {
+        if (!guard.commit(changes)) throw AuthFailure.AuthStorageWrite()
+    }
+
+    /** Whether a Keystore delete or sweep may run now; logs when it may not. */
+    private fun mayDeleteAliases(): Boolean {
+        val allowed = guard.mayDeleteKeys()
+        if (!allowed) Log.w(TAG, "Secret Key alias delete skipped: an auth store save failed earlier")
+        return allowed
     }
 
     // -- Keystore plumbing --------------------------------------------------
