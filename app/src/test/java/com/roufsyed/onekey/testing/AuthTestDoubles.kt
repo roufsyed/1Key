@@ -31,9 +31,9 @@ import javax.crypto.spec.SecretKeySpec
  * file so those tests can share them. Robolectric has no AndroidKeyStore, and
  * Argon2id needs a native library the host JVM lacks, so these stand in for the
  * Keystore keys, the Secret Key wrap and Argon2id. The file also holds a fixed
- * device capacity, a sync engine that never syncs, SharedPreferences whose
- * writes to disk can be made to fail, and a gate that holds a caller part-way
- * through a double.
+ * device capacity, two sync engines that never sync (one zeroes what it is
+ * handed, one keeps it), SharedPreferences whose writes to disk can be made to
+ * fail, and a gate that holds a caller part-way through a double.
  */
 
 /**
@@ -143,12 +143,20 @@ internal class TestCrypto : CryptoManager() {
 
     /**
      * Holds a caller inside a key derivation. Every PBKDF2 and Argon2id call passes this
-     * gate after it was counted in [pbkdf2Calls] or [argon2idCalls] and before it makes
-     * its key. So a test that arms it finds the caller where the real derivation spends
-     * its time: after the reads that led to the derivation, and before any save that
-     * follows it.
+     * gate after it was counted in [pbkdf2Calls] or [argon2idCalls] and has run
+     * [onDerivation], and before it makes its key. So a test that arms it finds the caller
+     * where the real derivation spends its time: after the reads that led to the
+     * derivation, and before any save that follows it.
      */
     val derivationGate = Gate("a key derivation")
+
+    /**
+     * Runs on the caller's thread at each PBKDF2 and Argon2id call, with the very password or
+     * PIN array that the call was handed, once the call is counted and before it passes
+     * [derivationGate]. With it a test sees each array that a derivation reads, to check
+     * later whether the code zeroed it, and can make a derivation throw.
+     */
+    @Volatile var onDerivation: ((input: CharArray) -> Unit)? = null
 
     /**
      * Stands between the two steps of get-or-create: a caller that found no key under its
@@ -236,6 +244,7 @@ internal class TestCrypto : CryptoManager() {
 
     override fun deriveKeyFromPassword(password: CharArray, salt: ByteArray): SecretKey {
         pbkdf2Calls.incrementAndGet()
+        onDerivation?.invoke(password)
         derivationGate.pass()
         return super.deriveKeyFromPassword(password, salt)
     }
@@ -255,6 +264,7 @@ internal class TestCrypto : CryptoManager() {
 
     private fun fastKey(password: CharArray, salt: ByteArray, secretKey: ByteArray?): SecretKey {
         argon2idCalls.incrementAndGet()
+        onDerivation?.invoke(password)
         derivationGate.pass()
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(String(password).toByteArray())
@@ -351,6 +361,39 @@ internal object NoSync : SyncEngine {
         // The real engine consumes both buffers.
         password.fill(' ')
         secretKey?.fill(0)
+    }
+
+    override fun dismissChip() = Unit
+}
+
+/**
+ * A sync engine that keeps the very buffers each sync is handed and zeroes none of them,
+ * as the real engine leaves them for the coroutine it launches. So a test sees what the
+ * repository handed over, and whether anyone zeroed those buffers afterwards: the
+ * repository must not, once the engine has them.
+ *
+ * While [failToStart] is set, [maybeTriggerSync] keeps the buffers and then throws it, as
+ * SyncEngineImpl's launch rethrows a failure to start its coroutine, whose block then
+ * never starts, so nothing in the engine zeroes them. In the app, kotlinx-coroutines has
+ * by then also handed that failure to the uncaught exception handler, which ends the
+ * process on Android; this double leaves that step out.
+ */
+internal class KeepingSync : SyncEngine {
+
+    /** The two buffers of one sync, as they were handed over. */
+    class Handed(val password: CharArray, val secretKey: ByteArray?)
+
+    /** Every sync that was asked for, in order. */
+    val handed: MutableList<Handed> = CopyOnWriteArrayList()
+
+    /** When set, each call throws it once it has kept the buffers. */
+    @Volatile var failToStart: Exception? = null
+
+    override val state: StateFlow<SyncState> = MutableStateFlow(SyncState.Idle)
+
+    override fun maybeTriggerSync(password: CharArray, secretKey: ByteArray?) {
+        handed += Handed(password, secretKey)
+        failToStart?.let { throw it }
     }
 
     override fun dismissChip() = Unit

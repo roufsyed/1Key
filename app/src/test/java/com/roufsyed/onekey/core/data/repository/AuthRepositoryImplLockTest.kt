@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -732,11 +733,11 @@ class AuthRepositoryImplLockTest {
                 secretKey.takeIf { withSecretKey },
                 started.secretKey,
             )
-            // What the sync is handed was read while the unlock still had the lock: the
-            // Secret Key for the password check, for the open vault and for the sync.
+            // What the sync is handed was read while the unlock still had the lock: its one
+            // read of the Secret Key, for the password check, the open vault and the sync.
             assertEquals(
                 "$what: every read of the Secret Key must be made under the auth lock",
-                if (withSecretKey) listOf(true, true, true) else emptyList(),
+                if (withSecretKey) listOf(true) else emptyList(),
                 secretKeyReadsUnderTheAuthLock,
             )
             assertFalse("$what: the lock must be free", guard.mutex.isLocked)
@@ -749,20 +750,42 @@ class AuthRepositoryImplLockTest {
         assertRan("sign-up", signUp, finishes("sign-up") { signUp.perform() })
         assertSuccess("lock", finishes("lock") { repo.lock() })
         val readsBefore = skWrapper.unwrapped.size
-        // A password unlock reads the Secret Key three times: for the password check, for the
-        // open vault, and last for its sync, once it has seen under the lock that no save has
-        // failed. A save of another caller fails during that last read. The kit time is saved
-        // outside the auth lock, so such a save can fail at any moment.
-        skWrapper.onUnwrap = { if (skWrapper.unwrapped.size == readsBefore + 3) latch() }
+        // A password unlock reads under the lock whether a save has failed, takes what its sync
+        // needs and gives the lock back. Then it reads that again, where the sync would start.
+        // Here a save of the next caller of the auth lock fails between the two. That caller is
+        // started on Dispatchers.Unconfined while the unlock is held in its key derivation, so
+        // it waits for the lock; the unlock's release of the lock then resumes it on the
+        // unlock's own thread, before the unlock goes on to its sync.
+        crypto.derivationGate.holdNext()
+        val unlock = callers.async { repo.unlockWithPassword(password.toCharArray()) }
+        crypto.derivationGate.awaitHeld()
+        val nextCaller = try {
+            newScope(Dispatchers.Unconfined).async {
+                guard.mutex.withLock {
+                    val vaultOpen = keyHolder.isUnlocked()
+                    latch()
+                    vaultOpen
+                }
+            }.also { assertFalse("The next caller must wait for the lock", it.isCompleted) }
+        } finally {
+            crypto.derivationGate.release()
+        }
+        assertSuccess("unlock", resultsOf("the unlock", unlock).single())
 
-        assertSuccess("unlock", finishes("unlock") { repo.unlockWithPassword(password.toCharArray()) })
-
+        assertEquals(
+            "The save must fail once the unlock has opened the vault and given the lock back",
+            true,
+            resultsOf("the next caller of the lock", nextCaller).single(),
+        )
         assertTrue("The save must have failed during the unlock", guard.latched)
-        assertEquals("The unlock must have read the Secret Key for its sync", readsBefore + 3, skWrapper.unwrapped.size)
+        assertEquals("The unlock must read the Secret Key once", readsBefore + 1, skWrapper.unwrapped.size)
         assertTrue("The unlock must still open the vault", keyHolder.isUnlocked())
         assertEquals("No sync may start once a save has failed", 0, sync.calls.size)
+        // The copies of the password and the Secret Key that the unlock took for its sync reach
+        // no double: startSync zeroes them when it finds the guard latched, which only a reading
+        // of that code shows.
         assertTrue(
-            "Every copy of the Secret Key must be zeroed, the one made for the sync too",
+            "The Secret Key that the unlock read must be zeroed",
             skWrapper.unwrapped.all { copy -> copy.all { it == 0.toByte() } },
         )
     }

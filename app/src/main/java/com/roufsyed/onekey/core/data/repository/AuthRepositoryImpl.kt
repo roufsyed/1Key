@@ -555,6 +555,24 @@ class AuthRepositoryImpl @Inject constructor(
 
     // ── Unlock ────────────────────────────────────────────────────────────────
 
+    /**
+     * Opens the vault with the master password. Under the auth lock, in this order: the
+     * password check, which reads the Secret Key once when the vault has one; the open of
+     * the stored vault key; the upgrades of an older vault, whose failure never fails the
+     * unlock; then the vault opens, the Secret Key holder first and [VaultKeyHolder.setKey]
+     * last; and, unless the guard is latched, the copies for the sync. The sync starts
+     * once the lock is given back ([startSync]).
+     *
+     * So the unlock either fails with nothing opened, or opens the vault and succeeds:
+     * once the vault is open, nothing can turn the result into an error, the start of the
+     * sync included. Only a throw can still reach the caller then: an Error, or the
+     * CancellationException that a caller cancelled meanwhile gets in place of the result.
+     *
+     * Zeroes [password] on every path once the lock is held, and every copy it makes: the
+     * Secret Key it read, and the copies for the sync unless the sync engine took them. A
+     * call cancelled before it holds the lock does nothing, and [password] stays the
+     * caller's.
+     */
     override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> =
         withContext(Dispatchers.Default) {
             runCatchingResult {
@@ -562,35 +580,30 @@ class AuthRepositoryImpl @Inject constructor(
                 val forSync = guard.mutex.withLock {
                     refuseWhileFailedClosed(password)
 
-                    val kdfVersion = authPrefs.getInt(SP_KDF_VERSION, KDF_PBKDF2)
-                    val passwordForMigration = if (kdfVersion == KDF_PBKDF2) password.copyOf() else null
-
-                    // Snapshot the password BEFORE verifyMasterPassword zeros it. This copy
-                    // is for the SyncEngine (see startSync). Taking the copy here (not after
-                    // verifyMasterPassword) is the difference between "sync gets the real
-                    // password" and "sync gets all-space ASCII".
-                    val passwordForSync = password.copyOf()
-                    // What this unlock hands to sync once it has given the lock back. While
-                    // it is null, the finally below zeroes passwordForSync: on every path
-                    // that leaves the lock with no sync to start.
+                    // The one read of the Secret Key in this unlock; null when the vault has
+                    // none. The password check, the Secret Key holder and the copy for the
+                    // sync all use it, and the finally below zeroes it.
+                    var secretKey: ByteArray? = null
+                    // The copies that this unlock hands to sync once it has given the lock
+                    // back. Until syncSecrets holds them, the finally below zeroes them.
+                    var passwordForSync: CharArray? = null
+                    var secretKeyForSync: ByteArray? = null
                     var syncSecrets: SyncSecrets? = null
                     try {
-                        verifyMasterPassword(password, kdfVersion)
+                        val kdfVersion = authPrefs.getInt(SP_KDF_VERSION, KDF_PBKDF2)
+                        val verifier = readPasswordVerifier()
+                        secretKey = unwrapSecretKeyIfEnabled()
+                        checkMasterPassword(password, kdfVersion, verifier, secretKey)
 
                         val vaultKey = unwrapStoredKey()
-                        keyHolder.setKey(vaultKey)
 
-                        // Install the Secret Key into the in-memory holder when the
-                        // feature is enabled, so the rest of the unlocked session can
-                        // read it via `secretKeyHolder.withBytes { ... }` for V5
-                        // backup writes / Emergency Kit renders. We do this AFTER
-                        // verifyMasterPassword has already succeeded so the wrong-
-                        // password path never installs the SK.
-                        loadSecretKeyIntoHolderIfEnabled()
-
-                        if (kdfVersion == KDF_PBKDF2 && passwordForMigration != null) {
+                        // The upgrades of an older vault. Each is refused while the guard is
+                        // latched and throws when its save fails, and neither may fail the
+                        // unlock. The check upgrade derives from the caller's password
+                        // array itself: the derivations read it and never zero it.
+                        if (kdfVersion == KDF_PBKDF2) {
                             try {
-                                migrateVerifierToArgon2id(passwordForMigration)
+                                migrateVerifierToArgon2id(password)
                             } catch (_: Exception) {
                             }
                         }
@@ -603,29 +616,36 @@ class AuthRepositoryImpl @Inject constructor(
                             }
                         }
 
-                        // What a sync needs is taken here, while the lock is held: the
-                        // password copy made above and, when Secret Key is enabled on
-                        // this device, the unwrapped SK bytes, which wrapper.unwrap()
-                        // returns as a fresh array each call. The sync itself starts
-                        // only after the lock is released (see startSync).
+                        // The vault opens only now, after every step that can fail. The
+                        // Secret Key holder comes first because it throws on a key of the
+                        // wrong length, and setKey cannot throw: the unlock either fails
+                        // with nothing opened or opens both. The rest of the session reads
+                        // the Secret Key from the holder for V5 backups and the Emergency
+                        // Kit.
+                        if (secretKey != null) secretKeyHolder.setBytes(secretKey)
+                        keyHolder.setKey(vaultKey)
+
+                        // What a sync needs is taken here, while the lock is held: a copy of
+                        // the password and a copy of the Secret Key read above. The sync
+                        // itself starts only after the lock is released (see startSync).
                         //
                         // Nothing is taken while the guard is latched: a save failed in
-                        // this process, perhaps one of the upgrades above, and the
-                        // backup a sync writes replaces the previous one, so syncing
-                        // waits for a restart. The Secret Key is then not unwrapped for
-                        // it at all, and the finally below zeroes the password copy.
+                        // this process, perhaps one of the upgrades above, and the backup a
+                        // sync writes replaces the previous one, so syncing waits for a
+                        // restart.
                         if (!guard.latched) {
-                            val skForSync: ByteArray? = if (authPrefs.getBoolean(SP_SECRET_KEY_ENABLED, false)) {
-                                secretKeyWrapper.unwrap()
-                            } else {
-                                null
-                            }
-                            syncSecrets = SyncSecrets(passwordForSync, skForSync)
+                            passwordForSync = password.copyOf()
+                            secretKeyForSync = secretKey?.copyOf()
+                            syncSecrets = SyncSecrets(passwordForSync, secretKeyForSync)
                         }
                         syncSecrets
                     } finally {
-                        passwordForMigration?.fill(' ')
-                        if (syncSecrets == null) passwordForSync.fill(' ')
+                        password.fill(' ')
+                        secretKey?.fill(0)
+                        if (syncSecrets == null) {
+                            passwordForSync?.fill(' ')
+                            secretKeyForSync?.fill(0)
+                        }
                     }
                 }
                 // LAST, and only once the lock has been given back: the sync engine is
@@ -638,8 +658,8 @@ class AuthRepositoryImpl @Inject constructor(
     /**
      * The copies a master-password unlock takes for the sync engine while it holds the
      * auth lock: the password and, when Secret Key is enabled, the SK bytes. Whoever
-     * holds this object owns both buffers, until [SyncEngine.maybeTriggerSync] is called
-     * with them or [zero] has run.
+     * holds this object owns both buffers, until [SyncEngine.maybeTriggerSync] has
+     * returned with them, which gives them to the engine, or [zero] has run.
      */
     private class SyncSecrets(val password: CharArray, val secretKey: ByteArray?) {
         fun zero() {
@@ -651,25 +671,58 @@ class AuthRepositoryImpl @Inject constructor(
     /**
      * Starts the sync of a master-password unlock that has succeeded and has given the
      * auth lock back: nothing here runs under that lock. The engine launches its own
-     * coroutine and returns at once, and from this call on the engine owns both buffers
-     * of [secrets]. That coroutine reads the sync preferences itself and, once that read
-     * has returned, zeroes both buffers whether or not it syncs. A coroutine that ends
-     * before then zeroes neither, and they are left to the garbage collector: one that a
-     * vault lock cancels before it starts or during that read, or whose read fails
-     * (SyncEngineImpl.maybeTriggerSync).
+     * coroutine and returns at once, and once that call has returned the engine owns both
+     * buffers of [secrets]. That coroutine reads the sync preferences itself and, once
+     * that read has returned, zeroes both buffers whether or not it syncs. A coroutine
+     * that ends before then zeroes neither, and they are left to the garbage collector:
+     * one that a vault lock cancels before it starts or during that read, or whose read
+     * fails (SyncEngineImpl.maybeTriggerSync).
      *
      * No sync starts while the guard is latched. The unlock read the latch under the
      * lock, but a save may have failed since, so it is read again here, where the sync
      * would start. When the guard is latched by now, this zeroes both buffers itself.
+     *
+     * The vault is open by now, so nothing here may fail the unlock. An engine that
+     * throws has not taken the buffers: all SyncEngineImpl.maybeTriggerSync does is one
+     * launch. When the dispatcher cannot start a launched coroutine, kotlinx-coroutines
+     * completes that coroutine with the failure and then rethrows it, and from then on
+     * the block, where the engine zeroes the buffers, no longer starts. Nothing else will
+     * zero them then, so this does, whatever was thrown. An Exception is logged by its
+     * class name and goes no further; an Error still propagates.
+     *
+     * With SyncEngineImpl that catch is a safeguard only. Dispatchers.IO refuses a
+     * coroutine only once it was shut down, which 1Key never does. And kotlinx-coroutines
+     * also hands a failed launch to the thread's uncaught exception handler before it
+     * rethrows the failure, because the application scope has no handler of its own; on
+     * Android that ends the process. The catch keeps the result true to the open vault
+     * for an engine that throws without that.
      */
     private fun startSync(secrets: SyncSecrets) {
         if (guard.latched) {
             secrets.zero()
             return
         }
-        syncEngine.maybeTriggerSync(secrets.password, secrets.secretKey)
+        var handedOver = false
+        try {
+            syncEngine.maybeTriggerSync(secrets.password, secrets.secretKey)
+            handedOver = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Sync not started: ${e.javaClass.simpleName}")
+        } finally {
+            if (!handedOver) secrets.zero()
+        }
     }
 
+    /**
+     * Opens the vault after the biometric prompt that the caller showed has passed. Under the
+     * auth lock, in this order: the open of the stored vault key; then the vault opens
+     * ([VaultKeyHolder.setKey]); and last the Secret Key goes into its holder, best effort
+     * ([loadSecretKeyIntoHolderIfEnabled]).
+     *
+     * So the unlock either fails with nothing opened, or opens the vault and succeeds: once
+     * the vault is open, nothing can turn the result into an error. Only an Error can still
+     * reach the caller then, as a throw.
+     */
     override suspend fun unlockWithBiometric(): AppResult<Unit> = runCatchingResult {
         migrationComplete.await()
         guard.mutex.withLock {
@@ -680,25 +733,26 @@ class AuthRepositoryImpl @Inject constructor(
     }
 
     /**
-     * Reads the active Secret Key from the wrapper and installs it into the
-     * in-memory holder. No-op when the SK feature is disabled on this
-     * device. Called after a successful biometric or PIN unlock so the
-     * unlocked session can render the Emergency Kit / write V5 backups
-     * without the user having retyped their master password.
+     * Puts the Secret Key in its holder once a PIN or biometric unlock has opened the vault,
+     * when Secret Key is enabled on this device. The rest of the session reads it from there,
+     * as the Emergency Kit and the encrypted backup export do.
      *
-     * The unwrapped bytes are zeroed in finally after the holder has copied
-     * them. The wrapper returns null when SP_SECRET_KEY_WRAPPED is absent
-     * (which is also the case when SP_SECRET_KEY_ENABLED is false), so the
-     * sk_enabled check below is the source of truth - we don't trust an
-     * orphan wrapped blob without the enable flag.
+     * Best effort: the vault is open by now, so a Secret Key that cannot be read, or that the
+     * holder refuses, does not fail the unlock. The holder then does not get it, and the
+     * failure is logged by its class name only; an Error still propagates. When Secret Key is
+     * enabled but the wrapper holds no key, the holder does not get one either, and nothing
+     * is logged, as before. The bytes read are zeroed on every path; the holder keeps a copy
+     * of its own.
      */
     private fun loadSecretKeyIntoHolderIfEnabled() {
-        if (!authPrefs.getBoolean(SP_SECRET_KEY_ENABLED, false)) return
-        val skBytes = secretKeyWrapper.unwrap() ?: return
+        var secretKey: ByteArray? = null
         try {
-            secretKeyHolder.setBytes(skBytes)
+            secretKey = unwrapSecretKeyIfEnabled() ?: return
+            secretKeyHolder.setBytes(secretKey)
+        } catch (e: Exception) {
+            Log.w(TAG, "Secret Key not loaded: ${e.javaClass.simpleName}")
         } finally {
-            skBytes.fill(0)
+            secretKey?.fill(0)
         }
     }
 
@@ -802,38 +856,63 @@ class AuthRepositoryImpl @Inject constructor(
         }
     }
 
+    /**
+     * Opens the vault with the PIN. Under the auth lock, in this order: the PIN check; the
+     * open of the stored vault key; the upgrade of an older PIN check, whose failure never
+     * fails the unlock; then the vault opens ([VaultKeyHolder.setKey]); and last the Secret
+     * Key goes into its holder, best effort ([loadSecretKeyIntoHolderIfEnabled]).
+     *
+     * So the unlock either fails with nothing opened, or opens the vault and succeeds: once
+     * the vault is open, nothing can turn the result into an error. Only a throw can still
+     * reach the caller then: an Error, or the CancellationException that a caller cancelled
+     * meanwhile gets in place of the result.
+     *
+     * Zeroes [pin] on every path once the lock is held, and the copy of it that it makes. A
+     * call cancelled before it holds the lock does nothing, and [pin] stays the caller's.
+     */
     override suspend fun unlockWithPin(pin: CharArray): AppResult<Unit> = withContext(Dispatchers.Default) {
         runCatchingResult {
             migrationComplete.await()
             guard.mutex.withLock {
                 refuseWhileFailedClosed(pin)
 
-                val pinCopy = pin.copyOf()
-                // CRITICAL: must call the THROWING verifyPinInternal here, NOT the public
-                // verifyPin which returns AppResult<Unit>. The public overload exists for
-                // the in-vault Settings -> Change PIN flow that legitimately consumes the
-                // result. Calling it here discards the result, and runCatchingResult only
-                // catches exceptions - so any wrong PIN would silently flow through to
-                // unwrapStoredKey() and unlock the vault. Regression introduced by M4 (1aeb4cb)
-                // and fixed in b? - keep this comment to prevent the same swap recurring.
-                // The public verifyPin also takes the auth lock, which this call holds
-                // and which is not reentrant, so calling it here would never return.
-                verifyPinInternal(pin)
-                // pin is zeroed inside verifyPinInternal.
+                // verifyPinInternal zeroes the PIN it is handed once it has derived its key,
+                // and the upgrade of the PIN check below derives from the PIN after that. So
+                // the check gets a copy, and the upgrade reads [pin]. The finally zeroes both
+                // on every path, whichever step throws.
+                var pinCopy: CharArray? = null
+                try {
+                    pinCopy = pin.copyOf()
 
-                keyHolder.setKey(unwrapStoredKey())
-                loadSecretKeyIntoHolderIfEnabled()
+                    // CRITICAL: must call the THROWING verifyPinInternal here, NOT the public
+                    // verifyPin which returns AppResult<Unit>. The public overload exists for
+                    // the in-vault Settings -> Change PIN flow that legitimately consumes the
+                    // result. Calling it here discards the result, and runCatchingResult only
+                    // catches exceptions - so any wrong PIN would silently flow through to
+                    // unwrapStoredKey() and unlock the vault. Regression introduced by M4 (1aeb4cb)
+                    // and fixed in b? - keep this comment to prevent the same swap recurring.
+                    // The public verifyPin also takes the auth lock, which this call holds
+                    // and which is not reentrant, so calling it here would never return.
+                    verifyPinInternal(pinCopy)
 
-                val pinKdfVersion = authPrefs.getInt(SP_PIN_KDF_VERSION, KDF_PBKDF2)
-                if (pinKdfVersion == KDF_PBKDF2) {
-                    try {
-                        migratePinVerifierToArgon2id(pinCopy)
-                    } catch (_: Exception) {
-                    } finally {
-                        pinCopy.fill(' ')
+                    val vaultKey = unwrapStoredKey()
+
+                    // The upgrade of an older PIN check. It is refused while the guard is
+                    // latched and throws when its save fails, and it may not fail the unlock.
+                    val pinKdfVersion = authPrefs.getInt(SP_PIN_KDF_VERSION, KDF_PBKDF2)
+                    if (pinKdfVersion == KDF_PBKDF2) {
+                        try {
+                            migratePinVerifierToArgon2id(pin)
+                        } catch (_: Exception) {
+                        }
                     }
-                } else {
-                    pinCopy.fill(' ')
+
+                    // The vault opens only now, after every step that can fail the unlock.
+                    keyHolder.setKey(vaultKey)
+                    loadSecretKeyIntoHolderIfEnabled()
+                } finally {
+                    pinCopy?.fill(' ')
+                    pin.fill(' ')
                 }
             }
         }
@@ -883,31 +962,66 @@ class AuthRepositoryImpl @Inject constructor(
 
     // ── Core verification helpers ─────────────────────────────────────────────
 
+    /**
+     * Checks [password] against the stored password check, with the Secret Key when the
+     * vault has one. For the password change and the public password check; the password
+     * unlock makes the same steps itself, because it uses its one read of the Secret Key
+     * for more than the check. Once it has read the check and the Secret Key, it zeroes
+     * [password] and that Secret Key before it returns or throws. When either read throws,
+     * [password] is left to the caller: both callers zero it in a finally of their own.
+     */
     private fun verifyMasterPassword(password: CharArray, kdfVersion: Int) {
+        val verifier = readPasswordVerifier()
+        val secretKey = unwrapSecretKeyIfEnabled()
+        try {
+            checkMasterPassword(password, kdfVersion, verifier, secretKey)
+        } finally {
+            secretKey?.fill(0)
+            password.fill(' ')
+        }
+    }
+
+    /** The stored password check: the salt its key is derived with, and "VALID" sealed with that key. */
+    private class PasswordVerifier(val salt: ByteArray, val sealed: EncryptedData)
+
+    /** Reads the stored password check. Throws when there is none or it is not in three parts. */
+    private fun readPasswordVerifier(): PasswordVerifier {
         val verifierStr = authPrefs.getString(SP_PASSWORD_VERIFIER, null)
             ?: error("No verifier stored")
         val parts = verifierStr.split(":")
         require(parts.size == 3) { "Corrupted verifier data" }
-        val verSalt = parts[0].decodeBase64()
-        val verCt   = parts[1].decodeBase64()
-        val verIv   = parts[2].decodeBase64()
+        return PasswordVerifier(
+            salt = parts[0].decodeBase64(),
+            sealed = EncryptedData(ciphertext = parts[1].decodeBase64(), iv = parts[2].decodeBase64()),
+        )
+    }
 
-        // Resolve the active Secret Key ONCE. When SP_SECRET_KEY_ENABLED is
-        // true the unwrapped 16 bytes mix into Argon2id below; the raw bytes
-        // are zeroed in a finally block immediately after the verifier key
-        // has been derived. When the SK feature is not enabled the
-        // derivation path is byte-identical to the pre-SK behaviour.
-        val skEnabled = authPrefs.getBoolean(SP_SECRET_KEY_ENABLED, false)
-        val skBytes: ByteArray? = if (skEnabled) secretKeyWrapper.unwrap() else null
-        val verifierKey = try {
-            deriveVerifierKey(password, verSalt, kdfVersion, skBytes)
-        } finally {
-            skBytes?.fill(0)
-        }
-        password.fill(' ')
+    /**
+     * Reads the Secret Key when Secret Key is enabled on this device: a fresh array, which
+     * the caller zeroes. Null when it is not enabled, or when the wrapper holds no key.
+     * Throws when the Keystore cannot unwrap it. With a Secret Key, the 16 bytes mix into
+     * the Argon2id input of the password check, and every unlock puts them in the holder:
+     * the password unlock from the same read that its check used, a PIN or biometric unlock
+     * best effort. Without one, the check derives its key exactly as it did before Secret
+     * Key existed.
+     */
+    private fun unwrapSecretKeyIfEnabled(): ByteArray? =
+        if (authPrefs.getBoolean(SP_SECRET_KEY_ENABLED, false)) secretKeyWrapper.unwrap() else null
 
+    /**
+     * Derives the key of [verifier] from [password] and, when not null, [secretKey], and
+     * opens [verifier] with it. Throws "Incorrect master password" when that key does not
+     * open it. Zeroes neither array: their owners do.
+     */
+    private fun checkMasterPassword(
+        password: CharArray,
+        kdfVersion: Int,
+        verifier: PasswordVerifier,
+        secretKey: ByteArray?,
+    ) {
+        val verifierKey = deriveVerifierKey(password, verifier.salt, kdfVersion, secretKey)
         val plainVerifier = try {
-            crypto.decryptString(EncryptedData(verCt, verIv), verifierKey)
+            crypto.decryptString(verifier.sealed, verifierKey)
         } catch (e: BadPaddingException) {
             throw IllegalStateException("Incorrect master password. Please try again.", e)
         }
