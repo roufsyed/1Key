@@ -27,4 +27,17 @@ sealed class AuthFailure(message: String) : IllegalStateException(message) {
             "Restart your phone and try again. " +
             "Do not uninstall 1Key - that would delete your vault.",
     )
+
+    /**
+     * Secret Key is on, but no Secret Key is loaded in memory, so 1Key cannot use it.
+     * An encrypted backup is then refused rather than written without it.
+     */
+    class SecretKeyNotLoaded : AuthFailure(MESSAGE) {
+        companion object {
+            /** The text the user sees, as a constant so that a screen can show it without this failure. */
+            const val MESSAGE =
+                "1Key couldn't load your Secret Key. " +
+                    "Unlock with your master password, then try again."
+        }
+    }
 }

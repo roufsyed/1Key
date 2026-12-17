@@ -11,9 +11,11 @@ import java.io.File
  * injects the store (`@Named("auth")`) may not start a SharedPreferences edit in any
  * form, whatever the receiver, because the store can be passed on under another name;
  * the guard's own file is the one exception. No other file may open the store by its
- * file name. A plain JVM test: unit tests run in the app module's directory, and from the
- * project directory the sources are under app/. Comments are left out of the scan, so a
- * comment that names a call is not taken for the call.
+ * file name. It also scans the encrypted export for a read of the Secret Key holder
+ * other than withBytesOrNull (see [encryptedExportReadsTheSecretKeyHolderOnce]). A plain
+ * JVM test: unit tests run in the app module's directory, and from the project directory
+ * the sources are under app/. Comments are left out of the scan, so a comment that names
+ * a call is not taken for the call.
  */
 class SourceGuardTest {
 
@@ -35,6 +37,24 @@ class SourceGuardTest {
         if (openers != listOf(PROVIDER)) problems += "The store is opened by name in $openers"
 
         assertEquals("Auth store writes outside AuthStoreGuard", emptyList<String>(), problems)
+    }
+
+    /**
+     * The encrypted export reads the Secret Key holder once, with withBytesOrNull, which
+     * reports an empty holder as null. A separate isPresent() check, or a withBytes call,
+     * which throws its own "Secret Key is not loaded" for an empty holder, would let a
+     * clear() between the check and the use show that text to the user (edge case 56 of
+     * the password-locked key plan). No behavioural test can put a clear() there: the
+     * holder is a final class whose read is a final AtomicReference.get().
+     */
+    @Test fun encryptedExportReadsTheSecretKeyHolderOnce() {
+        val code = appSources().firstOrNull { it.path == EXPORTER }?.code
+            ?: error("$EXPORTER not found")
+        val problems = OTHER_HOLDER_READS.filter { (rule, _) -> rule.containsMatchIn(code) }
+            .map { (_, what) -> what }
+            .toMutableList()
+        if (!WITH_BYTES_OR_NULL.containsMatchIn(code)) problems += "no withBytesOrNull read"
+        assertEquals("How $EXPORTER reads the Secret Key holder", emptyList<String>(), problems)
     }
 
     private class Source(val path: String, val code: String)
@@ -147,5 +167,16 @@ class SourceGuardTest {
         )
 
         val STORE_NAME = Regex("\"onekey_auth\"")
+
+        const val EXPORTER = "main/java/com/roufsyed/onekey/feature/importexport/domain/VaultExporterImpl.kt"
+
+        /** The encrypted export's one read of the Secret Key holder. */
+        val WITH_BYTES_OR_NULL = Regex("""\.\s*withBytesOrNull\b""")
+
+        /** The other reads of the Secret Key holder, which the encrypted export must not make. */
+        val OTHER_HOLDER_READS = listOf(
+            Regex("""\bisPresent\s*\(""") to "an isPresent() check",
+            Regex("""\bwithBytes\b""") to "a withBytes call, which throws when the holder is empty",
+        )
     }
 }

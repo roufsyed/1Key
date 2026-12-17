@@ -144,7 +144,7 @@ internal object BackupEncryption {
      * @param plaintext serialised JSON/CSV bytes to encrypt.
      * @param password the user-typed master password. Zeroed in place after
      *                 derivation; caller-owned [secretKey] is NOT zeroed
-     *                 (typically handed in via `SecretKeyHolder.withBytes`).
+     *                 (typically handed in via `SecretKeyHolder.withBytesOrNull`).
      * @param format JSON or CSV, written into the FORMAT byte.
      * @param crypto the singleton [CryptoManager] that runs Argon2id and GCM.
      * @param createdAtMs export epoch-ms, written into the V5 header and

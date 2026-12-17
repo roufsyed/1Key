@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,6 +29,10 @@ import org.junit.Test
  *  - [SecretKeyHolder.withBytes] zeros that copy in `finally`, so a block
  *    that escapes the array reference sees a zero-filled array on
  *    re-read (the published contract).
+ *  - [SecretKeyHolder.withBytesOrNull] returns null without running the
+ *    block when no SK is held, also once [SecretKeyHolder.clear] has run,
+ *    and otherwise hands the block a defensive copy that it zeroes in
+ *    `finally`, leaving the held SK intact, as [withBytes] does.
  *  - [SecretKeyHolder.isPresent] reflects setBytes/clear, never lies after
  *    a throw out of [withBytes].
  *  - [SecretKeyHolder.clear] is idempotent and observable.
@@ -203,6 +208,75 @@ class SecretKeyHolderTest {
         holder.withBytes { sk ->
             assertEquals(11.toByte(), sk[0])
         }
+    }
+
+    @Test fun withBytesOrNull_returns_null_without_running_the_block_when_no_secret_key_is_held() {
+        val holder = SecretKeyHolder()
+        var ran = false
+
+        val result = holder.withBytesOrNull { ran = true; it.size }
+
+        assertNull("An empty holder must report null, not throw", result)
+        assertFalse("The block must not run without a Secret Key", ran)
+    }
+
+    @Test fun withBytesOrNull_returns_null_once_clear_has_emptied_the_holder() {
+        // The Secret Key was loaded, then a clear() (a vault lock) emptied the holder. It
+        // must then report no Secret Key, as one that never held any does, and never hand
+        // the block the zeroed bytes.
+        val holder = SecretKeyHolder()
+        holder.setBytes(makeKey(seed = 19))
+        holder.clear()
+        var ran = false
+
+        val result = holder.withBytesOrNull { ran = true; it.size }
+
+        assertNull("A cleared holder must report null, not throw", result)
+        assertFalse("The block must not run after clear", ran)
+    }
+
+    @Test fun withBytesOrNull_hands_the_block_the_held_bytes_and_zeroes_its_copy() {
+        val holder = SecretKeyHolder()
+        holder.setBytes(makeKey(seed = 23))
+
+        var escaped: ByteArray? = null
+        val result = holder.withBytesOrNull { sk ->
+            escaped = sk
+            sk.copyOf()
+        }
+
+        assertArrayEquals("The block must get the held Secret Key", makeKey(seed = 23), result)
+        assertTrue(
+            "The copy handed to the block must be zero-filled once the call returns",
+            escaped!!.all { it == 0.toByte() },
+        )
+        assertArrayEquals(
+            "Reading the Secret Key must leave the held one intact",
+            makeKey(seed = 23),
+            holder.withBytes { it.copyOf() },
+        )
+    }
+
+    @Test fun withBytesOrNull_zeroes_its_copy_when_the_block_throws() {
+        val holder = SecretKeyHolder()
+        holder.setBytes(makeKey(seed = 29))
+
+        var escaped: ByteArray? = null
+        assertThrows(IllegalArgumentException::class.java) {
+            holder.withBytesOrNull { sk ->
+                escaped = sk
+                throw IllegalArgumentException("simulated failure")
+            }
+        }
+        assertTrue(
+            "The copy must be zero-filled even when the block throws",
+            escaped!!.all { it == 0.toByte() },
+        )
+        assertArrayEquals(
+            "A throwing block must leave the held Secret Key intact",
+            makeKey(seed = 29),
+            holder.withBytes { it.copyOf() },
+        )
     }
 
     @Test fun isPresent_flips_with_setBytes_and_clear() {

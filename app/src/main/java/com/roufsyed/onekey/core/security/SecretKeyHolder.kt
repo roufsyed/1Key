@@ -14,10 +14,11 @@ import javax.inject.Singleton
  * Lifecycle:
  *  - On vault setup or restore, the SK is generated/imported by the relevant
  *    use case and handed to [setBytes]. The holder keeps a defensive copy.
- *  - While the vault is unlocked, callers reach the SK via [withBytes]. The
- *    lambda receives the raw 16 bytes; the holder rebuilds a fresh defensive
- *    copy each time so different call sites cannot interfere with each
- *    other's lambda state.
+ *  - While the vault is unlocked, callers reach the SK via [withBytes], or
+ *    via [withBytesOrNull] when the holder may be empty. The lambda receives
+ *    the raw 16 bytes; the holder rebuilds a fresh defensive copy each time
+ *    so different call sites cannot interfere with each other's lambda
+ *    state.
  *  - [clear] zeroes the held bytes and drops the reference. Wired in at the
  *    same time as [VaultKeyHolder.lock] so a locked vault has no SK in
  *    memory, mirroring how the vault key bytes are wiped.
@@ -30,10 +31,10 @@ import javax.inject.Singleton
  * SK reader in seconds, no hidden indirection.
  *
  * Memory hygiene contract:
- *  - The block passed to [withBytes] MUST NOT escape the parameter
- *    reference. The array is overwritten with zeros before the lambda
- *    returns (success OR throw). Any retained reference becomes a
- *    zero-filled array. Production call sites pass the bytes directly to
+ *  - The block passed to [withBytes] or [withBytesOrNull] MUST NOT escape
+ *    the parameter reference. The array is overwritten with zeros before
+ *    the lambda returns (success OR throw). Any retained reference becomes
+ *    a zero-filled array. Production call sites pass the bytes directly to
  *    [CryptoManager.deriveKeyFromPasswordWithSecretKeyArgon2id] or to the
  *    Emergency Kit PDF renderer; neither retains the reference.
  *  - [setBytes] copies its argument; the caller may safely zero its own
@@ -99,32 +100,43 @@ class SecretKeyHolder @Inject constructor() {
      * @throws IllegalStateException if no SK has been installed via
      *   [setBytes] (the vault is locked, or this is a fresh install where
      *   SK was opted out). Callers that may legitimately have no SK
-     *   available should check [isPresent] first.
+     *   available should use [withBytesOrNull] instead.
      */
     fun <R> withBytes(block: (ByteArray) -> R): R {
         val held = skBytes.get()
             ?: throw IllegalStateException("Secret Key is not loaded")
-        val copy = held.copyOf()
-        return try {
-            block(copy)
-        } finally {
-            copy.fill(0)
-        }
+        return withCopyOf(held, block)
+    }
+
+    /**
+     * Runs [block] as [withBytes] does, or returns null without running it
+     * when no SK is held. One read of the held reference both decides
+     * whether [block] runs and supplies the array that [block] gets a copy
+     * of, so the check and the use cannot disagree: a [clear] before that
+     * read makes this return null, and a [clear] after it cannot make this
+     * throw.
+     * Checking [isPresent] and then calling [withBytes] gives no such
+     * guarantee: a [clear] in between makes [withBytes] throw.
+     *
+     * [R] is non-null, so a null result always means that no SK was held.
+     */
+    fun <R : Any> withBytesOrNull(block: (ByteArray) -> R): R? {
+        val held = skBytes.get() ?: return null
+        return withCopyOf(held, block)
     }
 
     /**
      * Returns `true` when an SK has been installed via [setBytes] and is
-     * still held (not [clear]ed). Used by callers that may legitimately
-     * run with or without an SK loaded (the legacy V4 backup path, for
-     * example) and need to branch on availability before calling
-     * [withBytes].
+     * still held (not [clear]ed). A [clear] can follow at any moment, so a
+     * caller that goes on to use the SK should call [withBytesOrNull] rather
+     * than this and then [withBytes].
      */
     fun isPresent(): Boolean = skBytes.get() != null
 
     /**
      * Zeroes the held SK bytes in place and drops the reference. Idempotent
      * - safe to call multiple times. After [clear], [isPresent] returns
-     * `false` and [withBytes] throws.
+     * `false`, [withBytes] throws and [withBytesOrNull] returns null.
      *
      * Invoked from the same surfaces as [VaultKeyHolder.lock]: auto-lock
      * fires, manual lock, vault reset. The wiring is done in Stage 7; this
@@ -133,6 +145,19 @@ class SecretKeyHolder @Inject constructor() {
     fun clear() {
         val previous = skBytes.getAndSet(null)
         previous?.fill(0)
+    }
+
+    /**
+     * Runs [block] with a fresh copy of [held] and zeroes that copy in
+     * `finally`, whether [block] returns or throws.
+     */
+    private fun <R> withCopyOf(held: ByteArray, block: (ByteArray) -> R): R {
+        val copy = held.copyOf()
+        return try {
+            block(copy)
+        } finally {
+            copy.fill(0)
+        }
     }
 
     companion object {

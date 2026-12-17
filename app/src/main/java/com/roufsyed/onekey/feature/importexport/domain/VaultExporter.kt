@@ -10,11 +10,17 @@ interface VaultExporter {
     /**
      * Writes an encrypted backup envelope. New exports use V5, which embeds
      * KDF parameters and an optional Secret Key flag. The active KDF params
-     * and (when SK is enabled) the in-memory SK bytes are read from the
-     * caller-supplied [EncryptedExportContext] rather than from a direct
-     * AuthRepository dependency - that would create a Hilt cycle through
-     * SyncEngine. The export use case constructs the context from the
-     * AuthRepository before calling this method.
+     * and whether SK is enabled are read from the caller-supplied
+     * [EncryptedExportContext] rather than from a direct AuthRepository
+     * dependency - that would create a Hilt cycle through SyncEngine. The
+     * export use case constructs the context from the AuthRepository before
+     * calling this method. The SK bytes come from the in-memory
+     * [com.roufsyed.onekey.core.security.SecretKeyHolder].
+     *
+     * When SK is enabled and the holder holds no SK, nothing is written and
+     * the result is an [AppResult.Error] carrying
+     * [com.roufsyed.onekey.core.domain.model.AuthFailure.SecretKeyNotLoaded],
+     * whose message is the text the user sees.
      */
     suspend fun exportEncrypted(
         credentials: List<Credential>,

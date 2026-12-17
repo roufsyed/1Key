@@ -12,7 +12,8 @@ import java.util.UUID
 /**
  * In-memory [PasskeyRepository] for use-case and ViewModel tests. Records the
  * cascade calls (deleteForCredential, reassignCredential, deleteAll) so tests
- * can assert that deleting a credential never leaves passkey rows behind.
+ * can assert that deleting a credential never leaves passkey rows behind, and
+ * the markBackedUp calls so tests can see which passkeys an export marked.
  */
 class FakePasskeyRepository : PasskeyRepository {
 
@@ -111,7 +112,13 @@ class FakePasskeyRepository : PasskeyRepository {
 
     override suspend fun touchLastUsed(id: String, now: Long): AppResult<Unit> = AppResult.Success(Unit)
 
-    override suspend fun markBackedUp(ids: List<String>, now: Long): AppResult<Unit> = AppResult.Success(Unit)
+    /** The ids of each [markBackedUp] call, in order. */
+    val markedBackedUp = mutableListOf<List<String>>()
+
+    override suspend fun markBackedUp(ids: List<String>, now: Long): AppResult<Unit> {
+        markedBackedUp.add(ids)
+        return AppResult.Success(Unit)
+    }
 
     /** Applies [change]; a null result means no row changed, so nothing is published, as in Room. */
     private fun write(change: (Map<String, Passkey>) -> Map<String, Passkey>?) {

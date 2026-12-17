@@ -2,6 +2,8 @@ package com.roufsyed.onekey.feature.importexport.presentation.viewmodel
 
 import com.roufsyed.onekey.core.domain.repository.FakePasskeyRepository
 import android.app.Application
+import android.content.Context
+import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
@@ -14,6 +16,8 @@ import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
 import com.roufsyed.onekey.core.domain.model.InactivityLockTimeout
 import com.roufsyed.onekey.core.domain.model.MasterPasswordInterval
+import com.roufsyed.onekey.core.domain.model.Passkey
+import com.roufsyed.onekey.core.domain.model.PasskeyOrigin
 import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import com.roufsyed.onekey.core.domain.model.ThemeMode
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
@@ -27,12 +31,15 @@ import com.roufsyed.onekey.core.domain.usecase.ImportVaultUseCase
 import com.roufsyed.onekey.core.security.AutoLockManager
 import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.KdfPreset
+import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedExportContext
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
 import com.roufsyed.onekey.feature.importexport.domain.ParsedImport
 import com.roufsyed.onekey.feature.importexport.domain.VaultExporter
+import com.roufsyed.onekey.feature.importexport.domain.VaultExporterImpl
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
+import com.roufsyed.onekey.testing.TestCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -57,7 +64,10 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
 
 /**
  * Regression test for the export-password loss bug introduced on 2026-05-09 in
@@ -85,6 +95,13 @@ import org.robolectric.annotation.Config
  * that exposes it without also consuming it via `exportEncrypted` (which
  * requires an Android `Uri`/`Context` round-trip and would broaden the test
  * past the invariant it locks).
+ *
+ * The Secret Key tests further down pin what an encrypted export does while
+ * Secret Key is on but not loaded in memory (edge case 56 of the
+ * password-locked key plan): the screen state carries the refusal text,
+ * nothing reaches the file the user picked, and no passkey is marked backed
+ * up. They run that round-trip through the real export use case and
+ * exporter, with [TestCrypto] in place of Argon2id.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -97,6 +114,7 @@ class ImportExportViewModelExportPasswordTest {
     private lateinit var auth: FakeAuthRepository
     private lateinit var appPrefs: FakeAppPreferencesRepository
     private lateinit var credentialRepository: FakeCredentialRepository
+    private lateinit var passkeys: FakePasskeyRepository
     private lateinit var vaultExporter: FakeVaultExporter
     private lateinit var vaultImporter: FakeVaultImporter
     private lateinit var vaultVersionStore: DataStore<Preferences>
@@ -110,6 +128,7 @@ class ImportExportViewModelExportPasswordTest {
         auth = FakeAuthRepository()
         appPrefs = FakeAppPreferencesRepository()
         credentialRepository = FakeCredentialRepository()
+        passkeys = FakePasskeyRepository()
         vaultExporter = FakeVaultExporter()
         vaultImporter = FakeVaultImporter()
         vaultVersionStore = freshStore("vault_version.preferences_pb")
@@ -239,7 +258,85 @@ class ImportExportViewModelExportPasswordTest {
         eventJob.cancel()
     }
 
+    // ── Encrypted export while Secret Key is not loaded ──────────────────────
+
+    @Test
+    fun encrypted_export_without_the_secret_key_loaded_shows_the_text_and_saves_nothing() = runBlocking {
+        auth.secretKeyEnabled = true
+        val saved = givenAnEntryWithAPasskeyAndAPickedFile()
+        val vm = buildVm(exporter = VaultExporterImpl(TestCrypto(), SecretKeyHolder()))
+
+        exportEncryptedAndWait(vm)
+
+        assertEquals(ImportExportUiState.Error(SECRET_KEY_NOT_LOADED_TEXT), vm.uiState.value)
+        assertEquals("Nothing may reach the file the user picked", 0, saved.size())
+        assertTrue(
+            "A refused export must not mark any passkey backed up, got ${passkeys.markedBackedUp}",
+            passkeys.markedBackedUp.isEmpty(),
+        )
+    }
+
+    @Test
+    fun encrypted_export_with_the_secret_key_loaded_saves_the_backup_and_marks_its_passkey() = runBlocking {
+        // The counterpart of the test above, on the same doubles: they do see what is
+        // saved and what is marked, so the "nothing" asserted there is real.
+        auth.secretKeyEnabled = true
+        val saved = givenAnEntryWithAPasskeyAndAPickedFile()
+        val holder = SecretKeyHolder()
+        holder.setBytes(ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it + 1).toByte() })
+        val vm = buildVm(exporter = VaultExporterImpl(TestCrypto(), holder))
+
+        exportEncryptedAndWait(vm)
+
+        assertTrue("Expected Success, got ${vm.uiState.value}", vm.uiState.value is ImportExportUiState.Success)
+        val backup = saved.toByteArray()
+        // FLAGS follows the 8-byte MAGIC, VERSION and FORMAT (BackupEncryption's KDoc).
+        assertEquals("FLAGS bit 0 must say that the Secret Key is needed", 0x01.toByte(), backup[10])
+        assertEquals(listOf(listOf(PASSKEY_ID)), passkeys.markedBackedUp)
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
+
+    private val context: Context get() = RuntimeEnvironment.getApplication()
+
+    private val pickedFile: Uri = Uri.parse("content://test.documents/document/backup.1key")
+
+    private val entry = Credential(
+        id = "cred-1", title = "GitHub", username = "rouf", password = "pw", url = "https://github.com",
+        notes = "", otpParams = null, tags = listOf("Login"), customFields = emptyList(),
+        createdAt = 1L, updatedAt = 2L,
+    )
+
+    // The export only base64-encodes the private key, so any bytes stand in for one.
+    private val passkey = Passkey(
+        id = PASSKEY_ID, credentialId = "cred-1", rpId = "github.com", rpName = "GitHub",
+        userName = "rouf", userDisplayName = "Rouf", userHandle = ByteArray(16) { 1 },
+        webauthnCredentialId = ByteArray(32) { 2 }, privateKeyPkcs8 = ByteArray(32) { 3 },
+        prfSecret = null, origin = PasskeyOrigin.Browser("https://github.com"),
+        createdAt = 1L, lastUsedAt = null, backedUpAt = null,
+    )
+
+    /**
+     * One entry with one passkey for the export to carry, and a file the user picked.
+     * Returns the stream that receives what is saved to that file.
+     */
+    private suspend fun givenAnEntryWithAPasskeyAndAPickedFile(): ByteArrayOutputStream {
+        credentialRepository.active = listOf(entry)
+        passkeys.save(passkey)
+        val saved = ByteArrayOutputStream()
+        shadowOf(context.contentResolver).registerOutputStream(pickedFile, saved)
+        return saved
+    }
+
+    /** Runs an encrypted JSON export to [pickedFile], as the picker callback does, until it ends. */
+    private suspend fun exportEncryptedAndWait(vm: ImportExportViewModel) {
+        vm.setPendingExportPassword("CorrectHorseBatteryStaple1!".toCharArray())
+        vm.exportEncrypted(pickedFile, ExportFormat.JSON, context)
+        waitFor {
+            val state = vm.uiState.value
+            state is ImportExportUiState.Success || state is ImportExportUiState.Error
+        }
+    }
 
     private fun readPendingExportPassword(vm: ImportExportViewModel): CharArray? {
         val field = ImportExportViewModel::class.java.getDeclaredField("pendingExportPassword")
@@ -259,14 +356,14 @@ class ImportExportViewModelExportPasswordTest {
         return PreferenceDataStoreFactory.create(scope = appScope, produceFile = { file })
     }
 
-    private fun buildVm(): ImportExportViewModel {
+    private fun buildVm(exporter: VaultExporter = vaultExporter): ImportExportViewModel {
         val vaultVersionTracker = VaultVersionTracker(vaultVersionStore)
         val exportVaultUseCase = ExportVaultUseCase(
             repository = credentialRepository,
-            exporter = vaultExporter,
+            exporter = exporter,
             vaultVersionTracker = vaultVersionTracker,
             authRepository = auth,
-            passkeyRepository = FakePasskeyRepository(),
+            passkeyRepository = passkeys,
         )
         val importVaultUseCase = ImportVaultUseCase(
             repository = credentialRepository,
@@ -295,6 +392,7 @@ class ImportExportViewModelExportPasswordTest {
     private class FakeAuthRepository : AuthRepository {
         var unlockResult: AppResult<Unit> = AppResult.Success(Unit)
         var lastUnlockPasswordWasZeroed: Boolean = false
+        var secretKeyEnabled: Boolean = false
 
         override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> {
             val outcome = unlockResult
@@ -337,7 +435,7 @@ class ImportExportViewModelExportPasswordTest {
         override fun observeActiveKdfPreset(): Flow<KdfPreset> = flowOf(KdfPreset.STANDARD)
         override fun observeActiveKdfCustomParams(): Flow<Pair<Int, Int>?> = flowOf(null)
         override suspend fun activeKdfParams(): KdfParams = KdfPreset.STANDARD.toKdfParams()
-        override suspend fun isSecretKeyEnabled(): Boolean = false
+        override suspend fun isSecretKeyEnabled(): Boolean = secretKeyEnabled
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = flowOf(false)
     }
@@ -405,13 +503,14 @@ class ImportExportViewModelExportPasswordTest {
 
     /**
      * The export use case calls [getAllCredentials] + [getAllInRecycleBin] at the
-     * start of every encrypted export. None of the regression tests below actually
-     * trigger an export - only verify - so empty lists are sufficient. The two
-     * methods exist on the fake purely so a stray future test that calls
-     * [ImportExportViewModel.exportEncrypted] doesn't blow up with `error("unused")`.
+     * start of every encrypted export. The export-password tests never trigger an
+     * export - only verify - so they leave [active] empty; the Secret Key tests put
+     * in the entry their passkey belongs to. The recycle bin stays empty.
      */
     private class FakeCredentialRepository : CredentialRepository {
-        override suspend fun getAllCredentials(): AppResult<List<Credential>> = AppResult.Success(emptyList())
+        var active: List<Credential> = emptyList()
+
+        override suspend fun getAllCredentials(): AppResult<List<Credential>> = AppResult.Success(active)
         override suspend fun getAllInRecycleBin(): AppResult<List<Credential>> = AppResult.Success(emptyList())
 
         override fun observeCredential(id: String): Flow<Credential?> = flowOf(null)
@@ -481,5 +580,13 @@ class ImportExportViewModelExportPasswordTest {
             password: CharArray,
             secretKey: ByteArray?,
         ): EncryptedParseResult = error("unused")
+    }
+
+    private companion object {
+        /** The owner's approved text, verbatim (plan section 10, owner decisions 2026-12-17). */
+        const val SECRET_KEY_NOT_LOADED_TEXT =
+            "1Key couldn't load your Secret Key. Unlock with your master password, then try again."
+
+        const val PASSKEY_ID = "pk-1"
     }
 }

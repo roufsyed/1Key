@@ -3,6 +3,7 @@ package com.roufsyed.onekey.feature.importexport.domain
 import com.google.gson.GsonBuilder
 import com.opencsv.CSVWriter
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.model.CardTheme
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.Passkey
@@ -59,13 +60,20 @@ class VaultExporterImpl @Inject constructor(
         // V5 envelopes embed the active KDF params verbatim so a restore on
         // a device whose preset has drifted (e.g. user lowered strength
         // after the backup was taken) still re-derives the same key.
-        val bytes = if (context.secretKeyEnabled && secretKeyHolder.isPresent()) {
-            // withBytes hands back a defensive copy that is zeroed in
-            // finally, so the SK lifetime is bounded to the encrypt() call.
+        val bytes = if (context.secretKeyEnabled) {
+            // One read of the holder both decides whether an SK is held and
+            // supplies it, so there is no separate check that a clear() (a
+            // vault lock, for one) could overtake. With no SK held the export
+            // stops here, before anything is written: a backup without the
+            // SK would be protected by the password alone, although the user
+            // turned the SK on.
+            //
+            // withBytesOrNull hands the block a defensive copy that is zeroed
+            // in finally, so the SK lifetime is bounded to the encrypt() call.
             // The encrypt() function does NOT zero this array (it owns its
             // own combined-input buffer in CryptoManager and zeros that),
             // so the holder's finally is the only zero-out we need.
-            secretKeyHolder.withBytes { sk ->
+            secretKeyHolder.withBytesOrNull { sk ->
                 BackupEncryption.encrypt(
                     plaintext = plaintext,
                     password = password,
@@ -76,10 +84,9 @@ class VaultExporterImpl @Inject constructor(
                     secretKey = sk,
                     kdfParams = context.kdfParams,
                 )
-            }
+            } ?: throw AuthFailure.SecretKeyNotLoaded()
         } else {
-            // SK off (or the unlocked session never loaded an SK into the
-            // holder). The V5 envelope is still written, FLAGS=0x00, so
+            // SK off. The V5 envelope is still written, FLAGS=0x00, so
             // on-disk format is forward-compatible.
             BackupEncryption.encrypt(
                 plaintext = plaintext,
