@@ -162,7 +162,8 @@ internal object NoSync : SyncEngine {
  * writing. Getters throw ClassCastException for a value of another type.
  *
  * Tests queue failures with [failNextCommit] and [throwOnNextCommit], read the disk
- * with [onDisk], and start a new process with [restart].
+ * with [onDisk], count the saves with [commitCount], and start a new process with
+ * [restart].
  *
  * Unlike SharedPreferencesImpl, listeners run on the thread that commits
  * (SharedPreferencesImpl posts them to the main thread when commit() runs on another
@@ -184,8 +185,15 @@ internal class SimulatedDiskPrefs : SharedPreferences {
     private var disk = HashMap<String, Any>()
     private var memoryGeneration = 0L
     private var diskGeneration = 0L
+    private var commits = 0
     private val failures = ArrayDeque<Failure>()
     private val listeners = LinkedHashSet<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+    /**
+     * How many saves were made since this object was created: every commit() and apply()
+     * of an editor, whether or not it changed anything or reached the disk.
+     */
+    val commitCount: Int get() = synchronized(lock) { commits }
 
     /** The next commit that has something to write changes memory only and returns false. */
     fun failNextCommit() = synchronized(lock) { failures.addLast(Failure.ReturnFalse) }
@@ -244,6 +252,7 @@ internal class SimulatedDiskPrefs : SharedPreferences {
     private fun commitEdit(modified: Map<String, Any?>, clear: Boolean): Boolean {
         val keysModified = ArrayList<String>()
         val (failure, toNotify) = synchronized(lock) {
+            commits++
             // Memory first, as commitToMemory does. A null value removes the key.
             var changesMade = false
             if (clear && memory.isNotEmpty()) {

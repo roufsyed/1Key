@@ -52,6 +52,42 @@ internal const val KDF_V3_CUSTOM        = 34
 private const val STALE_PENDING_AGE_MS = 24L * 60L * 60L * 1000L  // 24 hours
 
 /**
+ * Every pending key of the auth store: the keys a strength change
+ * ([KdfMigrator.migrateTo]) or a Secret Key transition
+ * ([KdfMigrator.runSecretKeyTransition]) stages before its final save.
+ * Recovery removes all of them in one save whenever any one of them is
+ * present, so every key that stages something must be listed here: one that
+ * is not would outlive an interrupted change for good.
+ *
+ * Only recovery reads this list. The final save of a change and the helper
+ * of its failure paths ([KdfMigrator.clearPendingKeys],
+ * [KdfMigrator.clearSkPendingKeys]) each name the keys they remove, so a
+ * key added here must be added to those two as well.
+ *
+ * KdfMigratorFailedSaveTest finds the pending keys of AuthPrefKeys.kt by
+ * name: it fails when a constant whose name contains PENDING, or whose
+ * stored name contains "pending", is missing here.
+ */
+internal val PENDING_AUTH_KEYS: Set<String> = setOf(
+    // Strength change.
+    SP_KDF_PENDING_VERSION,
+    SP_KDF_PENDING_CUSTOM_M,
+    SP_KDF_PENDING_CUSTOM_T,
+    SP_KDF_PENDING_VERIFIER,
+    SP_KDF_PENDING_DIGEST,
+    SP_KDF_PENDING_STARTED_AT,
+    // Secret Key transition.
+    SP_SK_PENDING_VERIFIER,
+    SP_SK_PENDING_DIGEST,
+    SP_SK_PENDING_STARTED_AT,
+    SP_SK_PENDING_TRANSITION_TYPE,
+    SP_SK_PENDING_ENABLED,
+    // Secret Key transition, saved by SecretKeyKeystoreWrapper.persistPending.
+    SP_SK_PENDING_WRAPPED,
+    SP_SK_PENDING_ALIAS_VERSION,
+)
+
+/**
  * Sealed enumeration of the three Secret Key state transitions the migrator
  * can run on behalf of the SK use cases.
  *
@@ -164,9 +200,11 @@ sealed class SecretKeyTransition {
  * # Integrity check on the staged blob
  *
  * Phase 1 also writes a SHA-256 digest of the encoded staging verifier blob
- * (salt:ct:iv string) into `SP_KDF_PENDING_DIGEST`. Phase 2 (and recovery)
- * re-computes the digest and aborts the commit (or forces rollback) if it
- * doesn't match. This is defence in depth against:
+ * (salt:ct:iv string) into `SP_KDF_PENDING_DIGEST`. Before the Phase 2
+ * commit, the staged blob and the digest are read back, and the change is
+ * rolled back when either is not what Phase 1 wrote. Recovery does not check
+ * the digest: it rolls back by removing every pending key. The check is
+ * defence in depth against:
  *  - Disk corruption that survives the EncryptedSharedPreferences atomic
  *    rename (extremely rare; the underlying file is one XML doc).
  *  - A future code change that accidentally writes an inconsistent set of
@@ -761,15 +799,15 @@ open class KdfMigrator @Inject constructor(
      * migration is on disk, this clears the pending state and leaves the
      * active config untouched.
      *
-     * Always safe to call: when no pending state exists, this is a no-op
-     * single read. When pending state exists, it is unconditionally rolled
-     * back - we cannot roll forward without the master password.
+     * Always safe to call: when no pending key is present, nothing is
+     * saved. When any is present, the pending state is unconditionally
+     * rolled back - we cannot roll forward without the master password.
      *
-     * Returns `true` iff pending state existed and was rolled back (so the
-     * caller can surface a one-shot snackbar / SettingsEvent). Returns
-     * `false` for the no-op path.
+     * Returns `true` iff at least one pending key was present and the
+     * pending state was rolled back (so the caller can surface a one-shot
+     * snackbar / SettingsEvent). Returns `false` for the no-op path.
      *
-     * @throws AuthFailure when a recovery save did not reach storage (the
+     * @throws AuthFailure when the recovery save did not reach storage (the
      *   guard undid it in memory and latched), was refused because the guard
      *   was already latched, or could not read a value. The pending state
      *   then stays for the next start.
@@ -781,11 +819,19 @@ open class KdfMigrator @Inject constructor(
     /**
      * Internal recovery helper, callable inside the mutex without re-acquiring.
      *
-     * Sweeps BOTH the KDF preset migration staging keys and the Secret Key
-     * transition staging keys. The two transitions share a mutex but use
-     * disjoint SP keys; recovery wipes whichever is on disk and leaves the
-     * active state byte-identical. Returns `true` iff either set had data
-     * that was cleared.
+     * Rolls back whatever an interrupted strength change or Secret Key
+     * transition left staged. When any key of [PENDING_AUTH_KEYS] is
+     * present, it removes all of them, the keys of both changes, in ONE
+     * guarded save, and leaves the active state byte-identical. It goes by
+     * the keys themselves and not by a marker ([SP_KDF_PENDING_VERSION],
+     * [SP_SK_PENDING_TRANSITION_TYPE]), because a staged key can be on disk
+     * without its marker. Two cases leave [SP_SK_PENDING_WRAPPED] and
+     * [SP_SK_PENDING_ALIAS_VERSION] there without
+     * [SP_SK_PENDING_TRANSITION_TYPE]: the wrapper saved them and the save
+     * that stages the rest then failed, or the process died before it; or
+     * only the first of the two saves of [clearSkPendingKeys] reached the
+     * disk. Returns `true` iff at least one pending key was present; when
+     * none is, nothing is saved.
      *
      * SK orphan-alias sweep: a Phase-1 SK transition may have called
      * `wrapper.wrap(skRaw, pendingVersion)` (which mints a fresh
@@ -803,12 +849,12 @@ open class KdfMigrator @Inject constructor(
     private fun resumePendingInternal(): Boolean {
         val pendingVersion = authPrefs.getInt(SP_KDF_PENDING_VERSION, 0)
         val pendingSkTransition = authPrefs.getInt(SP_SK_PENDING_TRANSITION_TYPE, SK_TRANSITION_NONE)
-        // Capture the pending SK alias version BEFORE clearSkPendingKeys
-        // wipes it, so we know which Keystore alias to delete.
+        // Capture the pending SK alias version BEFORE the clear wipes it.
         val pendingSkAliasVersion = secretKeyKeystoreWrapper.pendingVersion()
-        val anyResumeWork = pendingVersion != 0 ||
-            pendingSkTransition != SK_TRANSITION_NONE ||
-            pendingSkAliasVersion > 0
+        // The three values above only decide what is logged. Whether to
+        // clear goes by the pending keys themselves, because a staged key
+        // can be on disk without its marker.
+        val anyPending = PENDING_AUTH_KEYS.any(authPrefs::contains)
 
         if (pendingVersion != 0) {
             val startedAt = authPrefs.getLong(SP_KDF_PENDING_STARTED_AT, 0L)
@@ -824,7 +870,6 @@ open class KdfMigrator @Inject constructor(
                     "Rolling back interrupted KDF migration (age=${ageMs}ms, version=$pendingVersion)",
                 )
             }
-            clearPendingKeys()
         }
 
         if (pendingSkTransition != SK_TRANSITION_NONE) {
@@ -843,7 +888,16 @@ open class KdfMigrator @Inject constructor(
                         "(age=${ageMs}ms, type=$pendingSkTransition)",
                 )
             }
-            clearSkPendingKeys()
+        }
+
+        if (anyPending) {
+            // Logged for every clear. With neither line above, the staged
+            // keys had been left without their marker.
+            Log.i(
+                TAG_MIGRATOR,
+                "Clearing every staged key (Secret Key alias staged: ${pendingSkAliasVersion > 0})",
+            )
+            clearAllPendingKeys()
         }
 
         // Orphan-alias sweep. Keeps the active alias intact; removes
@@ -858,7 +912,7 @@ open class KdfMigrator @Inject constructor(
             secretKeyKeystoreWrapper.sweepOrphanAliases(keepVersions = setOf(activeVersion))
         }
 
-        return anyResumeWork
+        return anyPending
     }
 
     // ── Verification against active verifier ──────────────────────────────
@@ -1046,6 +1100,8 @@ open class KdfMigrator @Inject constructor(
 
     /**
      * Removes every KDF preset migration staging key in one guarded save.
+     * The failure paths of [migrateTo] use it; recovery removes these keys
+     * together with the Secret Key ones ([clearAllPendingKeys]).
      *
      * @throws AuthFailure.AuthStorageWrite when the save did not reach
      *   storage; the guard undid it in memory and latched.
@@ -1069,7 +1125,10 @@ open class KdfMigrator @Inject constructor(
     /**
      * Removes every Secret Key transition staging key from `authPrefs`. Also
      * calls the wrapper's `clearPending` so the pending wrapped SK blob is
-     * wiped in the same recovery sweep. Does NOT touch the Keystore alias -
+     * wiped as well, in a second save. The failure paths of
+     * [runSecretKeyTransition] use it; recovery removes all of these keys
+     * in one save ([clearAllPendingKeys]), including the two that stay when
+     * only the first save here lands. Does NOT touch the Keystore alias -
      * the orphan-alias sweep in [resumePendingInternal] handles that with a
      * separate heuristic.
      *
@@ -1085,10 +1144,20 @@ open class KdfMigrator @Inject constructor(
                 .remove(SP_SK_PENDING_TRANSITION_TYPE)
                 .remove(SP_SK_PENDING_ENABLED),
         )
-        // The pending wrapped blob lives under a wrapper-owned key. Clear it
-        // via the wrapper's helper so the SP key string stays a single source
-        // of truth inside the wrapper.
+        // The wrapper removes the pending wrapped blob and its alias version,
+        // in a save of its own.
         secretKeyKeystoreWrapper.clearPending()
+    }
+
+    /**
+     * Recovery's clear: removes every key of [PENDING_AUTH_KEYS], the
+     * staging keys of a strength change and of a Secret Key transition
+     * alike, in one guarded save.
+     *
+     * @throws AuthFailure as [clearPendingKeys] does.
+     */
+    private fun clearAllPendingKeys() {
+        save(AuthChanges().apply { PENDING_AUTH_KEYS.forEach { remove(it) } })
     }
 
     /** Saves [changes] through the guard, and throws when the save did not reach storage. */

@@ -57,9 +57,10 @@ internal const val SP_KDF_CUSTOM_T      = "kdf_custom_t"
 // is belt-and-braces: if a non-atomic disk failure clipped the staged blob
 // across an EncryptedSharedPreferences boundary (the underlying file is one
 // XML doc; we don't expect a half-written value to survive Android's atomic
-// rename, but defence in depth costs little). Recovery uses this digest to
-// detect staging-corruption and force a rollback rather than trying to
-// salvage half-baked staging data.
+// rename, but defence in depth costs little). The change itself checks the
+// digest: before its Phase 2 commit it reads the staged blob and the digest
+// back, and rolls back when either is not what it wrote. Recovery does not
+// check the digest: it rolls back by removing every pending key.
 
 internal const val SP_KDF_PENDING_VERSION    = "kdf_pending_version"
 internal const val SP_KDF_PENDING_CUSTOM_M   = "kdf_pending_custom_m"
@@ -74,15 +75,17 @@ internal const val SP_KDF_PENDING_DIGEST     = "kdf_pending_digest"
 // two-phase commit pattern as KDF preset migration but with a disjoint set of
 // pending keys. Sharing keys would let a concurrent KDF migration and SK
 // transition stomp on each other's staging state - the mutex serialises them,
-// but the SP entries are also independent so a half-committed SK transition
-// recovery cannot accidentally clear a half-committed KDF migration's data.
+// but the SP entries are also independent so neither change can overwrite
+// what the other staged. Recovery rolls both back together: it removes every
+// pending key of both sets, the ones listed in `PENDING_AUTH_KEYS`, in one
+// save.
 //
-// `_transition_type` is an Int code (0=Enable, 1=Disable, 2=Rotate). Used by
-// the recovery path (`resumePendingInternal`) to log loudly and by the Phase
-// 2 commit to decide whether to copy the pending SK blob into the active
-// slot or clear the active slot (Disable). Persisted as Int rather than a
-// string so a non-malicious bit flip cannot map to an unintended transition
-// (the only valid values are 0, 1, 2).
+// `_transition_type` is an Int code (0=Enable, 1=Disable, 2=Rotate). Only
+// the recovery path (`resumePendingInternal`) uses it, to log which
+// transition was interrupted. The Phase 2 commit does not: it goes by the
+// transition it was asked to run. Persisted as Int rather than a string so a
+// non-malicious bit flip cannot map to an unintended transition (the only
+// valid values are 0, 1, 2).
 
 internal const val SP_SK_PENDING_VERIFIER        = "sk_pending_verifier"
 internal const val SP_SK_PENDING_DIGEST          = "sk_pending_digest"
@@ -147,8 +150,9 @@ internal const val SP_SK_ACTIVE_ALIAS_VERSION = "sk_active_alias_version"
  * Phase 1 of an in-flight SK transition just minted. 0 means "no
  * transition pending". Written by [SecretKeyKeystoreWrapper.persistPending]
  * alongside the new wrapped blob; copied into [SP_SK_ACTIVE_ALIAS_VERSION]
- * by Phase 2; cleared by [SecretKeyKeystoreWrapper.clearPending] (rollback)
- * or Phase 2 commit (success).
+ * by Phase 2; cleared by [SecretKeyKeystoreWrapper.clearPending] (rollback),
+ * by recovery ([KdfMigrator.resumeIfPending]), or by the Phase 2 commit
+ * (success).
  */
 internal const val SP_SK_PENDING_ALIAS_VERSION = "sk_pending_alias_version"
 
