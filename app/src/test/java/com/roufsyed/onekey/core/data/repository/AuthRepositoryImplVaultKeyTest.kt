@@ -13,6 +13,7 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.EncryptedData
+import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V2
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.VaultKeyHolder
@@ -123,7 +124,8 @@ class AuthRepositoryImplVaultKeyTest {
         assertTrue("New vaults start on the upgraded key", prefs.getBoolean("ks_upgraded", false))
         assertFalse("Nothing is wrapped by the legacy key", prefs.contains("wrapped_key_ct"))
         val stored = EncryptedData(prefs.bytes("wrapped_key_ct_v2"), prefs.bytes("wrapped_key_iv_v2"))
-        assertArrayEquals(holder.requireKey().encoded, crypto.unwrapKey(stored, crypto.upgradedKey).encoded)
+        val upgradedKey = checkNotNull(crypto.keyUnder(KEYSTORE_ALIAS_V2)) { "Sign-up made no upgraded key" }
+        assertArrayEquals(holder.requireKey().encoded, crypto.unwrapKey(stored, upgradedKey).encoded)
     }
 
     @Test fun sign_up_falls_back_to_the_legacy_key_and_a_password_unlock_upgrades_it() = runBlocking {
@@ -173,7 +175,7 @@ class AuthRepositoryImplVaultKeyTest {
         assertSuccess(repo().setupMasterPassword(password.toCharArray()))
         val salt = crypto.generateSalt()
         val oldKey = CryptoManager().deriveKeyFromPassword(password.toCharArray(), salt)
-        val wrapped = crypto.wrapKey(oldKey, crypto.legacyKey)
+        val wrapped = crypto.wrapKey(oldKey, crypto.getOrCreateLegacyKeystoreKey())
         prefs.edit()
             .putString("vault_salt", salt.base64())
             .putString("wrapped_key_ct", wrapped.ciphertext.base64())

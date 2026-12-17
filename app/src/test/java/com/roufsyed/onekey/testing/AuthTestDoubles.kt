@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.security.KeyStoreException
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
@@ -31,27 +32,87 @@ import javax.crypto.spec.SecretKeySpec
  * writes to disk can be made to fail.
  */
 
-/** Counts PBKDF2 and Argon2id calls; stands in for the two Keystore keys and for Argon2id. */
+/**
+ * Counts PBKDF2 and Argon2id calls, and stands in for Argon2id and for the Android
+ * Keystore that holds the two keys which wrap the vault key.
+ *
+ * This Keystore starts empty and holds software keys. It imitates the platform in four
+ * ways:
+ *  - A load never creates a key, and returns null when the alias holds none, as
+ *    `AndroidKeyStoreSpi.engineGetKey` does.
+ *  - A load can also return null while the key is still there: see [falseMissing]. On
+ *    API 26-30 `android.security.KeyStore.contains` returns false when its call to the
+ *    keystore service fails, and `AndroidKeyStoreSpi.engineGetKey` then returns null.
+ *  - Get-or-create returns the key that a load reports, and generates one only when the
+ *    load reports none, as `CryptoManager.getOrCreateKeystoreKey` does.
+ *  - Generating under an alias that still holds a key puts a new key there, and the old
+ *    key is gone for good, so whatever it wrapped no longer opens. On API 26-30
+ *    `AndroidKeyStoreKeyGeneratorSpi.engineGenerateKey` deletes the alias, with
+ *    `Credentials.deleteAllTypesForAlias`, before it generates. On API 31+ keystore2
+ *    moves the alias to the new key and marks the old key unreferenced (`rebind_alias`
+ *    in its database.rs).
+ *
+ * Tests read [keysCreated] and [keyUnder] to see what was done to the keys.
+ */
 internal class TestCrypto : CryptoManager() {
     val pbkdf2Calls = AtomicInteger()
     val argon2idCalls = AtomicInteger()
-    val legacyKey: SecretKey = SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
-    val upgradedKey: SecretKey = SecretKeySpec(ByteArray(32) { (it + 64).toByte() }, "AES")
-    @Volatile var failUpgradedKey = false
-    @Volatile private var upgradedKeyMade = false
 
-    override fun getOrCreateLegacyKeystoreKey(): SecretKey = legacyKey
+    /** While set, [createUpgradedKeystoreKey] throws without loading or making a key. */
+    @Volatile var failUpgradedKey = false
+
+    private val keystoreLock = Any()
+    private val keys = HashMap<String, SecretKey>()
+    private val falselyMissing = HashSet<String>()
+    private val created = ArrayList<String>()
+
+    /** The alias of every Keystore key generated so far, in order. */
+    val keysCreated: List<String> get() = synchronized(keystoreLock) { created.toList() }
+
+    /** The key that [alias] holds, whatever a load would report; null when it holds none. */
+    fun keyUnder(alias: String): SecretKey? = synchronized(keystoreLock) { keys[alias] }
+
+    /** The key under [alias] is gone for good. */
+    fun loseAlias(alias: String) {
+        synchronized(keystoreLock) {
+            checkNotNull(keys.remove(alias)) { "No key under $alias to lose" }
+            falselyMissing -= alias
+        }
+    }
+
+    /** The next load of [alias] reports no key, once, although the key is still there. */
+    fun falseMissing(alias: String) {
+        synchronized(keystoreLock) {
+            check(alias in keys) { "No key under $alias to report as missing" }
+            falselyMissing += alias
+        }
+    }
+
+    override fun getOrCreateLegacyKeystoreKey(): SecretKey = getOrCreateKey(KEYSTORE_ALIAS_V1)
 
     override fun createUpgradedKeystoreKey(): SecretKey {
         if (failUpgradedKey) throw java.security.ProviderException("No upgraded key in this test")
-        upgradedKeyMade = true
-        return upgradedKey
+        return getOrCreateKey(KEYSTORE_ALIAS_V2)
     }
 
-    override fun loadKeystoreKey(alias: String): SecretKey? = when (alias) {
-        KEYSTORE_ALIAS_V2 -> upgradedKey.takeIf { upgradedKeyMade }
-        KEYSTORE_ALIAS_V1 -> legacyKey
-        else -> null
+    override fun loadKeystoreKey(alias: String): SecretKey? = synchronized(keystoreLock) { reportedKey(alias) }
+
+    private fun getOrCreateKey(alias: String): SecretKey =
+        synchronized(keystoreLock) { reportedKey(alias) ?: generateKey(alias) }
+
+    /** What the Keystore reports [alias] to hold. Uses up a queued false report. */
+    private fun reportedKey(alias: String): SecretKey? =
+        if (falselyMissing.remove(alias)) null else keys[alias]
+
+    /**
+     * Puts a new random key under [alias], in place of any key there. Random, as a real
+     * Keystore key is, so no other alias and no other [TestCrypto] ever holds the same key.
+     */
+    private fun generateKey(alias: String): SecretKey {
+        created += alias
+        val material = ByteArray(32)
+        SecureRandom().nextBytes(material)
+        return SecretKeySpec(material, "AES").also { keys[alias] = it }
     }
 
     override fun deriveKeyFromPassword(password: CharArray, salt: ByteArray): SecretKey {

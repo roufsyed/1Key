@@ -119,6 +119,20 @@ open class CryptoManager @Inject constructor() {
      * A key created under StrongBox=true is returned to callers without
      * regeneration even if the StrongBox path now misbehaves on this boot,
      * because re-generating the wrapping key would destroy the user's vault.
+     *
+     * Never for opening a stored key: this function is for code that means to
+     * create a key. Sign-up and the silent Keystore migration reach it through
+     * [getOrCreateLegacyKeystoreKey] and [createUpgradedKeystoreKey];
+     * [getOrCreateSecretKeyWrappingKey] is its only other caller. The early
+     * return does not make it safe for a key that must already exist. On API
+     * 26-30 `KeyStore.getKey` first asks the keystore service whether the alias
+     * exists, and returns null not only when it holds no key but also when that
+     * check fails. And generating under an alias that still holds a key destroys
+     * that key: on API 26-30 the generator deletes the alias before it
+     * generates, and on API 31+ keystore2 moves the alias to the new key and
+     * drops the old one. One temporary Keystore failure would then destroy the
+     * only key that opens the vault. Code that opens a stored key calls
+     * [loadKeystoreKey] and treats null as a failure.
      */
     private fun getOrCreateKeystoreKey(alias: String, unlockedDeviceRequired: Boolean): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -176,9 +190,10 @@ open class CryptoManager @Inject constructor() {
         return keyGenerator.generateKey()
     }
 
-    // Returns the legacy (v1) key, creating it if absent. Wraps new vaults on API < 28
-    // (or when the upgraded key cannot be made), and reads vaults still waiting for the
-    // one-time upgrade migration.
+    // Returns the legacy (v1) key, creating it if absent. For sign-up only: it wraps new
+    // vaults on API < 28 (or when the upgraded key cannot be made). A vault still
+    // waiting for the one-time upgrade migration is read with loadKeystoreKey, never
+    // with this: see "Never for opening a stored key" on getOrCreateKeystoreKey.
     // `open` so the sign-up tests can supply a software key: Robolectric has no
     // AndroidKeyStore.
     open fun getOrCreateLegacyKeystoreKey(): SecretKey =
@@ -251,7 +266,9 @@ open class CryptoManager @Inject constructor() {
     fun getOrCreateSecretKeyWrappingKey(): SecretKey =
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_SECRET_KEY_V1, unlockedDeviceRequired = true)
 
-    // Returns an existing Keystore key by alias, or null if it has not been created yet.
+    // Returns the Keystore key under [alias], or null when the Keystore reports none.
+    // Never creates a key. Null does not prove that the key is gone: on API 26-30
+    // KeyStore.getKey also returns null when the existence check it makes first fails.
     open fun loadKeystoreKey(alias: String): SecretKey? {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         return keyStore.getKey(alias, null) as? SecretKey

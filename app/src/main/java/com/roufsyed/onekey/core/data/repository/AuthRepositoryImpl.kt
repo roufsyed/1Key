@@ -954,6 +954,20 @@ class AuthRepositoryImpl @Inject constructor(
 
     // ── Wrapped key loading ───────────────────────────────────────────────────
 
+    /**
+     * Opens the stored vault key with the Keystore key that wrapped it. Every unlock
+     * goes through here: password, PIN and biometric.
+     *
+     * It only loads that Keystore key and never creates one. Making a key under an
+     * alias that already holds one destroys the old key, and on API 26-30 the Keystore
+     * can report a key as missing while it is still there (see
+     * [CryptoManager.loadKeystoreKey]). So an unlock that made the key it could not
+     * load could destroy the only key that opens the vault. When the load finds no
+     * key, this throws and the unlock fails; each unlock calls it before its first
+     * save, so nothing has been created, saved or deleted. Only sign-up
+     * ([newWrappedVaultKey]) and the Keystore upgrade ([migrateKeystoreKey]) create
+     * the Keystore keys that wrap the vault key.
+     */
     private fun unwrapStoredKey(): javax.crypto.SecretKey {
         val keystoreUpgraded = authPrefs.getBoolean(SP_KEYSTORE_UPGRADED, false)
         return if (keystoreUpgraded) {
@@ -969,7 +983,8 @@ class AuthRepositoryImpl @Inject constructor(
                 ?: error("Vault key not found")
             val iv   = authPrefs.getString(SP_WRAPPED_KEY_IV, null)?.decodeBase64()
                 ?: error("Vault key IV not found")
-            val v1Key = crypto.getOrCreateLegacyKeystoreKey()
+            val v1Key = crypto.loadKeystoreKey(KEYSTORE_ALIAS_V1)
+                ?: error("Keystore key not found - vault may need repair")
             crypto.unwrapKey(EncryptedData(ct, iv), v1Key)
         }
     }
