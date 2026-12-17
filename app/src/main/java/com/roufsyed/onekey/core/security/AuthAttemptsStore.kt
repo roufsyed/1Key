@@ -20,8 +20,9 @@ import javax.inject.Singleton
  * counter. A single shared counter would let three biometric-enable failures
  * lock out a user from rotating their Secret Key, and vice versa - the
  * UX cost (forcing a full vault re-unlock to clear an unrelated lockout)
- * outweighs the small extra state. The KdfMigrator runs its own counter
- * inside its mutex and is not represented here.
+ * outweighs the small extra state. KdfMigrator keeps no counter: a change
+ * of encryption strength counts its wrong passwords on the biometric-enable
+ * counter (SettingsViewModel.applyKdfMigration).
  *
  * Backed by AtomicInteger so the counter stays correct if a future caller invokes
  * from a non-Main dispatcher - the read-modify-write of `++` on a plain Int would

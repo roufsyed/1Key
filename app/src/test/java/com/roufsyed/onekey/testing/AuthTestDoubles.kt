@@ -19,7 +19,10 @@ import java.security.KeyStoreException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
@@ -28,9 +31,86 @@ import javax.crypto.spec.SecretKeySpec
  * file so those tests can share them. Robolectric has no AndroidKeyStore, and
  * Argon2id needs a native library the host JVM lacks, so these stand in for the
  * Keystore keys, the Secret Key wrap and Argon2id. The file also holds a fixed
- * device capacity, a sync engine that never syncs, and SharedPreferences whose
- * writes to disk can be made to fail.
+ * device capacity, a sync engine that never syncs, SharedPreferences whose
+ * writes to disk can be made to fail, and a gate that holds a caller part-way
+ * through a double.
  */
+
+/**
+ * How long a wait at a [Gate] may last before it fails the test. Twice the 30 seconds that
+ * the tests which use a gate give a call to finish: when such a call waits for a caller that
+ * a gate holds, the call's own guard fires first and the failure names that call.
+ */
+private const val GATE_DEADLOCK_GUARD_SECONDS = 60L
+
+/**
+ * A place inside a test double where a test can hold a caller, to act while that caller
+ * is part-way through its work.
+ *
+ * [holdNext] arms the gate: the next caller to reach it waits there, on its own thread,
+ * until the test calls [release]. Every other caller passes straight through, so a gate
+ * that was armed once never holds a second caller. [awaitHeld] returns once the caller
+ * waits at the gate, so a test never sleeps to give it time to get there.
+ *
+ * Each wait fails with an AssertionError after [GATE_DEADLOCK_GUARD_SECONDS], so a test
+ * that goes wrong fails and cannot hang the suite. That bound is a deadlock guard only:
+ * no test may rely on the time passing.
+ *
+ * @param place where the gate stands, for the failure texts.
+ */
+internal class Gate(private val place: String) {
+
+    private class Hold {
+        val reached = CountDownLatch(1)
+        val released = CountDownLatch(1)
+    }
+
+    /** The hold that the next caller takes; null while callers pass straight through. */
+    private val armed = AtomicReference<Hold?>()
+
+    /** The hold that [holdNext] made last: the one [awaitHeld] and [release] act on. */
+    @Volatile private var latest: Hold? = null
+
+    /**
+     * Arms the gate: the next caller to reach it is held until [release]. A caller that
+     * an earlier [holdNext] asked for must have been released first.
+     */
+    fun holdNext() {
+        val previous = latest
+        check(previous == null || previous.released.count == 0L) {
+            "The gate in $place still holds or waits for a caller"
+        }
+        val hold = Hold()
+        latest = hold
+        armed.set(hold)
+    }
+
+    /** Returns once the caller that [holdNext] asked for waits at the gate. */
+    fun awaitHeld() {
+        if (!latestHold().reached.await(GATE_DEADLOCK_GUARD_SECONDS, TimeUnit.SECONDS)) {
+            throw AssertionError("No caller reached the gate in $place")
+        }
+    }
+
+    /**
+     * Lets the held caller go on. When no caller has reached the gate yet, the one that
+     * [holdNext] asked for will pass straight through.
+     */
+    fun release() {
+        latestHold().released.countDown()
+    }
+
+    /** Called by the double at the place where the gate stands. */
+    fun pass() {
+        val hold = armed.getAndSet(null) ?: return
+        hold.reached.countDown()
+        if (!hold.released.await(GATE_DEADLOCK_GUARD_SECONDS, TimeUnit.SECONDS)) {
+            throw AssertionError("The caller held at the gate in $place was never released")
+        }
+    }
+
+    private fun latestHold(): Hold = checkNotNull(latest) { "holdNext() was not called for the gate in $place" }
+}
 
 /**
  * Counts PBKDF2 and Argon2id calls, and stands in for Argon2id and for the Android
@@ -44,7 +124,10 @@ import javax.crypto.spec.SecretKeySpec
  *    API 26-30 `android.security.KeyStore.contains` returns false when its call to the
  *    keystore service fails, and `AndroidKeyStoreSpi.engineGetKey` then returns null.
  *  - Get-or-create returns the key that a load reports, and generates one only when the
- *    load reports none, as `CryptoManager.getOrCreateKeystoreKey` does.
+ *    load reports none, as `CryptoManager.getOrCreateKeystoreKey` does. As there, the
+ *    check and the generate are two steps that nothing joins into one: two callers can
+ *    both find the alias empty and both generate. [keyGenerationGate] stands between
+ *    the two steps.
  *  - Generating under an alias that still holds a key puts a new key there, and the old
  *    key is gone for good, so whatever it wrapped no longer opens. On API 26-30
  *    `AndroidKeyStoreKeyGeneratorSpi.engineGenerateKey` deletes the alias, with
@@ -57,6 +140,29 @@ import javax.crypto.spec.SecretKeySpec
 internal class TestCrypto : CryptoManager() {
     val pbkdf2Calls = AtomicInteger()
     val argon2idCalls = AtomicInteger()
+
+    /**
+     * Holds a caller inside a key derivation. Every PBKDF2 and Argon2id call passes this
+     * gate after it was counted in [pbkdf2Calls] or [argon2idCalls] and before it makes
+     * its key. So a test that arms it finds the caller where the real derivation spends
+     * its time: after the reads that led to the derivation, and before any save that
+     * follows it.
+     */
+    val derivationGate = Gate("a key derivation")
+
+    /**
+     * Stands between the two steps of get-or-create: a caller that found no key under its
+     * alias passes this gate before it generates one. A test that arms it can let a
+     * second caller find the same alias still empty.
+     */
+    val keyGenerationGate = Gate("get-or-create, between its check and its generate")
+
+    /**
+     * Runs on the caller's thread each time get-or-create generates a Keystore key, once that
+     * key is in place, with the alias it is under. With it a test can check what holds at
+     * that moment, such as whether a lock is held.
+     */
+    @Volatile var onKeyGenerated: ((alias: String) -> Unit)? = null
 
     /** While set, [createUpgradedKeystoreKey] throws without loading or making a key. */
     @Volatile var failUpgradedKey = false
@@ -97,8 +203,21 @@ internal class TestCrypto : CryptoManager() {
 
     override fun loadKeystoreKey(alias: String): SecretKey? = synchronized(keystoreLock) { reportedKey(alias) }
 
-    private fun getOrCreateKey(alias: String): SecretKey =
-        synchronized(keystoreLock) { reportedKey(alias) ?: generateKey(alias) }
+    /**
+     * Returns the key that a load of [alias] reports, and generates one when the load
+     * reports none. The check and the generate are two separate steps, as they are in
+     * `CryptoManager.getOrCreateKeystoreKey`: a second caller can find the alias empty
+     * between the two, and the key that is generated last then takes the place of the
+     * other. Only a lock that the callers share prevents that. [keyGenerationGate]
+     * stands between the two steps.
+     */
+    private fun getOrCreateKey(alias: String): SecretKey {
+        synchronized(keystoreLock) { reportedKey(alias) }?.let { return it }
+        keyGenerationGate.pass()
+        val key = synchronized(keystoreLock) { generateKey(alias) }
+        onKeyGenerated?.invoke(alias)
+        return key
+    }
 
     /** What the Keystore reports [alias] to hold. Uses up a queued false report. */
     private fun reportedKey(alias: String): SecretKey? =
@@ -117,6 +236,7 @@ internal class TestCrypto : CryptoManager() {
 
     override fun deriveKeyFromPassword(password: CharArray, salt: ByteArray): SecretKey {
         pbkdf2Calls.incrementAndGet()
+        derivationGate.pass()
         return super.deriveKeyFromPassword(password, salt)
     }
 
@@ -135,6 +255,7 @@ internal class TestCrypto : CryptoManager() {
 
     private fun fastKey(password: CharArray, salt: ByteArray, secretKey: ByteArray?): SecretKey {
         argon2idCalls.incrementAndGet()
+        derivationGate.pass()
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(String(password).toByteArray())
         digest.update(salt)
@@ -161,14 +282,34 @@ internal class InMemorySkWrapper(
 
     val keystoreCalls: MutableList<KeystoreCall> = CopyOnWriteArrayList()
     val unwrapped: MutableList<ByteArray> = CopyOnWriteArrayList()
+
+    /**
+     * Runs on the caller's thread each time [unwrap] hands out a copy of the Secret Key,
+     * once that copy is in [unwrapped]. With it a test acts at one exact read of the Secret
+     * Key, part-way through the code that reads it.
+     */
+    @Volatile var onUnwrap: (() -> Unit)? = null
+
+    /**
+     * Runs on the caller's thread at each wrap, and at each delete and sweep before it is
+     * tried, with the name of the call. A wrap stands in for the Keystore key that the real
+     * wrapper creates for the Secret Key. With it a test can check what holds at that moment,
+     * such as whether a lock is held.
+     */
+    @Volatile var onKeystoreWork: ((call: String) -> Unit)? = null
+
     private var held: ByteArray? = null
 
     override fun wrap(skRaw: ByteArray, targetVersion: Int): String {
+        onKeystoreWork?.invoke("wrap($targetVersion)")
         held = skRaw.copyOf()
         return "in-memory-v$targetVersion"
     }
 
-    override fun unwrap(): ByteArray? = held?.copyOf()?.also { unwrapped += it }
+    override fun unwrap(): ByteArray? = held?.copyOf()?.also {
+        unwrapped += it
+        onUnwrap?.invoke()
+    }
 
     override fun deleteAliasVersion(version: Int) =
         record("deleteAliasVersion($version)") { super.deleteAliasVersion(version) }
@@ -179,6 +320,7 @@ internal class InMemorySkWrapper(
         record("sweepOrphanAliases($keepVersions)") { super.sweepOrphanAliases(keepVersions) }
 
     private fun record(call: String, delete: () -> Unit) {
+        onKeystoreWork?.invoke(call)
         val whileLatched = guard.latched
         try {
             delete()
@@ -223,8 +365,8 @@ internal object NoSync : SyncEngine {
  * writing. Getters throw ClassCastException for a value of another type.
  *
  * Tests queue failures with [failNextCommit] and [throwOnNextCommit], read the disk
- * with [onDisk], count the saves with [commitCount], and start a new process with
- * [restart].
+ * with [onDisk], count the saves with [commitCount] and the reads with [readCount], and
+ * start a new process with [restart].
  *
  * Unlike SharedPreferencesImpl, listeners run on the thread that commits
  * (SharedPreferencesImpl posts them to the main thread when commit() runs on another
@@ -247,6 +389,7 @@ internal class SimulatedDiskPrefs : SharedPreferences {
     private var memoryGeneration = 0L
     private var diskGeneration = 0L
     private var commits = 0
+    private var reads = 0
     private val failures = ArrayDeque<Failure>()
     private val listeners = LinkedHashSet<SharedPreferences.OnSharedPreferenceChangeListener>()
 
@@ -255,6 +398,12 @@ internal class SimulatedDiskPrefs : SharedPreferences {
      * of an editor, whether or not it changed anything or reached the disk.
      */
     val commitCount: Int get() = synchronized(lock) { commits }
+
+    /**
+     * How many reads were made since this object was created: every call of a getter, of
+     * contains() and of getAll(). [onDisk] is not one of them.
+     */
+    val readCount: Int get() = synchronized(lock) { reads }
 
     /** The next commit that has something to write changes memory only and returns false. */
     fun failNextCommit() = synchronized(lock) { failures.addLast(Failure.ReturnFalse) }
@@ -273,28 +422,34 @@ internal class SimulatedDiskPrefs : SharedPreferences {
         failures.clear()
     }
 
-    override fun getAll(): Map<String, *> = synchronized(lock) { HashMap(memory) }
+    override fun getAll(): Map<String, *> = read { HashMap(memory) }
 
     override fun getString(key: String, defValue: String?): String? =
-        synchronized(lock) { memory[key] as String? ?: defValue }
+        read { memory[key] as String? ?: defValue }
 
     @Suppress("UNCHECKED_CAST")
     override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? =
-        synchronized(lock) { memory[key] as MutableSet<String>? ?: defValues }
+        read { memory[key] as MutableSet<String>? ?: defValues }
 
     override fun getInt(key: String, defValue: Int): Int =
-        synchronized(lock) { memory[key] as Int? ?: defValue }
+        read { memory[key] as Int? ?: defValue }
 
     override fun getLong(key: String, defValue: Long): Long =
-        synchronized(lock) { memory[key] as Long? ?: defValue }
+        read { memory[key] as Long? ?: defValue }
 
     override fun getFloat(key: String, defValue: Float): Float =
-        synchronized(lock) { memory[key] as Float? ?: defValue }
+        read { memory[key] as Float? ?: defValue }
 
     override fun getBoolean(key: String, defValue: Boolean): Boolean =
-        synchronized(lock) { memory[key] as Boolean? ?: defValue }
+        read { memory[key] as Boolean? ?: defValue }
 
-    override fun contains(key: String): Boolean = synchronized(lock) { memory.containsKey(key) }
+    override fun contains(key: String): Boolean = read { memory.containsKey(key) }
+
+    /** Counts one read in [readCount], then reads memory under the lock. */
+    private inline fun <T> read(value: () -> T): T = synchronized(lock) {
+        reads++
+        value()
+    }
 
     override fun edit(): SharedPreferences.Editor = Editor()
 

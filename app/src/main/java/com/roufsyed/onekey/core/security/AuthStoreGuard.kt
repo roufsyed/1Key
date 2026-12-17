@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.roufsyed.onekey.core.domain.model.AuthFailure
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
@@ -133,17 +134,52 @@ class AuthChanges {
  *     back threw or the keys read back differ;
  *  5. rethrows a [CancellationException] only after all of that.
  *
- * Saves through the guard run one at a time, under a lock inside the guard, so no other
- * save can start between a failed save and its undo and write the failed change to disk.
+ * Saves through the guard run one at a time, under a JVM monitor inside the guard, so no
+ * other save can start between a failed save and its undo and write the failed change to
+ * disk. That monitor covers one save. A change of auth state that takes several steps
+ * holds [mutex] for all of them.
  */
 @Singleton
 class AuthStoreGuard @Inject constructor(
     @Named("auth") private val authPrefs: SharedPreferences,
 ) {
-    private val lock = Any()
+    /** The JVM monitor of [commit] and [commitDataStoreEraCopy]: one save at a time. */
+    private val saveMonitor = Any()
 
     @Volatile private var isLatched = false
     @Volatile private var isFailedClosed = false
+
+    /**
+     * The one lock for auth state: what the auth store holds, and the Keystore keys that
+     * it refers to. A sign-up, an unlock, or a change of password, encryption strength or
+     * Secret Key is not one step: it reads the store, derives keys, may create or delete
+     * a Keystore key, and saves, sometimes more than once. Whoever holds this lock does
+     * all of that with no step of another holder in between. So no other holder can
+     * change what it read before it saves. And no two holders can both find a Keystore
+     * alias empty and both generate a key under it, where the second key would destroy
+     * the first.
+     *
+     * Who takes it: the public entry points of AuthRepositoryImpl that change auth state,
+     * read it to decide something, or create or delete a Keystore key, and
+     * [KdfMigrator.migrateTo], [KdfMigrator.runSecretKeyTransition] and
+     * [KdfMigrator.resumeIfPending]. Each takes it once, with `withLock`, around all the
+     * reads, key work and saves of that call. `withLock` gives it back however the call
+     * ends, and a caller that is cancelled while it waits for the lock never runs under
+     * it.
+     *
+     * It is not reentrant: a holder that takes it again waits for itself and never
+     * finishes. So no private helper takes it, and nothing that runs while it is held
+     * calls one of those entry points.
+     *
+     * It is not the monitor inside [commit] and [commitDataStoreEraCopy]. That monitor
+     * lets one save run at a time, so that a failed save is undone before another save
+     * starts. It blocks a thread only for that one save, and every save takes it, from a
+     * holder of this lock or not. This lock spans all the steps of a change, including
+     * any point where the call suspends, and a caller that waits for it suspends and
+     * blocks no thread. A holder saves through [commit], which takes the monitor inside
+     * this lock; nothing takes the two the other way round.
+     */
+    val mutex: Mutex = Mutex()
 
     /**
      * True once a save has failed in this process. Until 1Key restarts, the guard
@@ -173,7 +209,7 @@ class AuthStoreGuard @Inject constructor(
      * @throws CancellationException when the commit threw it, after the undo; or when a
      *   read threw it, with nothing written.
      */
-    fun commit(changes: AuthChanges): Boolean = synchronized(lock) {
+    fun commit(changes: AuthChanges): Boolean = synchronized(saveMonitor) {
         requireWritable()
         val before = try {
             snapshot(changes)
@@ -206,7 +242,7 @@ class AuthStoreGuard @Inject constructor(
      * @return the result of commit(): true when the copy reached storage.
      * @throws AuthFailure.AuthStateReadOnly when the guard is latched; nothing was written.
      */
-    fun commitDataStoreEraCopy(changes: AuthChanges): Boolean = synchronized(lock) {
+    fun commitDataStoreEraCopy(changes: AuthChanges): Boolean = synchronized(saveMonitor) {
         requireWritable()
         val saved = changes.applyTo(authPrefs.edit()).commit()
         if (!saved) Log.w(TAG, "DataStore-era copy did not reach storage; kept in memory")

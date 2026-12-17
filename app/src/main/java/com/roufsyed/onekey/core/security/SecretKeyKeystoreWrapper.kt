@@ -86,7 +86,7 @@ internal const val KEYSTORE_ALIAS_SECRET_KEY_V1 = "1key_secret_key_v1"
  *
  * The wrapper exposes BOTH staging slots (active and pending) so the SK
  * use cases - which run inside [KdfMigrator.runSecretKeyTransition] under
- * the shared mutex - can stage a fresh blob in Phase 1, verify it
+ * [AuthStoreGuard.mutex] - can stage a fresh blob in Phase 1, verify it
  * round-trips through SharedPreferences, then atomically copy it into
  * the active slot in Phase 2. The shape mirrors the verifier two-phase
  * pattern in [KdfMigrator] and makes the failure-recovery contract

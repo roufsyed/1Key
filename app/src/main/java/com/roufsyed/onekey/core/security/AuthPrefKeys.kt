@@ -74,11 +74,11 @@ internal const val SP_KDF_PENDING_DIGEST     = "kdf_pending_digest"
 // The Secret Key (SK) transitions (Enable / Disable / Rotate) reuse the same
 // two-phase commit pattern as KDF preset migration but with a disjoint set of
 // pending keys. Sharing keys would let a concurrent KDF migration and SK
-// transition stomp on each other's staging state - the mutex serialises them,
-// but the SP entries are also independent so neither change can overwrite
-// what the other staged. Recovery rolls both back together: it removes every
-// pending key of both sets, the ones listed in `PENDING_AUTH_KEYS`, in one
-// save.
+// transition stomp on each other's staging state - the auth lock
+// (AuthStoreGuard.mutex) serialises them, but the SP entries are also
+// independent so neither change can overwrite what the other staged. Recovery
+// rolls both back together: it removes every pending key of both sets, the
+// ones listed in `PENDING_AUTH_KEYS`, in one save.
 //
 // `_transition_type` is an Int code (0=Enable, 1=Disable, 2=Rotate). Only
 // the recovery path (`resumePendingInternal`) uses it, to log which

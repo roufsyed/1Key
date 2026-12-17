@@ -173,7 +173,9 @@ interface AuthRepository {
      *
      * Suspending because it awaits the one-time DataStore -> SharedPreferences
      * migration on first call, mirroring the rest of this repository's
-     * read-after-init contract.
+     * read-after-init contract. It also waits while another call is changing
+     * auth state, a strength change for one, so that it never returns a mix
+     * of the old and the new parameters.
      */
     suspend fun activeKdfParams(): KdfParams
 
@@ -181,7 +183,9 @@ interface AuthRepository {
      * Returns `true` when the Secret Key feature is currently enabled on
      * this install (SP_SECRET_KEY_ENABLED=true and a wrapped blob is
      * present). Suspending so the call awaits the same one-time migration
-     * gate as the rest of this repo's read APIs.
+     * gate as the rest of this repo's read APIs. It also waits while another
+     * call is changing auth state, so that it reports what a finished change
+     * left.
      *
      * Used by the manual encrypted-export path to decide whether to write
      * a V5 envelope with FLAGS bit 0 set. The actual SK bytes come from

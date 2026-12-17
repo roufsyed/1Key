@@ -7,7 +7,6 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
@@ -231,6 +230,18 @@ sealed class SecretKeyTransition {
  * columns - all the same two-phase pattern, just on a wider blob. The
  * pattern in this file would generalise to that without modification; we
  * just don't have to do it here.
+ *
+ * # Locking
+ *
+ * [migrateTo], [runSecretKeyTransition] and [resumeIfPending] each take
+ * [AuthStoreGuard.mutex], the one lock for auth state, and hold it for all
+ * of their work. This class has no lock of its own. So a strength change, a
+ * Secret Key transition and recovery never overlap, with each other or with
+ * anything else that holds that lock, and whichever runs second reads the
+ * state the first one saved: recovery at start-up and a change the user
+ * starts cannot race. The lock is not reentrant, so the private helpers
+ * here never take it, and nothing that runs under it calls back into one
+ * of the three.
  */
 @Singleton
 open class KdfMigrator @Inject constructor(
@@ -238,25 +249,18 @@ open class KdfMigrator @Inject constructor(
     private val crypto: CryptoManager,
     private val deviceCapacityDetector: DeviceCapacityDetector,
     // Secret Key wrapper is injected so [runSecretKeyTransition] can wrap and
-    // stage the new SK under the SAME mutex that guards KDF preset migration.
+    // stage the new SK under the same lock, [AuthStoreGuard.mutex], that a
+    // KDF preset migration holds.
     // The wrapper's `wrap()` deletes the prior Keystore alias before creating
     // the new one, matching the "drop old SK on rotate" property locked by
     // the design.
     private val secretKeyKeystoreWrapper: SecretKeyKeystoreWrapper,
     // Every save goes through the guard, which undoes a failed save in memory
     // and latches. While it is latched, changes are refused before they start,
-    // and the wrapper deletes no Keystore alias.
+    // and the wrapper deletes no Keystore alias. The guard also holds the lock
+    // that the three entry points take (see "Locking" above).
     private val guard: AuthStoreGuard,
 ) {
-
-    /**
-     * Serialises concurrent migrations and concurrent recovery calls. A
-     * second `migrateTo` call queued behind a first one re-reads `authPrefs`
-     * so it sees the updated active config (and validates against the new
-     * baseline). Recovery on `init` and a user-driven migration cannot race
-     * because both take the mutex.
-     */
-    private val mutex = Mutex()
 
     /**
      * Re-derives the master-password verifier under [newParams] (which may
@@ -297,14 +301,16 @@ open class KdfMigrator @Inject constructor(
      *         the guard is latched the change is refused before any work.
      *
      * Threading: the Argon2id derivation runs on [Dispatchers.Default]. The
-     * SharedPreferences writes use the platform's built-in I/O.
+     * SharedPreferences writes use the platform's built-in I/O. The whole
+     * change runs under [AuthStoreGuard.mutex], which the caller must not
+     * hold.
      */
     suspend fun migrateTo(
         newParams: KdfParams,
         newPreset: KdfPreset,
         masterPassword: CharArray,
     ): AppResult<Unit> = withContext(Dispatchers.Default) {
-        mutex.withLock {
+        guard.mutex.withLock {
             try {
                 // A latched guard refuses every save, so refuse the change
                 // before any recovery or derivation work.
@@ -499,14 +505,15 @@ open class KdfMigrator @Inject constructor(
     }
 
     /**
-     * Runs an enable / disable / rotate of the Secret Key feature under the
-     * SAME mutex that serialises KDF preset migrations (challenger Issue 10).
+     * Runs an enable / disable / rotate of the Secret Key feature under
+     * [AuthStoreGuard.mutex], the same lock that serialises KDF preset
+     * migrations (challenger Issue 10). The caller must not hold that lock.
      *
-     * Mutex sharing matters because both transitions write to
+     * Sharing the lock matters because both transitions write to
      * SP_PASSWORD_VERIFIER. A naive parallel call could let one commit win
      * the SP rename while the other had a stale view of the active SK
      * setting, producing a verifier the user could not unlock with. Holding
-     * the same mutex guarantees that whichever transition runs second sees
+     * the same lock guarantees that whichever transition runs second sees
      * the first's Phase-2 commit.
      *
      * Two-phase commit pattern mirrors [migrateTo]:
@@ -544,7 +551,7 @@ open class KdfMigrator @Inject constructor(
         masterPassword: CharArray,
         transition: SecretKeyTransition,
     ): AppResult<Unit> = withContext(Dispatchers.Default) {
-        mutex.withLock {
+        guard.mutex.withLock {
             try {
                 // A latched guard refuses every save, so refuse the change
                 // before any recovery or derivation work.
@@ -797,7 +804,9 @@ open class KdfMigrator @Inject constructor(
      * Recovery entry point invoked from `AuthRepositoryImpl.init` (alongside
      * the existing legacy-DataStore migration). If a half-committed
      * migration is on disk, this clears the pending state and leaves the
-     * active config untouched.
+     * active config untouched. It runs under [AuthStoreGuard.mutex], so it
+     * waits while another holder of that lock is at work, and the caller
+     * must not hold that lock.
      *
      * Always safe to call: when no pending key is present, nothing is
      * saved. When any is present, the pending state is unconditionally
@@ -812,12 +821,13 @@ open class KdfMigrator @Inject constructor(
      *   was already latched, or could not read a value. The pending state
      *   then stays for the next start.
      */
-    suspend fun resumeIfPending(): Boolean = mutex.withLock {
+    suspend fun resumeIfPending(): Boolean = guard.mutex.withLock {
         resumePendingInternal()
     }
 
     /**
-     * Internal recovery helper, callable inside the mutex without re-acquiring.
+     * Internal recovery helper. It does not take [AuthStoreGuard.mutex]: the
+     * three entry points call it while they hold that lock.
      *
      * Rolls back whatever an interrupted strength change or Secret Key
      * transition left staged. When any key of [PENDING_AUTH_KEYS] is

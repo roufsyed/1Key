@@ -4,7 +4,14 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import com.roufsyed.onekey.core.domain.model.AppResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +24,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Behavioural locks for [KdfMigrator]'s structural surfaces that can be
@@ -45,6 +53,9 @@ import org.robolectric.annotation.Config
  *  - [KdfMigrator.presetToKdfVersionInt] is a stable lookup table - the
  *    integer codes 30..34 are persisted in `SP_KDF_VERSION` on disk, so a
  *    silent reshuffle would brick every existing install.
+ *  - Every entry point runs under [AuthStoreGuard.mutex], and the migrator
+ *    has no lock of its own. KdfMigratorLockTest covers two entry points
+ *    that run at the same time.
  *
  * `application = Application::class` follows the other Robolectric tests
  * in the suite - bypasses HiltAndroidApp's eager EncryptedSharedPreferences
@@ -748,41 +759,74 @@ class KdfMigratorTest {
         )
     }
 
-    // ── Mutex sharing between migrateTo and runSecretKeyTransition ─────────
+    // ── The guard's Mutex is the migrator's only lock ──────────────────────
 
-    @Test fun migrateTo_and_runSecretKeyTransition_share_a_single_mutex() {
-        // Challenger Issue 10: the two transition entry points MUST hold the
-        // same lock so concurrent calls serialise (otherwise a parallel KDF
-        // preset migration and SK transition could produce a verifier that
-        // does not match either of their intended states).
-        //
-        // Direct test of the shared-mutex property via reflection. The
-        // alternative (race-detection via Dispatchers.Default) requires
-        // Argon2id, which is host-JVM unavailable - a static reflective
-        // assertion is more robust here.
-        val mutexField = KdfMigrator::class.java.getDeclaredField("mutex")
-        mutexField.isAccessible = true
-        val migrator = KdfMigrator(authPrefs, crypto, detector, secretKeyWrapper, guard)
-        val mutexInstance = mutexField.get(migrator)
-        assertNotNull(
-            "KdfMigrator must hold a non-null mutex field",
-            mutexInstance,
-        )
-        // The mutex is declared exactly ONCE on the migrator (line 284 of
-        // KdfMigrator.kt). Both migrateTo and runSecretKeyTransition close
-        // over `mutex.withLock` - the same identity-checked reference here.
-        // A future refactor that introduces a second mutex for SK
-        // transitions would break the serialisation guarantee; this test
-        // pins the single-mutex invariant by counting Mutex-typed fields.
-        val mutexFields = KdfMigrator::class.java.declaredFields.filter {
-            it.type.name == "kotlinx.coroutines.sync.Mutex" ||
-                it.type.name == "kotlinx.coroutines.sync.MutexImpl"
+    @Test fun sharedLock_isUsed() = runBlocking {
+        // The migrator takes AuthStoreGuard.mutex, the one lock for auth state,
+        // and has no Mutex of its own. A lock of its own would keep its entry
+        // points apart from each other only: every other holder of the guard's
+        // Mutex could still run in the middle of a migration.
+        val ownLocks = KdfMigrator::class.java.declaredFields
+            .filter { Mutex::class.java.isAssignableFrom(it.type) }
+            .map { it.name }
+        assertEquals("KdfMigrator must have no Mutex of its own", emptyList<String>(), ownLocks)
+
+        // Each entry point starts by rolling back what an interrupted change
+        // left staged, and that step always ends with a sweep of the Secret Key
+        // aliases. So a sweep shows that an entry point has started, and
+        // whether the guard's Mutex is held while it works.
+        val mutexHeldAtEachSweep = CopyOnWriteArrayList<Boolean>()
+        val wrapper = object : SecretKeyKeystoreWrapper(authPrefs, guard) {
+            override fun sweepOrphanAliases(keepVersions: Set<Int>) {
+                mutexHeldAtEachSweep += guard.mutex.isLocked
+            }
         }
-        assertEquals(
-            "KdfMigrator must have exactly one Mutex field (shared by migrateTo and runSecretKeyTransition)",
-            1,
-            mutexFields.size,
+        val migrator = KdfMigrator(authPrefs, crypto, detector, wrapper, guard)
+        // No vault is set up, so each change stops at its password check, after
+        // the rollback step and before any Argon2id work.
+        val entryPoints = listOf<Pair<String, suspend () -> Unit>>(
+            "migrateTo" to {
+                migrator.migrateTo(KdfPreset.HARDENED.toKdfParams(), KdfPreset.HARDENED, "x".toCharArray())
+            },
+            "runSecretKeyTransition" to {
+                migrator.runSecretKeyTransition("x".toCharArray(), SecretKeyTransition.Enable(ByteArray(16)))
+            },
+            "resumeIfPending" to { migrator.resumeIfPending() },
         )
+        val scope = CoroutineScope(Dispatchers.Default)
+        try {
+            for ((name, call) in entryPoints) {
+                mutexHeldAtEachSweep.clear()
+                // This test holds the guard's Mutex, as another entry point would.
+                // Started undispatched, the call runs on this thread until it
+                // first suspends. An entry point that takes the guard's Mutex
+                // suspends there, before any of its work. Nothing else in an
+                // entry point suspends, so one that took any other lock would
+                // have run to its end by the time async returns.
+                guard.mutex.lock()
+                val running = try {
+                    scope.async(start = CoroutineStart.UNDISPATCHED) { call() }.also {
+                        assertFalse("$name must wait for the guard's Mutex", it.isCompleted)
+                        assertEquals(
+                            "$name must not start before it has the guard's Mutex",
+                            emptyList<Boolean>(),
+                            mutexHeldAtEachSweep,
+                        )
+                    }
+                } finally {
+                    guard.mutex.unlock()
+                }
+                withTimeout(DEADLOCK_GUARD_MS) { running.await() }
+                assertEquals(
+                    "$name must hold the guard's Mutex while it works",
+                    listOf(true),
+                    mutexHeldAtEachSweep,
+                )
+                assertFalse("$name must give the guard's Mutex back", guard.mutex.isLocked)
+            }
+        } finally {
+            scope.cancel()
+        }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────
@@ -839,6 +883,9 @@ class KdfMigratorTest {
     // The whole point of the migrator's design is that these strings are
     // append-only and changes to either side trigger a regression here.
     private companion object {
+        /** Only so that a deadlock fails the test and cannot hang the suite. */
+        private const val DEADLOCK_GUARD_MS = 30_000L
+
         private const val SP_PASSWORD_VERIFIER = "password_verifier"
         private const val SP_KDF_VERSION       = "kdf_version"
         private const val SP_KDF_PENDING_VERSION    = "kdf_pending_version"
