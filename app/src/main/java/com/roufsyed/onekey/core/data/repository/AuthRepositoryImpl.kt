@@ -437,7 +437,7 @@ class AuthRepositoryImpl @Inject constructor(
             keyHolder.setKey(vaultKey)
             // Install the SK into the in-memory holder so subsequent reads
             // (Emergency Kit PDF render, V5 backup writes) can call
-            // `holder.withBytes { sk -> ... }` for the duration of this
+            // `holder.withBytesOrNull { sk -> ... }` for the duration of this
             // unlocked session. The holder copies its input, so the caller's
             // array is independent.
             secretKeyHolder.setBytes(secretKey)

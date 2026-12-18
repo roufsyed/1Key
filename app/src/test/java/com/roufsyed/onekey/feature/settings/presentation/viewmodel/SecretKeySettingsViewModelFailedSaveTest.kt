@@ -34,6 +34,8 @@ import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyRotateUseCase
 import com.roufsyed.onekey.feature.secretkey.pdf.EmergencyKitPdfGenerator
 import com.roufsyed.onekey.feature.secretkey.pdf.Page1Layout
 import com.roufsyed.onekey.feature.secretkey.pdf.Page2Layout
+import com.roufsyed.onekey.feature.secretkey.scan.bytesToCanonicalSk
+import com.roufsyed.onekey.feature.secretkey.scan.formatCanonicalSkForPrint
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.NoSync
@@ -74,6 +76,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * What [SecretKeySettingsViewModel] does when a save of Secret Key metadata fails or is
@@ -81,6 +84,16 @@ import java.util.concurrent.Executors
  * kit file written), so it does not stop the flow: the guard undoes a failed save in
  * memory and latches, and the view model logs it and carries on, showing what the save
  * meant to write rather than the old values.
+ *
+ * The Emergency Kit tests further down pin the state that the view model gives the
+ * kit's save prompt, and what a save does, with and without a Secret Key in memory (edge
+ * case 56 of the password-locked key plan). The state is Loading only until the prompt
+ * first reads the holder. A read that finds no Secret Key, or that throws, gives
+ * NotLoaded with the text for a Secret Key that is not loaded, never Loading and never a
+ * Secret Key read earlier, and a later read that finds the Secret Key gives it again.
+ * Turning Secret Key off drops it from the state, and the state's own text never shows
+ * it. A save with no Secret Key writes nothing and reports that text. How the screen
+ * shows each state is not tested here.
  *
  * Runs the real view model, use cases, migrator and [AuthRepositoryImpl] on
  * [SimulatedDiskPrefs]. [TestCrypto] stands in for Argon2id and [InMemorySkWrapper] for
@@ -208,6 +221,144 @@ class SecretKeySettingsViewModelFailedSaveTest {
         assertMetadataNotSavedWasLogged()
     }
 
+    // -- Emergency Kit preview and save, with and without the Secret Key --------
+
+    @Test fun kit_prompt_shows_loading_until_it_first_reads_the_secret_key() {
+        holder.setBytes(secretKey.copyOf())
+        val vm = readyViewModel()
+
+        assertEquals(
+            "Nothing is read before the prompt asks",
+            KitSecretKeyPreview.Loading,
+            vm.kitSecretKeyPreview.value,
+        )
+
+        vm.refreshCanonicalKitPrintedForm()
+
+        val preview = vm.kitSecretKeyPreview.value
+        assertTrue("The first read must end the loading, got $preview", preview is KitSecretKeyPreview.Loaded)
+    }
+
+    @Test fun kit_prompt_shows_the_held_secret_key_in_its_printed_form() {
+        holder.setBytes(secretKey.copyOf())
+        val vm = readyViewModel()
+
+        vm.refreshCanonicalKitPrintedForm()
+
+        val preview = vm.kitSecretKeyPreview.value
+        assertTrue("Expected the Secret Key, got $preview", preview is KitSecretKeyPreview.Loaded)
+        assertEquals(
+            "The prompt shows the Secret Key in the form the kit prints",
+            formatCanonicalSkForPrint(bytesToCanonicalSk(secretKey)),
+            (preview as KitSecretKeyPreview.Loaded).printedForm,
+        )
+    }
+
+    @Test fun kit_preview_leaves_the_secret_key_out_of_its_text() {
+        // A log line or a test message that prints the state must not print the Secret Key.
+        val loaded = KitSecretKeyPreview.Loaded(formatCanonicalSkForPrint(bytesToCanonicalSk(secretKey)))
+
+        assertEquals("Loaded", loaded.toString())
+    }
+
+    @Test fun kit_prompt_says_the_secret_key_is_not_loaded_when_the_holder_is_empty() {
+        // As after a PIN or biometric unlock whose Secret Key read failed.
+        val vm = readyViewModel()
+
+        vm.refreshCanonicalKitPrintedForm()
+
+        val preview = vm.kitSecretKeyPreview.value
+        assertTrue("Expected not loaded, got $preview", preview is KitSecretKeyPreview.NotLoaded)
+        assertEquals(SECRET_KEY_NOT_LOADED_TEXT, (preview as KitSecretKeyPreview.NotLoaded).message)
+    }
+
+    @Test fun kit_prompt_stops_showing_the_secret_key_once_the_holder_is_empty() {
+        // The prompt showed the Secret Key. Then the vault locked, and the unlock that
+        // brought the user back could not load the Secret Key. The prompt reads the holder
+        // again when it comes back, and must not keep showing the Secret Key it read before.
+        holder.setBytes(secretKey.copyOf())
+        val vm = readyViewModel()
+        vm.refreshCanonicalKitPrintedForm()
+        assertTrue(vm.kitSecretKeyPreview.value is KitSecretKeyPreview.Loaded)
+        holder.clear()
+
+        vm.refreshCanonicalKitPrintedForm()
+
+        assertEquals(KitSecretKeyPreview.NotLoaded, vm.kitSecretKeyPreview.value)
+    }
+
+    @Test fun kit_prompt_shows_the_secret_key_once_the_holder_holds_it_again() {
+        // The prompt said the Secret Key is not loaded. The user then unlocked with the
+        // master password, as that text asks, which put the Secret Key back in the holder.
+        // The prompt reads the holder again when it comes back, on the same view model.
+        val vm = readyViewModel()
+        vm.refreshCanonicalKitPrintedForm()
+        assertEquals(KitSecretKeyPreview.NotLoaded, vm.kitSecretKeyPreview.value)
+        holder.setBytes(secretKey.copyOf())
+
+        vm.refreshCanonicalKitPrintedForm()
+
+        assertEquals(
+            "The prompt must show the Secret Key once the holder holds it",
+            KitSecretKeyPreview.Loaded(formatCanonicalSkForPrint(bytesToCanonicalSk(secretKey))),
+            vm.kitSecretKeyPreview.value,
+        )
+    }
+
+    @Test fun kit_prompt_counts_a_read_that_throws_as_not_loaded() {
+        // No real Secret Key makes the read throw: setBytes takes 16 bytes only, and any
+        // 16 bytes format. A held value of the wrong length, put past setBytes, makes the
+        // formatting throw in its place.
+        heldSecretKey().set(ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH - 1))
+        assertEquals(
+            "The holder must hold a value, so that only a throw can make the read not loaded",
+            SecretKeyHolder.SECRET_KEY_RAW_LENGTH - 1,
+            holder.withBytesOrNull { it.size },
+        )
+        val vm = readyViewModel()
+
+        vm.refreshCanonicalKitPrintedForm()
+
+        assertEquals(KitSecretKeyPreview.NotLoaded, vm.kitSecretKeyPreview.value)
+    }
+
+    @Test fun kit_prompt_drops_the_secret_key_when_secret_key_is_turned_off() {
+        // A Secret Key that is turned off still opens, with the master password, the
+        // backups made while it was on, so the view model must not keep it after a disable.
+        holder.setBytes(secretKey.copyOf())
+        val vm = readyViewModel()
+        vm.refreshCanonicalKitPrintedForm()
+        assertTrue(vm.kitSecretKeyPreview.value is KitSecretKeyPreview.Loaded)
+
+        vm.disable(password.toCharArray())
+        awaitEvent(SecretKeySettingsEvent.DisableSucceeded)
+
+        assertEquals(KitSecretKeyPreview.Loading, vm.kitSecretKeyPreview.value)
+    }
+
+    @Test fun kit_save_with_the_holder_empty_reports_that_the_secret_key_is_not_loaded_and_writes_nothing() {
+        // The kit tests above, on the same doubles, see the kit that a save writes, so
+        // the "nothing" asserted here is real.
+        val vm = readyViewModel()
+        val kitFile = registerKitFile()
+        val before = prefs.all
+
+        vm.saveKitToUri(kitUri, context)
+        awaitEvent(SecretKeySettingsEvent.KitSaveFailed(SECRET_KEY_NOT_LOADED_TEXT))
+
+        assertEquals(
+            "The save must report only that the Secret Key is not loaded",
+            listOf(SecretKeySettingsEvent.KitSaveFailed(SECRET_KEY_NOT_LOADED_TEXT)),
+            events.toList(),
+        )
+        assertEquals("Nothing may reach the file the user picked", 0, kitFile.size())
+        assertEquals("No kit stamp may be saved", before, prefs.all)
+        assertEquals(before, prefs.onDisk())
+        assertFalse(guard.latched)
+        assertEquals("The kit saved before still counts", kitSavedAt, vm.lastKitDownloadAt.value)
+        assertFalse(vm.isSavingKit.value)
+    }
+
     // -- helpers ----------------------------------------------------------------
 
     /** Builds the view model, collects its events, and waits for its first read of the store. */
@@ -289,6 +440,13 @@ class SecretKeySettingsViewModelFailedSaveTest {
         return kitFile
     }
 
+    /** The holder's own reference to what it holds, to put there a value setBytes refuses. */
+    private fun heldSecretKey(): AtomicReference<ByteArray?> {
+        val field = SecretKeyHolder::class.java.getDeclaredField("skBytes").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        return field.get(holder) as AtomicReference<ByteArray?>
+    }
+
     /**
      * Makes the first save after the one that writes [key] fail, once. The guard's undo
      * writes the key again, so a flag keeps the failure from being queued twice.
@@ -351,5 +509,9 @@ class SecretKeySettingsViewModelFailedSaveTest {
 
     private companion object {
         const val TIMEOUT_MS = 10_000L
+
+        /** The text for a Secret Key that is not loaded, word for word. */
+        const val SECRET_KEY_NOT_LOADED_TEXT =
+            "1Key couldn't load your Secret Key. Unlock with your master password, then try again."
     }
 }

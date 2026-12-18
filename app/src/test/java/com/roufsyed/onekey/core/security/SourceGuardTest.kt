@@ -11,11 +11,12 @@ import java.io.File
  * injects the store (`@Named("auth")`) may not start a SharedPreferences edit in any
  * form, whatever the receiver, because the store can be passed on under another name;
  * the guard's own file is the one exception. No other file may open the store by its
- * file name. It also scans the encrypted export for a read of the Secret Key holder
- * other than withBytesOrNull (see [encryptedExportReadsTheSecretKeyHolderOnce]). A plain
- * JVM test: unit tests run in the app module's directory, and from the project directory
- * the sources are under app/. Comments are left out of the scan, so a comment that names
- * a call is not taken for the call.
+ * file name. It also scans the encrypted export and the Emergency Kit's view model for a
+ * read of the Secret Key holder other than withBytesOrNull (see
+ * [encryptedExportReadsTheSecretKeyHolderOnce] and [emergencyKitReadsTheSecretKeyHolderOnce]).
+ * A plain JVM test: unit tests run in the app module's directory, and from the project
+ * directory the sources are under app/. Comments are left out of the scan, so a comment
+ * that names a call is not taken for the call.
  */
 class SourceGuardTest {
 
@@ -48,16 +49,44 @@ class SourceGuardTest {
      * holder is a final class whose read is a final AtomicReference.get().
      */
     @Test fun encryptedExportReadsTheSecretKeyHolderOnce() {
-        val code = appSources().firstOrNull { it.path == EXPORTER }?.code
-            ?: error("$EXPORTER not found")
+        assertEquals(
+            "How $EXPORTER reads the Secret Key holder",
+            emptyList<String>(),
+            holderReadProblems(EXPORTER),
+        )
+    }
+
+    /**
+     * The Emergency Kit's view model reads the Secret Key holder the same way, once each
+     * time it needs the Secret Key: to show it on the save prompt, and to render the kit.
+     * With a separate isPresent() check before a withBytes call, a
+     * clear() between the two would make a save fail with withBytes's own "Secret Key is
+     * not loaded" rather than the text the user should see (edge case 56 of the
+     * password-locked key plan). As above, no behavioural test can put a clear() there.
+     */
+    @Test fun emergencyKitReadsTheSecretKeyHolderOnce() {
+        assertEquals(
+            "How $KIT_VIEW_MODEL reads the Secret Key holder",
+            emptyList<String>(),
+            holderReadProblems(KIT_VIEW_MODEL),
+        )
+    }
+
+    private class Source(val path: String, val code: String)
+
+    /**
+     * The ways the source file at [path] reads the Secret Key holder other than with
+     * withBytesOrNull, or "no withBytesOrNull read" when it never reads it that way.
+     */
+    private fun holderReadProblems(path: String): List<String> {
+        val code = appSources().firstOrNull { it.path == path }?.code
+            ?: error("$path not found")
         val problems = OTHER_HOLDER_READS.filter { (rule, _) -> rule.containsMatchIn(code) }
             .map { (_, what) -> what }
             .toMutableList()
         if (!WITH_BYTES_OR_NULL.containsMatchIn(code)) problems += "no withBytesOrNull read"
-        assertEquals("How $EXPORTER reads the Secret Key holder", emptyList<String>(), problems)
+        return problems
     }
-
-    private class Source(val path: String, val code: String)
 
     /**
      * Every source file of [SOURCE_SETS], by its path under the src directory (for example
@@ -170,10 +199,13 @@ class SourceGuardTest {
 
         const val EXPORTER = "main/java/com/roufsyed/onekey/feature/importexport/domain/VaultExporterImpl.kt"
 
-        /** The encrypted export's one read of the Secret Key holder. */
+        const val KIT_VIEW_MODEL =
+            "main/java/com/roufsyed/onekey/feature/settings/presentation/viewmodel/SecretKeySettingsViewModel.kt"
+
+        /** The one way the encrypted export and the Emergency Kit read the Secret Key holder. */
         val WITH_BYTES_OR_NULL = Regex("""\.\s*withBytesOrNull\b""")
 
-        /** The other reads of the Secret Key holder, which the encrypted export must not make. */
+        /** The other reads of the Secret Key holder, which those two must not make. */
         val OTHER_HOLDER_READS = listOf(
             Regex("""\bisPresent\s*\(""") to "an isPresent() check",
             Regex("""\bwithBytes\b""") to "a withBytes call, which throws when the holder is empty",

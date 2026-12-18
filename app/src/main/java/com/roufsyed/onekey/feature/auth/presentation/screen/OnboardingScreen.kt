@@ -46,6 +46,7 @@ import com.roufsyed.onekey.feature.secretkey.scan.formatCanonicalSkForPrint
 import com.roufsyed.onekey.feature.secretkey.scan.parseEmergencyKitQr
 import com.roufsyed.onekey.feature.settings.presentation.dialog.LeaveKitSaveWarningDialog
 import com.roufsyed.onekey.feature.settings.presentation.dialog.SecretKeySkipOnboardingDialog
+import com.roufsyed.onekey.feature.settings.presentation.viewmodel.KitSecretKeyPreview
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsEvent
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsViewModel
 
@@ -1337,8 +1338,9 @@ private fun StepIndicator(current: Int, total: Int, modifier: Modifier = Modifie
  *
  * Reuses [SecretKeySettingsViewModel] because by the time this page
  * shows, [AuthRepository.setupMasterPasswordWithSecretKey] has already
- * committed the SK into the Keystore wrapper, which is where that VM
- * reads it from via [SecretKeySettingsViewModel.refreshCanonicalKitPrintedForm].
+ * installed the SK into the in-memory
+ * [com.roufsyed.onekey.core.security.SecretKeyHolder], which is where that
+ * VM reads it from via [SecretKeySettingsViewModel.refreshCanonicalKitPrintedForm].
  */
 @Composable
 private fun OnboardingKitSavePage(
@@ -1346,7 +1348,8 @@ private fun OnboardingKitSavePage(
     vm: SecretKeySettingsViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
-    val canonical by vm.canonicalKitPrintedForm.collectAsStateWithLifecycle()
+    val kitSecretKeyPreview by vm.kitSecretKeyPreview.collectAsStateWithLifecycle()
+    val canonical = (kitSecretKeyPreview as? KitSecretKeyPreview.Loaded)?.printedForm
     val isSaving by vm.isSavingKit.collectAsStateWithLifecycle()
     val lastKitDownloadAt by vm.lastKitDownloadAt.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -1367,8 +1370,8 @@ private fun OnboardingKitSavePage(
     }
 
     // Refresh the printed-form SK string the moment the page mounts.
-    // The VM derives it from the in-Keystore SK; reading it lazily
-    // avoids holding the bytes in VM state longer than necessary.
+    // The VM derives it from the SK in the in-memory holder; reading it
+    // lazily avoids holding the bytes in VM state longer than necessary.
     LaunchedEffect(Unit) {
         vm.refreshCanonicalKitPrintedForm()
     }

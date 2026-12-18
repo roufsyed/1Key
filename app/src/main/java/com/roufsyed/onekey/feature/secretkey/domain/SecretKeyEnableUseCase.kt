@@ -92,8 +92,8 @@ class SecretKeyEnableUseCase @Inject constructor(
             )) {
                 is AppResult.Success -> {
                     // Install into the holder so the unlocked session can
-                    // read the SK via withBytes for kit rendering / V5
-                    // backup writes. setBytes copies its argument; the
+                    // read the SK via withBytesOrNull for kit rendering /
+                    // V5 backup writes. setBytes copies its argument; the
                     // returned ByteArray below is a separate defensive
                     // copy the caller owns.
                     holder.setBytes(skRaw)

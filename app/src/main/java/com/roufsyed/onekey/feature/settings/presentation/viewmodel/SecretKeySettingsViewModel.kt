@@ -105,6 +105,34 @@ data class SecretKeyUiState(
 )
 
 /**
+ * The Secret Key for the Emergency Kit screens to show, from the view model's last read
+ * of the in-memory [SecretKeyHolder] or from the Secret Key that an enable or rotate
+ * just made.
+ */
+sealed interface KitSecretKeyPreview {
+
+    /** Not read yet, or dropped when Secret Key was turned off. Shown as "Loading...". */
+    data object Loading : KitSecretKeyPreview
+
+    /**
+     * The Secret Key in the printed form the kit uses. [toString] leaves it out, so a log
+     * line or a test message that prints this state cannot print the Secret Key.
+     */
+    data class Loaded(val printedForm: String) : KitSecretKeyPreview {
+        override fun toString(): String = "Loaded"
+    }
+
+    /**
+     * The holder held no Secret Key when it was read, or the read threw, so there is no
+     * Secret Key to show and no kit can be saved. The save prompt shows [message] in place
+     * of the Secret Key.
+     */
+    data object NotLoaded : KitSecretKeyPreview {
+        val message: String = AuthFailure.SecretKeyNotLoaded.MESSAGE
+    }
+}
+
+/**
  * One-shot events the screen consumes (toast / snackbar / navigation). The
  * VM emits via [MutableSharedFlow] with extraBufferCapacity=1 so a single
  * pending event survives configuration changes. Patterns mirror
@@ -228,13 +256,15 @@ class SecretKeySettingsViewModel @Inject constructor(
     /** True while a kit-save coroutine is writing to the user-chosen URI. */
     val isSavingKit: StateFlow<Boolean> = _isSavingKit.asStateFlow()
 
-    private val _canonicalKitPrintedForm = MutableStateFlow<String?>(null)
+    private val _kitSecretKeyPreview = MutableStateFlow<KitSecretKeyPreview>(KitSecretKeyPreview.Loading)
     /**
-     * Printed-form canonical SK string for the Emergency Kit save prompt.
-     * Populated when [EmergencyKitSavePromptScreen] composes (the screen
-     * calls [refreshCanonicalKitPrintedForm] in a LaunchedEffect).
+     * The Secret Key for the Emergency Kit screens to show. Starts as
+     * [KitSecretKeyPreview.Loading]. [refreshCanonicalKitPrintedForm], which the save
+     * prompt and the onboarding kit page call in a LaunchedEffect each time they enter
+     * composition, sets it from what the holder holds then. A successful enable or rotate
+     * sets the new Secret Key, and a successful disable sets Loading again.
      */
-    val canonicalKitPrintedForm: StateFlow<String?> = _canonicalKitPrintedForm.asStateFlow()
+    val kitSecretKeyPreview: StateFlow<KitSecretKeyPreview> = _kitSecretKeyPreview.asStateFlow()
 
     private val _lastKitDownloadAt = MutableStateFlow<Long?>(null)
     /**
@@ -465,8 +495,9 @@ class SecretKeySettingsViewModel @Inject constructor(
                                 .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
                                 .remove(SP_SK_OPTED_OUT),
                         )
-                        _canonicalKitPrintedForm.value =
-                            formatCanonicalSkForPrint(bytesToCanonicalSk(result.data))
+                        _kitSecretKeyPreview.value = KitSecretKeyPreview.Loaded(
+                            formatCanonicalSkForPrint(bytesToCanonicalSk(result.data)),
+                        )
                         result.data.fill(0)
                         refreshState(
                             if (saved) null else UnsavedMetadata(generatedAtMs = generatedAt, optedOut = false),
@@ -503,7 +534,7 @@ class SecretKeySettingsViewModel @Inject constructor(
                                 .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
                                 .putBoolean(SP_SK_OPTED_OUT, true),
                         )
-                        _canonicalKitPrintedForm.value = null
+                        _kitSecretKeyPreview.value = KitSecretKeyPreview.Loading
                         refreshState(if (saved) null else UnsavedMetadata(generatedAtMs = null, optedOut = true))
                         _event.emit(SecretKeySettingsEvent.DisableSucceeded)
                     }
@@ -538,8 +569,9 @@ class SecretKeySettingsViewModel @Inject constructor(
                                 .putLong(SP_SK_GENERATED_AT, generatedAt)
                                 .remove(SP_SK_LAST_KIT_DOWNLOAD_AT),
                         )
-                        _canonicalKitPrintedForm.value =
-                            formatCanonicalSkForPrint(bytesToCanonicalSk(result.data))
+                        _kitSecretKeyPreview.value = KitSecretKeyPreview.Loaded(
+                            formatCanonicalSkForPrint(bytesToCanonicalSk(result.data)),
+                        )
                         result.data.fill(0)
                         refreshState(
                             if (saved) null else UnsavedMetadata(generatedAtMs = generatedAt, optedOut = null),
@@ -587,31 +619,34 @@ class SecretKeySettingsViewModel @Inject constructor(
     // ── Emergency Kit save / print ────────────────────────────────────────
 
     /**
-     * Refreshes the canonical printed-form SK string. Reads from the
-     * in-memory holder via [SecretKeyHolder.withBytes], formats inside the
+     * Refreshes the canonical printed-form SK string. Reads the in-memory
+     * holder once, via [SecretKeyHolder.withBytesOrNull], formats inside the
      * lambda so the bytes are zeroed before this method returns, and
-     * publishes the result on [canonicalKitPrintedForm].
+     * publishes the result on [kitSecretKeyPreview].
      *
-     * Returns silently when the holder has no SK (vault locked, SK not
-     * enabled). The save prompt screen handles a null preview gracefully
-     * (renders "Loading...") so the absence of an SK in the holder is not
-     * a fatal UI state.
+     * When the holder holds no SK, as after a PIN or biometric unlock that
+     * could not load it, the result is [KitSecretKeyPreview.NotLoaded], so
+     * the save prompt says why it cannot save rather than showing
+     * "Loading..." for good. A read that throws is NotLoaded too: the read
+     * has finished, and there is no SK to show or save after it either.
      */
     fun refreshCanonicalKitPrintedForm() {
-        if (!holder.isPresent()) {
-            _canonicalKitPrintedForm.value = null
-            return
-        }
-        _canonicalKitPrintedForm.value = runCatching {
-            holder.withBytes { sk -> formatCanonicalSkForPrint(bytesToCanonicalSk(sk)) }
+        val printedForm = runCatching {
+            holder.withBytesOrNull { sk -> formatCanonicalSkForPrint(bytesToCanonicalSk(sk)) }
         }.getOrNull()
+        _kitSecretKeyPreview.value =
+            if (printedForm != null) KitSecretKeyPreview.Loaded(printedForm) else KitSecretKeyPreview.NotLoaded
     }
 
     /**
-     * Writes the Emergency Kit PDF to [uri]. The holder's `withBytes`
+     * Writes the Emergency Kit PDF to [uri]. The holder's `withBytesOrNull`
      * lambda is the only place the raw SK is exposed; the PDF generator
      * receives the bare canonical form (already Crockford-encoded), not
      * the raw bytes, so the renderer never sees an unmasked SK.
+     *
+     * When the holder holds no SK, nothing is written, and
+     * [SecretKeySettingsEvent.KitSaveFailed] carries
+     * [AuthFailure.SecretKeyNotLoaded.MESSAGE].
      *
      * On success the kit-download timestamp is committed and
      * [SecretKeySettingsEvent.KitSaved] is emitted. When that timestamp
@@ -625,7 +660,7 @@ class SecretKeySettingsViewModel @Inject constructor(
                 _isSavingKit.value = true
                 val bytes = withContext(Dispatchers.IO) { generateKitBytes(context) }
                     ?: run {
-                        _event.emit(SecretKeySettingsEvent.KitSaveFailed("Secret Key is not loaded."))
+                        _event.emit(SecretKeySettingsEvent.KitSaveFailed(AuthFailure.SecretKeyNotLoaded.MESSAGE))
                         return@launch
                     }
                 withContext(Dispatchers.IO) {
@@ -660,16 +695,16 @@ class SecretKeySettingsViewModel @Inject constructor(
     /**
      * Returns a defensive copy of the PDF bytes for an external caller that
      * needs the file content (e.g. a Print path that does not use SAF).
-     * Returns null when the holder has no SK loaded.
+     * Returns null when the holder has no SK loaded, or when rendering
+     * fails.
      *
-     * Currently used by [requestPrintKit] which fires a "not yet
-     * supported" event - the actual platform-print wiring lands in a
+     * Nothing calls it yet: [requestPrintKit] only fires a "not yet
+     * supported" event, and the actual platform-print wiring lands in a
      * future stage. The function is exposed now so the Stage 5 surface
      * area is stable; future stages can call [exportKitPdfBytes] without
      * a new entry point.
      */
     fun exportKitPdfBytes(context: Context): ByteArray? {
-        if (!holder.isPresent()) return null
         return runCatching { generateKitBytes(context) }.getOrNull()
     }
 
@@ -722,15 +757,16 @@ class SecretKeySettingsViewModel @Inject constructor(
     }
 
     /**
-     * Renders the kit PDF bytes inside the holder's `withBytes` lambda.
+     * Renders the kit PDF bytes inside the holder's `withBytesOrNull` lambda.
      * The Crockford-encoded canonical string is a non-secret transit form
      * (it carries the same entropy as the raw bytes, but only the lambda
-     * has the raw bytes themselves). Returns null when the holder is not
-     * present, so the caller can surface a "Secret Key not loaded" error.
+     * has the raw bytes themselves). Returns null when the holder holds no
+     * SK, so the caller can report that it is not loaded. That one read
+     * both decides and supplies the SK, so a clear() (a vault lock, for
+     * one) cannot fall between a check and the use and make this throw.
      */
     private fun generateKitBytes(context: Context): ByteArray? {
-        if (!holder.isPresent()) return null
-        return holder.withBytes { sk ->
+        return holder.withBytesOrNull { sk ->
             val canonical = bytesToCanonicalSk(sk)
             pdfGenerator.generate(
                 secretKeyDisplay = canonical,

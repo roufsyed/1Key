@@ -339,10 +339,10 @@ class AuthViewModel @Inject constructor(
                 _state.value = when (result) {
                     is AppResult.Success -> {
                         appPrefs.setLastMasterPasswordTimestamp(System.currentTimeMillis())
-                        // The repo installs the SK into the holder; we keep
-                        // our local pendingSecretKey ref alive so the kit
-                        // save prompt can re-read via holder.withBytes
-                        // without round-tripping through the VM.
+                        // The repo installs the SK into the holder. The kit
+                        // save page reads it from there through
+                        // SecretKeySettingsViewModel, so this VM drops its
+                        // own copy below.
                         AuthUiState.SetupComplete
                     }
                     is AppResult.Error -> AuthUiState.Error(result.message ?: "Setup failed")

@@ -52,6 +52,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roufsyed.onekey.core.presentation.util.oneKeyTopBarColors
 import com.roufsyed.onekey.feature.settings.presentation.dialog.LeaveKitSaveWarningDialog
+import com.roufsyed.onekey.feature.settings.presentation.viewmodel.KitSecretKeyPreview
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsEvent
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsViewModel
 
@@ -59,8 +60,10 @@ import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySett
  * Post-enable / post-rotate prompt that forces the user to save their
  * Emergency Kit before continuing. Reads the canonical printed form of the
  * Secret Key from the in-memory holder via the VM (which threads
- * [com.roufsyed.onekey.core.security.SecretKeyHolder.withBytes] through to the kit
- * formatter). The lambda zeros the defensive copy when it exits.
+ * [com.roufsyed.onekey.core.security.SecretKeyHolder.withBytesOrNull] through to the kit
+ * formatter). The lambda zeros the defensive copy when it exits. When the
+ * holder holds no Secret Key, the screen says so in place of the value,
+ * and "Save PDF" stays disabled.
  *
  * # Why we read from the holder (not a navigation argument)
  *
@@ -85,7 +88,7 @@ import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySett
  * with a default filename. On the URI callback, the VM writes the PDF
  * bytes through [android.content.ContentResolver.openOutputStream]. The
  * PDF is rendered by [com.roufsyed.onekey.feature.secretkey.pdf.EmergencyKitPdfGenerator]
- * inside the holder's `withBytes` lambda so the bytes are zeroed as soon as
+ * inside the holder's `withBytesOrNull` lambda so the bytes are zeroed as soon as
  * the renderer returns.
  *
  * # Print path
@@ -103,7 +106,7 @@ fun EmergencyKitSavePromptScreen(
     vm: SecretKeySettingsViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
-    val canonicalDisplay by vm.canonicalKitPrintedForm.collectAsStateWithLifecycle()
+    val kitSecretKeyPreview by vm.kitSecretKeyPreview.collectAsStateWithLifecycle()
     val isSavingKit by vm.isSavingKit.collectAsStateWithLifecycle()
     val lastKitDownloadAt by vm.lastKitDownloadAt.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -140,12 +143,14 @@ fun EmergencyKitSavePromptScreen(
         }
     }
 
-    // Populate the printed-form Secret Key string the moment the screen
-    // mounts. Without this call the VM's canonicalKitPrintedForm StateFlow
-    // stays null, the "Loading..." placeholder never goes away, and the
-    // Save button stays disabled because its enabled condition keys on
-    // canonicalDisplay != null. The KDoc on the screen has always claimed
-    // this was wired up; this LaunchedEffect is the actual wiring.
+    // Read the holder each time the screen enters composition: when the
+    // user arrives, and when the screen comes back from one shown over it,
+    // such as the Lock screen. Each read replaces what the VM's
+    // kitSecretKeyPreview held before ("Loading...", a Secret Key from an
+    // earlier read or from an enable or rotate, or "not loaded") with what
+    // the holder holds now. Save PDF is enabled only while a Secret Key is
+    // loaded. The KDoc on the screen has always claimed this was wired up;
+    // this LaunchedEffect is the actual wiring.
     LaunchedEffect(Unit) {
         vm.refreshCanonicalKitPrintedForm()
     }
@@ -234,7 +239,12 @@ fun EmergencyKitSavePromptScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = canonicalDisplay ?: "Loading...",
+                        text = when (val preview = kitSecretKeyPreview) {
+                            is KitSecretKeyPreview.Loading -> "Loading..."
+                            is KitSecretKeyPreview.Loaded -> preview.printedForm
+                            // No Secret Key to show or save: say why, in its place.
+                            is KitSecretKeyPreview.NotLoaded -> preview.message
+                        },
                         style = MaterialTheme.typography.titleLarge,
                         fontFamily = FontFamily.Monospace,
                         textAlign = TextAlign.Center,
@@ -268,7 +278,7 @@ fun EmergencyKitSavePromptScreen(
                             vm.defaultKitFilename(),
                         )
                     },
-                    enabled = !isSavingKit && canonicalDisplay != null,
+                    enabled = !isSavingKit && kitSecretKeyPreview is KitSecretKeyPreview.Loaded,
                     modifier = Modifier.fillMaxWidth(0.5f),
                 ) {
                     Icon(
