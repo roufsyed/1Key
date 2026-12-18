@@ -670,32 +670,35 @@ class AuthRepositoryImpl @Inject constructor(
 
     /**
      * Starts the sync of a master-password unlock that has succeeded and has given the
-     * auth lock back: nothing here runs under that lock. The engine launches its own
+     * auth lock back: nothing here runs under that lock. The engine starts its own
      * coroutine and returns at once, and once that call has returned the engine owns both
-     * buffers of [secrets]. That coroutine reads the sync preferences itself and, once
-     * that read has returned, zeroes both buffers whether or not it syncs. A coroutine
-     * that ends before then zeroes neither, and they are left to the garbage collector:
-     * one that a vault lock cancels before it starts or during that read, or whose read
-     * fails (SyncEngineImpl.maybeTriggerSync).
+     * buffers of [secrets] and zeroes both on every path: whether or not it syncs, when
+     * its read of the sync preferences fails, and when a vault lock cancels the coroutine
+     * before it starts or during that read (SyncEngineImpl.maybeTriggerSync).
      *
      * No sync starts while the guard is latched. The unlock read the latch under the
      * lock, but a save may have failed since, so it is read again here, where the sync
      * would start. When the guard is latched by now, this zeroes both buffers itself.
      *
      * The vault is open by now, so nothing here may fail the unlock. An engine that
-     * throws has not taken the buffers: all SyncEngineImpl.maybeTriggerSync does is one
-     * launch. When the dispatcher cannot start a launched coroutine, kotlinx-coroutines
-     * completes that coroutine with the failure and then rethrows it, and from then on
-     * the block, where the engine zeroes the buffers, no longer starts. Nothing else will
-     * zero them then, so this does, whatever was thrown. An Exception is logged by its
-     * class name and goes no further; an Error still propagates.
+     * throws has not taken the buffers: SyncEngineImpl.maybeTriggerSync creates its
+     * coroutine without starting it, and starting it is the last thing it does that can
+     * throw. When the dispatcher cannot start the coroutine, kotlinx-coroutines completes
+     * that coroutine with the failure and then rethrows it, and from then on the block,
+     * where the engine zeroes the buffers, no longer starts. Nothing else will zero them
+     * then, so this does, whatever was thrown. An Exception is logged by its class name
+     * and goes no further; an Error still propagates.
      *
      * With SyncEngineImpl that catch is a safeguard only. Dispatchers.IO refuses a
-     * coroutine only once it was shut down, which 1Key never does. And kotlinx-coroutines
-     * also hands a failed launch to the thread's uncaught exception handler before it
-     * rethrows the failure, because the application scope has no handler of its own; on
-     * Android that ends the process. The catch keeps the result true to the open vault
-     * for an engine that throws without that.
+     * coroutine only once it was shut down, which 1Key never does, though starting a
+     * thread for it can still fail. And kotlinx-coroutines hands a failed start to the
+     * thread's uncaught exception handler before it rethrows the failure, because the
+     * application scope has no handler of its own; on Android that ends the process
+     * before the failure reaches this function. That also rules out a race between this
+     * zeroing and the block: Dispatchers.IO queues the block before it starts a thread,
+     * so a thread that is already running could start the block before the failure
+     * completes the coroutine. The catch keeps the result true to the open vault for an
+     * engine that throws without that.
      */
     private fun startSync(secrets: SyncSecrets) {
         if (guard.latched) {

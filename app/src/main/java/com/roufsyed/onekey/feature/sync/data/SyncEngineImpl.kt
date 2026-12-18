@@ -24,7 +24,9 @@ import com.roufsyed.onekey.feature.sync.domain.SyncFailureReason
 import com.roufsyed.onekey.feature.sync.domain.SyncState
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -43,11 +45,11 @@ import javax.inject.Singleton
  * Production implementation of [SyncEngine].
  *
  * Pipeline (Dispatchers.IO):
- *  1. Read [AppPreferencesRepository.getSyncGateDirect] - if disabled, zero password
- *     and exit early.
+ *  1. Read [AppPreferencesRepository.getSyncGateDirect] - if disabled, exit early.
  *  2. `mutex.tryLock()` - if a sync is already in flight (autofill unlock race), log
  *     and drop this attempt. Lock acquired here is held for the whole sync.
- *  3. Derive backup key via [CryptoManager.deriveBackupKey] - this zeros the password.
+ *  3. Derive backup key via [CryptoManager.deriveBackupKey] - this zeros the password
+ *     once its Argon2id runs, but not the Secret Key.
  *  4. Transition state to [SyncState.Syncing].
  *  5. Resolve the SAF tree URI; sweep stale `.part` files (recovery for prior crashes).
  *  6. Probe URI by writing+deleting a 1-byte sentinel - confirms write access.
@@ -58,20 +60,39 @@ import javax.inject.Singleton
  *      last-success timestamp.
  *  11. `finally`: zero key+salt, release mutex, clear current job pointer.
  *
- * Vault-lock safety: the engine installs a [VaultLockHook] on [VaultKeyHolder.syncHook]
- * in its init block. On lock(), the hook fires synchronously, cancels the in-flight
- * sync coroutine, and the coroutine's NonCancellable cleanup zeros the derived key.
- * No partial file ever lands at `vault-backup.1key` because the rename is the commit
- * point - if cancelled before rename, only `.part` exists, and that is wiped on the
- * next sync's start-of-run sweep.
+ * Once [maybeTriggerSync] has returned, the engine owns the password and the Secret
+ * Key copy it was given and zeroes both on every path: a `finally` around steps 1-11
+ * zeroes them whenever the coroutine body runs, and a completion handler zeroes them
+ * when a cancellation (a vault lock) ends the coroutine before its body starts, which
+ * then runs none of these steps.
  *
- * Concurrent autofill+main-app unlock: serialised by [mutex]. The second attempt sees
- * `tryLock() == false` and drops the sync without modifying anything.
+ * Vault-lock safety: the engine installs a [VaultLockHook] on [VaultKeyHolder.syncHook]
+ * in its init block. On lock(), the hook fires synchronously and cancels the sync
+ * coroutine held in [currentJob]; that coroutine's NonCancellable cleanup zeros the
+ * derived key once the cancellation reaches it. No partial file ever lands at
+ * `vault-backup.1key` because the rename is the commit point. A lock during the file
+ * writes or the rename lets them finish (they make no check for cancellation); a
+ * `.part` is left only when the process dies before the rename or a delete fails,
+ * and a later sync's start-of-run sweep tries to delete it.
+ *
+ * Concurrent attempts: a second attempt can start while a sync is in flight, for
+ * example when two master-password unlocks run at about the same time, one in the
+ * main app and one shown over another app (autofill, passkeys); when a
+ * re-authentication runs a master-password unlock while the vault is open (in
+ * Settings: turning on biometric unlock, removing the PIN, Forgot PIN and deleting
+ * the vault contents; and the checks before an export); or when a master-password
+ * unlock follows a lock before the earlier sync has stopped. [mutex] lets one sync
+ * run at a time: the second attempt sees `tryLock() == false` and drops its sync
+ * instead of queueing it. It still replaces [currentJob] with its own job, which then
+ * ends, so a lock no longer cancels the sync in flight.
+ *
+ * The internal constructor lets a test run the coroutine on its own [ioDispatcher];
+ * Hilt uses the other one, which passes [Dispatchers.IO].
  */
 @Singleton
-class SyncEngineImpl @Inject constructor(
-    @ApplicationContext private val context: Context,
-    @ApplicationScope private val appScope: CoroutineScope,
+class SyncEngineImpl internal constructor(
+    private val context: Context,
+    private val appScope: CoroutineScope,
     private val appPrefs: AppPreferencesRepository,
     private val crypto: CryptoManager,
     private val credentialRepository: CredentialRepository,
@@ -80,7 +101,24 @@ class SyncEngineImpl @Inject constructor(
     keyHolder: VaultKeyHolder,
     private val notifier: SyncCompletionNotifier,
     private val passkeyRepository: PasskeyRepository,
+    private val ioDispatcher: CoroutineDispatcher,
 ) : SyncEngine {
+
+    @Inject constructor(
+        @ApplicationContext context: Context,
+        @ApplicationScope appScope: CoroutineScope,
+        appPrefs: AppPreferencesRepository,
+        crypto: CryptoManager,
+        credentialRepository: CredentialRepository,
+        vaultExporter: VaultExporter,
+        vaultVersionTracker: VaultVersionTracker,
+        keyHolder: VaultKeyHolder,
+        notifier: SyncCompletionNotifier,
+        passkeyRepository: PasskeyRepository,
+    ) : this(
+        context, appScope, appPrefs, crypto, credentialRepository, vaultExporter,
+        vaultVersionTracker, keyHolder, notifier, passkeyRepository, Dispatchers.IO,
+    )
 
     private val _state = MutableStateFlow<SyncState>(SyncState.Idle)
     override val state: StateFlow<SyncState> = _state.asStateFlow()
@@ -92,10 +130,17 @@ class SyncEngineImpl @Inject constructor(
     private val mutex = Mutex()
 
     /**
-     * The currently-launched sync coroutine, tracked so [VaultLockHook] can cancel it
-     * synchronously on lock(). `@Volatile` because the hook runs on the lock() caller's
-     * thread (typically Main.immediate from AutoLockManager) while the sync coroutine
-     * runs on Dispatchers.IO.
+     * The job that [VaultLockHook] cancels synchronously on lock(): the job of the
+     * latest [maybeTriggerSync] call, or null once a sync's cleanup has cleared it. It
+     * is not always the sync in flight, and a lock then does not cancel that sync. Each
+     * call sets it right after start(), so a lock between the two does not cancel the
+     * new job. Each call sets it even when its coroutine then ends without syncing (sync
+     * is off or has no folder, or another sync holds [mutex]), and such a coroutine
+     * never clears it. A sync's cleanup sets it to null, even when it already holds a
+     * newer job. `@Volatile` because different threads use it: [maybeTriggerSync] sets
+     * it on its caller's thread, the sync coroutine clears it on Dispatchers.IO, and the
+     * hook reads it on the lock() caller's thread (typically Main.immediate from
+     * AutoLockManager).
      */
     @Volatile private var currentJob: Job? = null
 
@@ -111,83 +156,102 @@ class SyncEngineImpl @Inject constructor(
 
     override fun maybeTriggerSync(password: CharArray, secretKey: ByteArray?) {
         // Always launch - even if sync is disabled, we need a suspending context to read
-        // the gate. The launched body is the single owner of `password` AND `secretKey`
-        // from this point. Both are zeroed in the finally block at the end of the
-        // coroutine, no matter which branch we take.
-        currentJob = appScope.launch(Dispatchers.IO) {
-            // Step 1 - gate read. Race-free direct read so a recent setSyncEnabled is
-            // visible without StateFlow propagation lag.
-            val gate = appPrefs.getSyncGateDirect()
-            if (!gate.enabled || gate.locationUri == null) {
-                password.fill(' ')
-                secretKey?.fill(0)
-                return@launch
-            }
-
-            // Step 2 - mutex tryLock. tryLock returns false immediately if another
-            // sync is in flight (e.g. autofill unlock fired sync 50ms ago).
-            if (!mutex.tryLock()) {
-                Log.i(TAG, "Sync already in flight; dropping this attempt")
-                password.fill(' ')
-                secretKey?.fill(0)
-                return@launch
-            }
-
-            var material: BackupKeyMaterial? = null
+        // the gate. Once this function has returned, the engine owns `password` AND
+        // `secretKey` and zeroes both on every path: the outer finally in the coroutine
+        // body, and the completion handler below for a coroutine cancelled before its
+        // body starts. LAZY puts that handler in place before the body can run, so
+        // start() is the last call here that can throw. If it throws, the caller keeps
+        // both buffers and zeroes them (AuthRepositoryImpl.startSync explains why that
+        // is safe).
+        val job = appScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
             try {
-                // Step 3 - derive backup key. This consumes (zeros) `password`.
-                // The SK (when non-null) is mixed into the Argon2id input so
-                // the resulting backup is tied to BOTH master password and
-                // Secret Key. CryptoManager.deriveBackupKey does NOT zero
-                // the SK byte array - that ownership stays with this method,
-                // and the finally block below handles it on every exit path.
-                material = crypto.deriveBackupKey(password, secretKey)
+                // Step 1 - gate read. Race-free direct read so a recent setSyncEnabled is
+                // visible without StateFlow propagation lag.
+                val gate = appPrefs.getSyncGateDirect()
+                if (!gate.enabled || gate.locationUri == null) return@launch
 
-                // Step 4 - flip to Syncing AFTER mutex is held + key is derived, so
-                // a quick check on state.value can never observe Syncing without an
-                // associated in-flight job.
-                _state.value = SyncState.Syncing
-
-                runSync(gate.locationUri, material, requiresSecretKey = secretKey != null)
-            } catch (e: CancellationException) {
-                // Vault-lock cancellation OR a structured cancellation from elsewhere.
-                _state.value = SyncState.Failed(SyncFailureReason.VAULT_LOCKED)
-                throw e // propagate so the launched job ends in cancelled state
-            } catch (e: SecurityException) {
-                Log.w(TAG, "Sync failed: storage permission revoked", e)
-                _state.value = SyncState.Failed(SyncFailureReason.STORAGE_ACCESS_REVOKED)
-            } catch (e: IOException) {
-                val reason = if (e.message?.contains("No space", ignoreCase = true) == true) {
-                    SyncFailureReason.STORAGE_FULL
-                } else {
-                    SyncFailureReason.INTERNAL_ERROR
+                // Step 2 - mutex tryLock. tryLock returns false immediately if another
+                // sync is in flight (e.g. autofill unlock fired sync 50ms ago).
+                if (!mutex.tryLock()) {
+                    Log.i(TAG, "Sync already in flight; dropping this attempt")
+                    return@launch
                 }
-                Log.w(TAG, "Sync failed: I/O error", e)
-                _state.value = SyncState.Failed(reason)
-            } catch (e: Exception) {
-                Log.w(TAG, "Sync failed: unexpected error", e)
-                _state.value = SyncState.Failed(SyncFailureReason.INTERNAL_ERROR)
-            } finally {
-                withContext(NonCancellable) {
-                    // Zero key + salt regardless of branch. salt is not secret but we zero
-                    // it for defensive habit consistency with VaultKeyHolder semantics.
-                    material?.key?.fill(0)
-                    material?.salt?.fill(0)
-                    // Defensive double-zero of password in case any branch above failed to
-                    // call deriveBackupKey (which is the path that consumes the array).
-                    password.fill(' ')
-                    // SK is OURS to zero - the unlock path passed us a fresh defensive
-                    // copy and entrusted us with the cleanup. Zero on every branch
-                    // including the cancellation case so even a vault-lock mid-sync
-                    // never leaves SK bytes lingering on the sync coroutine's heap.
-                    secretKey?.fill(0)
-                    if (mutex.isLocked) {
-                        runCatching { mutex.unlock() }
+
+                var material: BackupKeyMaterial? = null
+                try {
+                    // Step 3 - derive backup key. This zeros `password` once its
+                    // Argon2id runs. The SK (when non-null) is mixed into the
+                    // Argon2id input so the resulting backup is tied to BOTH master
+                    // password and Secret Key. CryptoManager.deriveBackupKey does
+                    // NOT zero the SK byte array - that ownership stays with this
+                    // method, and the outer finally below zeroes it and `password`
+                    // on every exit path.
+                    material = crypto.deriveBackupKey(password, secretKey)
+
+                    // Step 4 - flip to Syncing AFTER mutex is held + key is derived, so
+                    // a quick check on state.value can never observe Syncing without an
+                    // associated in-flight job.
+                    _state.value = SyncState.Syncing
+
+                    runSync(gate.locationUri, material, requiresSecretKey = secretKey != null)
+                } catch (e: CancellationException) {
+                    // Vault-lock cancellation OR a structured cancellation from elsewhere.
+                    _state.value = SyncState.Failed(SyncFailureReason.VAULT_LOCKED)
+                    throw e // propagate so the launched job ends in cancelled state
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "Sync failed: storage permission revoked", e)
+                    _state.value = SyncState.Failed(SyncFailureReason.STORAGE_ACCESS_REVOKED)
+                } catch (e: IOException) {
+                    val reason = if (e.message?.contains("No space", ignoreCase = true) == true) {
+                        SyncFailureReason.STORAGE_FULL
+                    } else {
+                        SyncFailureReason.INTERNAL_ERROR
                     }
-                    currentJob = null
+                    Log.w(TAG, "Sync failed: I/O error", e)
+                    _state.value = SyncState.Failed(reason)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Sync failed: unexpected error", e)
+                    _state.value = SyncState.Failed(SyncFailureReason.INTERNAL_ERROR)
+                } finally {
+                    withContext(NonCancellable) {
+                        // Zero key + salt regardless of branch. salt is not secret but we zero
+                        // it for defensive habit consistency with VaultKeyHolder semantics.
+                        material?.key?.fill(0)
+                        material?.salt?.fill(0)
+                        if (mutex.isLocked) {
+                            runCatching { mutex.unlock() }
+                        }
+                        currentJob = null
+                    }
                 }
+            } finally {
+                // `password` and `secretKey` are OURS to zero - the unlock path passed us
+                // fresh copies and entrusted us with the cleanup. This runs on every way
+                // out of the body: the early returns, a gate read that throws or is
+                // cancelled, and every exit of the sync above, where deriveBackupKey
+                // zeroed the password only if its Argon2id ran, never the Secret Key.
+                // Nothing here suspends, so unlike the cleanup above it needs no
+                // NonCancellable.
+                password.fill(' ')
+                secretKey?.fill(0)
             }
         }
+        // A cancellation (a vault lock after this function has returned but before the
+        // dispatcher runs the body) can end the coroutine before its body starts, and
+        // then no finally runs, so this zeroes both buffers on a cancellation. It runs
+        // only once the coroutine has completed, not as soon as it is cancelled, so never
+        // while the body can still read them. After a cancellation inside the body it
+        // zeroes them a second time, which is harmless. It leaves the other endings
+        // alone: a body that ran has zeroed them in its finally, and a failed start()
+        // throws to the caller, which zeroes them itself.
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                password.fill(' ')
+                secretKey?.fill(0)
+            }
+        }
+        job.start()
+        currentJob = job
     }
 
     override fun dismissChip() {
@@ -213,8 +277,10 @@ class SyncEngineImpl @Inject constructor(
             return
         }
 
-        // Sweep stale .part files from prior failed/cancelled runs. Logged loudly so we
-        // notice if it ever finds something - that means our finally block missed cleanup.
+        // The sweep deletes every file in the folder whose name ends in .part, not only
+        // the one this engine writes. A run leaves its own behind only when the process
+        // dies after creating it and before the rename, or when one of the best-effort
+        // deletes below fails. The sweep logs how many it finds, with Log.i.
         sweepStaleParts(tree)
 
         // Probe: write+delete a tiny sentinel. Catches SAF permission revocation BEFORE
@@ -290,8 +356,9 @@ class SyncEngineImpl @Inject constructor(
         // will fail too and we'll surface the error.
         tree.findFile(FINAL_FILENAME)?.let { runCatching { it.delete() } }
 
-        // Atomic-from-the-filesystem-API rename. If this fails, the .part lingers
-        // and the next sync's sweepStaleParts cleans it up.
+        // The rename is the commit point: only a .part whose write has finished gets the
+        // final name. If the rename fails, the .part is deleted; it lingers only when that
+        // delete fails too, and a later sync's sweepStaleParts then tries to delete it.
         if (!newPart.renameTo(FINAL_FILENAME)) {
             withContext(NonCancellable) {
                 runCatching { newPart.delete() }

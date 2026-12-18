@@ -38,10 +38,10 @@ import javax.crypto.spec.SecretKeySpec
  * a backup be decrypted on a device whose current preset differs from the export's.
  *
  * Manual user-initiated exports always write V5 (see [MANUAL_EXPORT_VERSION]). The
- * Sync feature continues to write V4 (see [SYNC_EXPORT_VERSION]) because V4 cannot
- * represent the Secret Key flag - the Sync engine refuses to run when SK is enabled
- * (gated upstream in `AuthRepositoryImpl.unlockWithPassword`). V1-V4 backups
- * continue to decrypt forever; V5 is purely additive in [decrypt].
+ * Sync feature writes V4 (see [SYNC_EXPORT_VERSION]) while SK is disabled, and V5
+ * with the Secret Key flag set while SK is enabled, because V4 cannot represent
+ * that flag (see [encryptWithKey]). V1-V4 backups continue to decrypt forever; V5
+ * is purely additive in [decrypt].
  */
 internal object BackupEncryption {
 
@@ -63,13 +63,15 @@ internal object BackupEncryption {
 
     /**
      * Version byte written by [encryptWithKey] for the Sync engine. The Sync
-     * path uses a pre-derived key (Argon2id is paid once at unlock) and
-     * therefore cannot embed user-tunable KDF parameters - the receiver must
-     * re-derive from the typed master password on restore. V4's AAD binds
+     * path uses a pre-derived key: the sync coroutine runs Argon2id itself,
+     * once per sync and apart from the unlock's own password check, through
+     * `CryptoManager.deriveBackupKey` at the fixed Standard preset parameters,
+     * and therefore has no user-tunable KDF parameters to embed - the receiver
+     * must re-derive from the typed master password on restore. V4's AAD binds
      * timestamp + vault version into the tag which is the strongest guarantee
-     * the unkeyed payload can carry. The Secret Key feature does not extend
-     * sync today (Issue 1 in the locked design): sync refuses to run while
-     * SK is enabled, which keeps the V4 envelope honest.
+     * the unkeyed payload can carry. V4 cannot carry the Secret Key flag, so
+     * while SK is enabled the sync writes V5 with that flag instead (see
+     * [encryptWithKey]).
      */
     private const val SYNC_EXPORT_VERSION: Byte = VERSION_V4
 
@@ -225,16 +227,17 @@ internal object BackupEncryption {
     /**
      * Variant of [encrypt] that takes a pre-derived 32-byte AES key and its
      * salt instead of running Argon2id internally. Used by the Sync feature:
-     * the auth layer derives the key once (via `CryptoManager.deriveBackupKey`)
-     * at the moment of master-password unlock and hands the bytes to the
-     * sync coroutine. The master password never crosses the auth/sync
-     * boundary; only this caller-owned derived key does.
+     * a master-password unlock hands the sync engine a copy of the master
+     * password (and, while SK is enabled, a copy of the Secret Key), and the
+     * sync coroutine derives the key from them via
+     * `CryptoManager.deriveBackupKey`. This function never sees the password
+     * or the Secret Key: only the derived key and its salt.
      *
      * **Does NOT zero [key]** - ownership stays with the caller (typically the
      * sync coroutine's `finally` block). The salt is written verbatim into the
-     * V4 envelope so the restore path (which still types the master password)
-     * re-derives the same key via Argon2id over `salt + password`. Restore is
-     * unchanged.
+     * V4 or V5 envelope (see below) so the restore path (which still asks for
+     * the master password, and for the Secret Key when a V5 envelope requires
+     * it) re-derives the same key via Argon2id. Restore is unchanged.
      *
      * Envelope version selection:
      *  - [requiresSecretKey] = false (default): writes V4. Identical bytes

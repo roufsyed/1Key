@@ -304,8 +304,8 @@ class AuthRepositoryImplUnlockTest {
             val what = if (withASecretKey) "vault with a Secret Key" else "password-only vault"
             newDevice()
             val vaultKey = if (withASecretKey) lockedVaultWithASecretKey() else lockedPasswordOnlyVault()
-            // As when the dispatcher of the sync refuses the coroutine: the engine's launch
-            // throws, and the coroutine that would zero the buffers never runs.
+            // As when the dispatcher of the sync refuses the coroutine: starting the engine's
+            // coroutine throws, and the coroutine that would zero the buffers never runs.
             sync.failToStart = RejectedExecutionException("The sync dispatcher was shut down")
             val logsBefore = repositoryLogs().size
             val typed = password.toCharArray()

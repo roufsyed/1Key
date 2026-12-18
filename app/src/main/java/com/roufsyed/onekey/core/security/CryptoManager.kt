@@ -53,7 +53,7 @@ private const val ARGON2_PARALLELISM = 1
 private const val ARGON2_HASH_LENGTH = 32  // 256-bit AES key
 
 // Salt length for the Sync backup-key derivation. Matches BackupEncryption's SALT_LEN
-// so the bytes round-trip through the V4 envelope header without truncation.
+// so the bytes round-trip through the V4 or V5 envelope header without truncation.
 private const val SALT_LEN_BACKUP = 32
 
 data class EncryptedData(val ciphertext: ByteArray, val iv: ByteArray) {
@@ -477,40 +477,54 @@ open class CryptoManager @Inject constructor() {
     // ── One-shot backup-key derivation (Sync feature) ────────────────────────
     //
     // The Sync-on-Master-Password-Unlock feature needs a backup encryption key
-    // derived from the master password, but it must not let the password material
-    // cross the auth-layer boundary into the sync coroutine. The contract:
+    // derived from the master password and, while Secret Key is enabled, the
+    // Secret Key. The contract:
     //
-    //  - Caller (AuthRepositoryImpl) passes a freshly-copied CharArray.
+    //  - Caller (SyncEngineImpl, inside its sync coroutine) passes the copy of
+    //    the password, and of the Secret Key if any, that the master-password
+    //    unlock (AuthRepositoryImpl) handed to the sync engine.
     //  - `deriveBackupKey` runs Argon2id on a per-call random salt, returns the
     //    raw 32-byte key + the salt.
-    //  - The caller's CharArray is zeroed in place before this function returns.
+    //  - The caller's CharArray is zeroed in place before this function returns
+    //    and when Argon2id throws, but not when a step before Argon2id fails
+    //    (see the KDoc below).
     //  - The returned `key` is caller-owned: the SyncEngine MUST `.fill(0)` it
     //    after the backup write completes (success OR failure).
     //  - `BackupEncryption.encryptWithKey(... key, salt ...)` is then called by
-    //    the sync coroutine with the same `salt` so the V4 envelope header records
-    //    the value that would re-derive the same key from the master password on
-    //    restore. The restore path is unchanged - it still does Argon2id over the
-    //    salt-from-file + user-typed password.
+    //    the sync coroutine with the same `salt` so the V4 or V5 envelope header
+    //    records the value that would re-derive the same key on restore. The
+    //    restore path is unchanged - it still does Argon2id over the
+    //    salt-from-file + user-typed password (+ the Secret Key when a V5
+    //    envelope requires it).
     //
-    // Compared to passing the password to `BackupEncryption.encrypt`, this
-    // refactor keeps the master password material in exactly one layer
-    // (AuthRepositoryImpl.unlockWithPassword) and crosses no boundaries. See
+    // Compared to passing the password to `BackupEncryption.encrypt`, the sync
+    // coroutine's copy of the password is zeroed as soon as the key is derived,
+    // before the vault is read. The password does cross from the auth layer into
+    // the sync coroutine, as a copy that the sync engine owns and zeroes. See
     // memory note `project_auto_backup.md` (2026-06-09 reopening) for rationale.
 
     /**
      * Derives a one-shot backup key from the master password plus, when
-     * non-null, the wrapped Secret Key. The SK is concatenated AFTER the
+     * non-null, the raw Secret Key. The SK is concatenated AFTER the
      * UTF-8-encoded password bytes (the same input shape used by
      * [deriveKeyFromPasswordWithSecretKeyArgon2id]) so a sync backup
      * written under [secretKey] != null can only be decrypted by a
      * restore that supplies both MP and the same SK.
      *
-     * **Consumes [password]:** the CharArray is zeroed regardless of branch.
+     * **Consumes [password] once Argon2id runs:** a `finally` around Argon2id
+     * zeroes it in place, along with the UTF-8 copy and the combined input, on
+     * return and when Argon2id throws. A failure before that, while the salt,
+     * the UTF-8 copy or the combined input is made, zeroes nothing: [password],
+     * and a UTF-8 copy already made, are left unzeroed. So the caller must zero
+     * [password] on every path too, as SyncEngineImpl does.
      * **Does NOT consume [secretKey]:** ownership remains with the caller
-     * (typically the unlock path that read it from the Keystore wrapper).
-     * The caller MUST zero its own copy in a finally block.
+     * (the sync engine, which owns the copy the master-password unlock
+     * handed it). The caller MUST zero its own copy in a finally block.
+     *
+     * `open` so the sync engine tests can supply the key: Argon2id needs a native
+     * library the host JVM lacks.
      */
-    fun deriveBackupKey(
+    open fun deriveBackupKey(
         password: CharArray,
         secretKey: ByteArray? = null,
     ): BackupKeyMaterial {
@@ -575,9 +589,10 @@ internal const val HKDF_TITLE_KEY_INFO = "1key-title-enc-v1"
 /**
  * Output of [CryptoManager.deriveBackupKey]. The [key] is raw 32-byte AES key material;
  * caller MUST `key.fill(0)` after use (typically in a `finally` block of the sync
- * coroutine). The [salt] is the per-derivation random salt the V4 envelope must record
- * so the master-password-from-the-user path on restore re-derives the same key. The
- * salt is not secret on its own; we still zero it on dispose as a defensive habit.
+ * coroutine). The [salt] is the per-derivation random salt the V4 or V5 envelope must
+ * record so the master-password-from-the-user path on restore re-derives the same key
+ * (with the Secret Key, for a V5 envelope that requires it). The salt is not secret on
+ * its own; we still zero it on dispose as a defensive habit.
  */
 data class BackupKeyMaterial(val salt: ByteArray, val key: ByteArray) {
     override fun equals(other: Any?): Boolean {

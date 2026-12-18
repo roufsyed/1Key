@@ -78,10 +78,12 @@ class VaultKeyHolder @Inject constructor() {
     /**
      * Optional synchronous hook fired right after [snapshotHook] in [lock] - still
      * before the `isUnlocked` flag flip and before key bytes are zeroed. Installed
-     * by the SyncEngine during its DI construction so any in-flight backup write
-     * is cancelled deterministically on lock(): the engine sets its sync state to
-     * `Locked`, cancels the in-flight upstream Job, and `.fill(0)`s the per-sync
-     * derived backup key. Same contract as [snapshotHook] - see [VaultLockHook].
+     * by the SyncEngine during its DI construction so that lock() cancels the sync
+     * coroutine the engine has on record, which is not always the sync in flight
+     * (see SyncEngine). The hook only cancels the sync coroutine's Job: it sets
+     * no sync state and zeroes nothing itself. The coroutine's own cleanup zeroes
+     * the per-sync derived backup key once the cancellation reaches it. Same
+     * contract as [snapshotHook] - see [VaultLockHook].
      *
      * Two named hook slots beat a multi-listener registry because the lock path
      * is security-critical: `grep` finds every hook in a 5-second audit, no
@@ -118,11 +120,13 @@ class VaultKeyHolder @Inject constructor() {
         snapshotHook?.onLockBeforeKeyZero()
 
         // STEP 1b - Synchronous sync hook. Fires immediately after the snapshot
-        // hook so the SyncEngine can cancel any in-flight backup write and zero
-        // its per-sync derived backup key before the vault key is gone. Order
-        // between the two hooks is irrelevant (they touch independent state),
-        // but pinning sync second matches the doc ordering and makes lock()
-        // trivially auditable.
+        // hook and only cancels the sync coroutine that the SyncEngine holds in
+        // currentJob. That coroutine stops no later than its next check for
+        // cancellation (the key derivation, the file writes and the rename make
+        // none) and zeroes its per-sync derived backup key in its own cleanup,
+        // which can be after the vault key is gone. Order between the two hooks
+        // is irrelevant (they touch independent state), but pinning sync second
+        // matches the doc ordering and makes lock() trivially auditable.
         syncHook?.onLockBeforeKeyZero()
 
         // STEP 2 - Flip the unlocked flag. Subscribers gated on isUnlocked

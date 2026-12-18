@@ -373,8 +373,8 @@ internal object NoSync : SyncEngine {
  * repository must not, once the engine has them.
  *
  * While [failToStart] is set, [maybeTriggerSync] keeps the buffers and then throws it, as
- * SyncEngineImpl's launch rethrows a failure to start its coroutine, whose block then
- * never starts, so nothing in the engine zeroes them. In the app, kotlinx-coroutines has
+ * SyncEngineImpl rethrows a failure to start its coroutine, whose block then never
+ * starts, so nothing in the engine zeroes them. In the app, kotlinx-coroutines has
  * by then also handed that failure to the uncaught exception handler, which ends the
  * process on Android; this double leaves that step out.
  */
