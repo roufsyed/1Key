@@ -25,9 +25,9 @@ interface AuthRepository {
      * inside the wrap step and zeros its own copies in finally; the
      * caller-owned [secretKey] is NOT zeroed by this method (consistent
      * with the existing [setupMasterPassword] convention of caller-owned
-     * arrays). Caller MUST zero [secretKey] after this returns, typically
-     * via `holder.withBytes { sk -> setupMasterPasswordWithSecretKey(pwd, sk) }`
-     * which zeros its defensive copy on lambda exit.
+     * arrays). Caller MUST zero [secretKey] after this returns. It is the
+     * Secret Key the caller generated for the new vault (AuthViewModel's
+     * pending Secret Key), not a copy from the holder.
      *
      * @param password The user-typed master password. Implementation zeros
      *                 this in a finally block.

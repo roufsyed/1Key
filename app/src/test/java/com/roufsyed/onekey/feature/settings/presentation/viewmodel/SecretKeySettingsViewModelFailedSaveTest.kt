@@ -76,7 +76,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * What [SecretKeySettingsViewModel] does when a save of Secret Key metadata fails or is
@@ -309,7 +308,7 @@ class SecretKeySettingsViewModelFailedSaveTest {
         // No real Secret Key makes the read throw: setBytes takes 16 bytes only, and any
         // 16 bytes format. A held value of the wrong length, put past setBytes, makes the
         // formatting throw in its place.
-        heldSecretKey().set(ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH - 1))
+        holdPastSetBytes(ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH - 1))
         assertEquals(
             "The holder must hold a value, so that only a throw can make the read not loaded",
             SecretKeyHolder.SECRET_KEY_RAW_LENGTH - 1,
@@ -440,11 +439,9 @@ class SecretKeySettingsViewModelFailedSaveTest {
         return kitFile
     }
 
-    /** The holder's own reference to what it holds, to put there a value setBytes refuses. */
-    private fun heldSecretKey(): AtomicReference<ByteArray?> {
-        val field = SecretKeyHolder::class.java.getDeclaredField("skBytes").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        return field.get(holder) as AtomicReference<ByteArray?>
+    /** Puts [value] in the holder's own field, past setBytes, which refuses a value of the wrong length. */
+    private fun holdPastSetBytes(value: ByteArray) {
+        SecretKeyHolder::class.java.getDeclaredField("skBytes").apply { isAccessible = true }.set(holder, value)
     }
 
     /**

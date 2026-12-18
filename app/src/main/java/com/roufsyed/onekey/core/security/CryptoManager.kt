@@ -371,8 +371,9 @@ open class CryptoManager @Inject constructor() {
     //    with the rest of the `deriveKey*` family). The repository layer
     //    above this owns the password lifecycle.
     //  - `secretKey: ByteArray` is read-only here and not zeroed; the caller
-    //    typically passes it via `SecretKeyHolder.withBytes { sk -> ... }`
-    //    which zeros its own defensive copy on lambda exit.
+    //    owns it. The encrypted export passes, through BackupEncryption, the
+    //    copy that `SecretKeyHolder.withBytesOrNull { sk -> ... }` hands its
+    //    lambda, which the holder zeros on lambda exit.
     open fun deriveKeyFromPasswordWithSecretKeyArgon2id(
         password: CharArray,
         secretKey: ByteArray,

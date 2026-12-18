@@ -19,9 +19,11 @@ import javax.inject.Inject
  * # Memory hygiene
  *
  * The caller's [masterPassword] CharArray is zeroed in finally. The
- * in-memory holder is cleared on the success path so any subsequent V5
- * backup attempt or kit render fails fast with "SK not loaded" rather than
- * silently using a stale SK that no longer matches the active verifier.
+ * in-memory holder is cleared on the success path: the old SK no longer
+ * matches the active verifier, so nothing may use it. With Secret Key off,
+ * the encrypted export locks its backup with the master password alone and
+ * does not read the holder, and the Secret Key screen no longer offers the
+ * Emergency Kit, whose reads of the holder would now find no SK.
  *
  * The pre-disable SK bytes are wiped from the holder by [SecretKeyHolder.clear]
  * (which calls [ByteArray.fill] on the held buffer in place). The wrapper's
