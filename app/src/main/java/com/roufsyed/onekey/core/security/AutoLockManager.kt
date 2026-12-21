@@ -1,6 +1,7 @@
 package com.roufsyed.onekey.core.security
 
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
@@ -18,11 +19,34 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/**
+ * Locks the vault as the user's lock settings ask: after the background timeout once the
+ * app has left the foreground ([onStop]), and after the inactivity timeout with no user
+ * activity while the vault is open ([onUserActivity]). No background lock starts while a
+ * system file picker is open ([suppressForPicker]), nor for up to a minute while the system
+ * credential selector is shown ([holdForCredentialSelector]).
+ *
+ * A vault that finishes opening while the app is already in the background, such as an
+ * unlock whose key derivation was still running at a Home press, gets the same background
+ * lock, as if onStop had come just after the vault opened: at the real onStop the vault was
+ * still locked, so there was nothing to lock. A vault that finishes opening while the screen
+ * is off is locked by [ScreenOffLockReceiver].
+ *
+ * The internal constructor takes the process lifecycle, so that a test can move the app
+ * between the foreground and the background; Hilt uses the other one, which passes the
+ * lifecycle of [ProcessLifecycleOwner].
+ */
 @Singleton
-class AutoLockManager @Inject constructor(
+class AutoLockManager internal constructor(
     private val authRepository: AuthRepository,
     private val appPrefs: AppPreferencesRepository,
+    processLifecycle: Lifecycle,
 ) : DefaultLifecycleObserver {
+
+    @Inject constructor(
+        authRepository: AuthRepository,
+        appPrefs: AppPreferencesRepository,
+    ) : this(authRepository, appPrefs, ProcessLifecycleOwner.get().lifecycle)
 
     // Application-scoped scope: lives as long as the process. SupervisorJob ensures
     // one cancelled child does not tear down sibling timers.
@@ -129,7 +153,7 @@ class AutoLockManager @Inject constructor(
     }
 
     init {
-        ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+        processLifecycle.addObserver(this)
         scope.launch {
             authRepository.isUnlocked().collect { unlocked ->
                 isVaultUnlocked = unlocked
@@ -141,6 +165,10 @@ class AutoLockManager @Inject constructor(
                     backgroundJob = null
                     selectorHoldJob = null
                     selectorHoldActive = false
+                } else if (!inForeground && !pickerActive && !selectorHoldActive) {
+                    // The vault opened while the app is in the background: what onStop
+                    // would do now, with the same exceptions (see the class KDoc).
+                    startBackgroundLock()
                 } else {
                     resetIdleTimer()
                 }

@@ -434,13 +434,16 @@ class AuthRepositoryImpl @Inject constructor(
             )
 
             password.fill(' ')
-            keyHolder.setKey(vaultKey)
             // Install the SK into the in-memory holder so subsequent reads
             // (Emergency Kit PDF render, V5 backup writes) can call
             // `holder.withBytesOrNull { sk -> ... }` for the duration of this
             // unlocked session. The holder copies its input, so the caller's
-            // array is independent.
+            // array is independent. It comes before setKey, as in the unlocks:
+            // a lock that follows the open at once, such as the auto-lock of a
+            // vault that opens in the background, then clears it too. Its length
+            // check cannot fail here: the length was checked above.
             secretKeyHolder.setBytes(secretKey)
+            keyHolder.setKey(vaultKey)
         }
     }
 
@@ -545,11 +548,11 @@ class AuthRepositoryImpl @Inject constructor(
             )
 
             password.fill(' ')
-            keyHolder.setKey(vaultKey)
             // Install the SK into the in-memory holder so the unlocked session
             // can write fresh V5 backups and render the Emergency Kit without a
-            // re-unlock.
+            // re-unlock. Before setKey, as in setupMasterPasswordWithSecretKey.
             secretKeyHolder.setBytes(secretKey)
+            keyHolder.setKey(vaultKey)
         }
     }
 
@@ -718,9 +721,9 @@ class AuthRepositoryImpl @Inject constructor(
 
     /**
      * Opens the vault after the biometric prompt that the caller showed has passed. Under the
-     * auth lock, in this order: the open of the stored vault key; then the vault opens
-     * ([VaultKeyHolder.setKey]); and last the Secret Key goes into its holder, best effort
-     * ([loadSecretKeyIntoHolderIfEnabled]).
+     * auth lock, in this order: the open of the stored vault key; the Secret Key goes into its
+     * holder, best effort ([loadSecretKeyIntoHolderIfEnabled]); and last the vault opens
+     * ([VaultKeyHolder.setKey]).
      *
      * So the unlock either fails with nothing opened, or opens the vault and succeeds: once
      * the vault is open, nothing can turn the result into an error. Only an Error can still
@@ -730,22 +733,26 @@ class AuthRepositoryImpl @Inject constructor(
         migrationComplete.await()
         guard.mutex.withLock {
             refuseWhileFailedClosed()
-            keyHolder.setKey(unwrapStoredKey())
+            val vaultKey = unwrapStoredKey()
             loadSecretKeyIntoHolderIfEnabled()
+            keyHolder.setKey(vaultKey)
         }
     }
 
     /**
-     * Puts the Secret Key in its holder once a PIN or biometric unlock has opened the vault,
-     * when Secret Key is enabled on this device. The rest of the session reads it from there,
-     * as the Emergency Kit and the encrypted backup export do.
+     * Puts the Secret Key in its holder, when Secret Key is enabled on this device, right
+     * before a PIN or biometric unlock opens the vault. The rest of the session reads it from
+     * there, as the Emergency Kit and the encrypted backup export do. It comes before the
+     * open, as in the master-password unlock: a lock that follows the open at once, such as
+     * the auto-lock of a vault that opens in the background, then clears it with the vault
+     * key.
      *
-     * Best effort: the vault is open by now, so a Secret Key that cannot be read, or that the
-     * holder refuses, does not fail the unlock. The holder then does not get it, and the
-     * failure is logged by its class name only; an Error still propagates. When Secret Key is
-     * enabled but the wrapper holds no key, the holder does not get one either, and nothing
-     * is logged, as before. The bytes read are zeroed on every path; the holder keeps a copy
-     * of its own.
+     * Best effort: every step that can fail the unlock has passed by now, so a Secret Key
+     * that cannot be read, or that the holder refuses, does not fail the unlock. The holder
+     * then does not get it, the vault opens all the same, and the failure is logged by its
+     * class name only; an Error still propagates. When Secret Key is enabled but the wrapper
+     * holds no key, the holder does not get one either, and nothing is logged, as before. The
+     * bytes read are zeroed on every path; the holder keeps a copy of its own.
      */
     private fun loadSecretKeyIntoHolderIfEnabled() {
         var secretKey: ByteArray? = null
@@ -862,8 +869,8 @@ class AuthRepositoryImpl @Inject constructor(
     /**
      * Opens the vault with the PIN. Under the auth lock, in this order: the PIN check; the
      * open of the stored vault key; the upgrade of an older PIN check, whose failure never
-     * fails the unlock; then the vault opens ([VaultKeyHolder.setKey]); and last the Secret
-     * Key goes into its holder, best effort ([loadSecretKeyIntoHolderIfEnabled]).
+     * fails the unlock; the Secret Key goes into its holder, best effort
+     * ([loadSecretKeyIntoHolderIfEnabled]); and last the vault opens ([VaultKeyHolder.setKey]).
      *
      * So the unlock either fails with nothing opened, or opens the vault and succeeds: once
      * the vault is open, nothing can turn the result into an error. Only a throw can still
@@ -910,9 +917,10 @@ class AuthRepositoryImpl @Inject constructor(
                         }
                     }
 
-                    // The vault opens only now, after every step that can fail the unlock.
-                    keyHolder.setKey(vaultKey)
+                    // The vault opens only now, after every step that can fail the unlock,
+                    // and after the best-effort load of the Secret Key into its holder.
                     loadSecretKeyIntoHolderIfEnabled()
+                    keyHolder.setKey(vaultKey)
                 } finally {
                     pinCopy?.fill(' ')
                     pin.fill(' ')

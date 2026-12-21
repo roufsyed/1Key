@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.roufsyed.onekey.core.di.ApplicationScope
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
@@ -14,7 +15,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Defence-in-depth backstop for the inactivity auto-lock.
+ * Defence-in-depth backstop for the inactivity auto-lock: locks the vault when the
+ * screen turns off, and when the vault finishes opening while the screen is off.
  *
  * Why this exists alongside the per-surface `Modifier.lockAware()` compensation:
  * the in-app touch / IME ping correctly resets the inactivity timer for everything
@@ -38,6 +40,14 @@ import javax.inject.Singleton
  * is already locked is a cheap no-op rather than a redundant DB write. The
  * `authRepository.lock()` itself is also idempotent - this gate is purely an
  * optimisation.
+ *
+ * A vault that finishes opening while the screen is off is locked at once too, as
+ * the broadcast would have done: when the power button is pressed while an unlock
+ * still derives its key, the broadcast finds the vault locked and does nothing.
+ * So [register] also watches `keyHolder.isUnlocked` and locks the vault when it
+ * opens while [PowerManager.isInteractive] is false. The system sends
+ * `ACTION_SCREEN_OFF` whenever that state turns false (see its documentation), so
+ * both halves take the same state for "screen off".
  */
 @Singleton
 class ScreenOffLockReceiver @Inject constructor(
@@ -59,6 +69,9 @@ class ScreenOffLockReceiver @Inject constructor(
     }
 
     /**
+     * Registers the receiver and starts the watch on a vault that opens while the
+     * screen is off (see the class KDoc).
+     *
      * Idempotent. Safe to call multiple times - the second registration would
      * leak duplicate receivers, so guard with [registered]. In practice
      * [register] is called exactly once from [com.roufsyed.onekey.OneKeyApp.onCreate].
@@ -75,6 +88,14 @@ class ScreenOffLockReceiver @Inject constructor(
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         registered = true
+        // Every Android device has the power service; were it ever missing, the
+        // broadcast above would still lock the vault at each screen-off.
+        val powerManager = context.getSystemService(PowerManager::class.java) ?: return
+        appScope.launch {
+            keyHolder.isUnlocked.collect { unlocked ->
+                if (unlocked && !powerManager.isInteractive) authRepository.lock()
+            }
+        }
     }
 
     @Volatile private var registered = false

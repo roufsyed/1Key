@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -72,10 +73,11 @@ import javax.crypto.SecretKey
  *
  * The result and the vault agree on a PIN or biometric unlock too. A PIN unlock runs the PIN
  * check, the open of the stored vault key and the upgrade of an older PIN check, whose failure
- * never fails the unlock; a biometric unlock runs only the open. Then the vault opens, and only
- * after that is the Secret Key read for its holder, best effort: a Secret Key that cannot be
- * read stays out of the holder and does not fail the unlock (owner decision D7-A). A PIN
- * unlock zeroes the typed PIN and its own copy of it on every path.
+ * never fails the unlock; a biometric unlock runs only the open. Then the Secret Key is read for
+ * its holder, best effort: a Secret Key that cannot be read stays out of the holder and does not
+ * fail the unlock (owner decision D7-A). Only after that does the vault open, as in the
+ * master-password unlock. A PIN unlock zeroes the typed PIN and its own copy of it on every
+ * path.
  *
  * Runs the real repository on [SimulatedDiskPrefs], whose saves can be made to fail.
  * [TestCrypto] stands in for the Keystore keys and Argon2id, [InMemorySkWrapper] for the
@@ -512,9 +514,9 @@ class AuthRepositoryImplUnlockTest {
             val what = unlock.label
             newDevice()
             val vaultKey = lockedVaultWithAPin()
-            // A Secret Key of 15 bytes in the wrapper: the holder throws on it, once the vault
-            // is open. The real wrap refuses such a key (SecretKeyKeystoreWrapper.wrap requires
-            // 16 bytes), so this stands in for any throw of the holder.
+            // A Secret Key of 15 bytes in the wrapper: the holder throws on it, right before
+            // the vault opens. The real wrap refuses such a key (SecretKeyKeystoreWrapper.wrap
+            // requires 16 bytes), so this stands in for any throw of the holder.
             skWrapper.wrap(secretKey.copyOf(SecretKeyHolder.SECRET_KEY_RAW_LENGTH - 1), targetVersion = 1)
             val logsBefore = repositoryLogs().size
 
@@ -530,7 +532,7 @@ class AuthRepositoryImplUnlockTest {
         }
     }
 
-    @Test fun a_pin_or_biometric_unlock_opens_the_vault_after_any_upgrade_and_before_it_reads_the_secret_key() =
+    @Test fun a_pin_or_biometric_unlock_reads_the_secret_key_after_any_upgrade_and_opens_the_vault_last() =
         runBlocking {
             for (unlock in Unlock.entries) {
                 val what = unlock.label
@@ -545,16 +547,39 @@ class AuthRepositoryImplUnlockTest {
                     if (key == SP_PIN_HASH) note("a save of $key")
                 }
                 skWrapper.onUnwrap = { note("a read of the Secret Key") }
+                // Unconfined, so the note of the open is taken inside setKey, before anything
+                // that comes after it runs.
+                val watch = newScope().launch(Dispatchers.Unconfined) {
+                    keyHolder.isUnlocked.collect { unlocked -> if (unlocked) note("the open") }
+                }
 
                 val result = unlock.attempt()
+                watch.cancel()
 
                 assertOpened(what, result, vaultKey, withASecretKey = true)
                 val expected = buildList {
                     if (unlock == Unlock.PIN) add("a save of $SP_PIN_HASH: vault open false, Secret Key held false")
-                    add("a read of the Secret Key: vault open true, Secret Key held false")
+                    add("a read of the Secret Key: vault open false, Secret Key held false")
+                    add("the open: vault open true, Secret Key held true")
                 }
                 assertEquals("$what: the steps, in order", expected, steps)
             }
+        }
+
+    @Test fun a_biometric_unlock_whose_stored_vault_key_cannot_be_opened_fails_before_it_reads_the_secret_key() =
+        runBlocking {
+            // For the PIN unlock this is a case of every_pin_unlock_zeroes_the_typed_pin_and_each_copy_of_it.
+            lockedVaultWithASecretKey()
+            crypto.loseAlias(KEYSTORE_ALIAS_V2)
+
+            val result = repo.unlockWithBiometric()
+
+            assertFailedWithNothingOpen(
+                "a biometric unlock whose stored vault key cannot be opened",
+                result,
+                "V2 Keystore key not found - vault may need repair",
+            )
+            assertTrue("It must not have read the Secret Key", skWrapper.unwrapped.isEmpty())
         }
 
     @Test fun a_pin_unlock_whose_pin_check_upgrade_fails_still_opens_the_vault() = runBlocking {

@@ -3,6 +3,7 @@ package com.roufsyed.onekey.testing
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
 import com.roufsyed.onekey.core.domain.model.InactivityLockTimeout
 import com.roufsyed.onekey.core.domain.model.MasterPasswordInterval
 import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
@@ -26,8 +27,10 @@ import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthViewModel
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import java.lang.reflect.Proxy
 
@@ -76,6 +79,8 @@ internal class FakeUnlockSettings : AppPreferencesRepository by unused() {
     override fun getLastMasterPasswordTimestamp(): Flow<Long> = flowOf(0L)
     override suspend fun setLastMasterPasswordTimestamp(timestamp: Long) = Unit
     override fun getInactivityLockTimeout(): Flow<InactivityLockTimeout> = flowOf(InactivityLockTimeout.NEVER)
+    // Never answers: these tests start no app, so to AutoLockManager every unlock is one in the background.
+    override fun getBackgroundLockTimeout(): Flow<BackgroundLockTimeout> = flow { awaitCancellation() }
     override fun isShowFavourites(): Flow<Boolean> = flowOf(true)
     override fun isShowPasskeys(): Flow<Boolean> = flowOf(true)
     override fun isRestoreLastScreenOnUnlock(): Flow<Boolean> = flowOf(false)
