@@ -135,7 +135,7 @@ fun LockScreen(
                 launch {
                     appViewModel.unlockPhase.first { it is UnlockTransitionPhase.Held }
                     delay(UnlockTransitionTimings.POST_HELD_NAV_BUFFER_MS)
-                    onUnlocked()
+                    if (viewModel.confirmStillOpen()) onUnlocked()
                 }
             }
         } else {

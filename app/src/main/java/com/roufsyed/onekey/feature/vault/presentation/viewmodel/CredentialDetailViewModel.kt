@@ -314,10 +314,11 @@ class CredentialDetailViewModel @Inject constructor(
                     if (result.exception is VaultLockedException) {
                         // Vault auto-locked between editor open and Save tap. Don't surface
                         // the cryptic "Vault is locked" message - NavGraph's
-                        // LaunchedEffect(isUnlocked) routes to LockScreen on the next
-                        // recomposition. Leaving uiState on Success(isEditing=true) means
-                        // that with restoreLastScreenOnUnlock enabled, the user lands back
-                        // on this editor with their typed values still in rememberSaveable.
+                        // LockScreenRedirect goes to LockScreen whenever the vault is locked
+                        // under a screen like this one. Leaving uiState on
+                        // Success(isEditing=true) means that with restoreLastScreenOnUnlock
+                        // enabled, the user lands back on this editor with their typed
+                        // values still in rememberSaveable.
                         return@launch
                     }
                     _uiState.value = CredentialDetailUiState.Error(result.message ?: "Save failed")

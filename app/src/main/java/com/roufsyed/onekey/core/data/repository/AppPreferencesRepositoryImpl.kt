@@ -219,6 +219,9 @@ class AppPreferencesRepositoryImpl @Inject constructor(
     override fun isRestoreLastScreenOnUnlock(): Flow<Boolean> =
         prefs.map { it[KEY_RESTORE_LAST_SCREEN_ON_UNLOCK] ?: false }.distinctUntilChanged()
 
+    override suspend fun isRestoreLastScreenOnUnlockDirect(): Boolean =
+        dataStore.data.first()[KEY_RESTORE_LAST_SCREEN_ON_UNLOCK] ?: false
+
     override suspend fun setRestoreLastScreenOnUnlock(enabled: Boolean) {
         dataStore.edit { it[KEY_RESTORE_LAST_SCREEN_ON_UNLOCK] = enabled }
     }

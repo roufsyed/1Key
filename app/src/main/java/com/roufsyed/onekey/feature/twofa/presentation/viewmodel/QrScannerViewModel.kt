@@ -105,8 +105,8 @@ class QrScannerViewModel @Inject constructor(
                 is AppResult.Success -> _state.value = ScanState.Saved
                 is AppResult.Error -> {
                     if (result.exception is VaultLockedException) {
-                        // Vault auto-locked between scan and save. NavGraph routes to
-                        // LockScreen on the next recomposition; leaving state on Saving
+                        // Vault auto-locked between scan and save. NavGraph's
+                        // LockScreenRedirect goes to LockScreen; leaving state on Saving
                         // avoids a misleading snackbar with the raw exception message.
                         return@launch
                     }

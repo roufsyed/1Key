@@ -170,8 +170,8 @@ fun SettingsSecretKeyScreen(
                 }
                 SecretKeySettingsEvent.VaultLocked -> {
                     // Lock screen takes over via VaultKeyHolder.lock(); the
-                    // navigation is owned by OneKeyNavGraph's isUnlocked
-                    // LaunchedEffect. We just clear local dialog state.
+                    // navigation is owned by OneKeyNavGraph's
+                    // LockScreenRedirect. We just clear local dialog state.
                     showEnableDialog = false
                     showRotateDialog = false
                     showDisableDialog = false

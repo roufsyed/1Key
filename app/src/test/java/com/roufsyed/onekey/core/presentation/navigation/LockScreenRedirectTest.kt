@@ -1,0 +1,366 @@
+package com.roufsyed.onekey.core.presentation.navigation
+
+import android.app.Application
+import android.os.Bundle
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.ComposeNavigator
+import androidx.navigation.compose.composable
+import androidx.navigation.createGraph
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/**
+ * [showLockScreenWhenLocked] on a real NavController, without a composition, and the ways in which
+ * a late tap or late work could take the Lock screen away. What the redirect resumes with waits
+ * until [runCurrent], as it waits for the main thread in the app, so each test decides what has
+ * happened by the time the redirect looks. LockScreenRedirectCompositionTest covers the composable
+ * around it.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class LockScreenRedirectTest {
+
+    private val vaultOpen = MutableStateFlow(true)
+
+    /** "Pick up where you left off". */
+    private var keepBackStack: suspend () -> Boolean = { false }
+
+    // ── locks ────────────────────────────────────────────────────────────────
+
+    @Test fun a_lock_shows_the_Lock_screen_and_drops_the_screens() = runTest {
+        val nav = controller(VAULT, SETTINGS, SECURITY).also { redirect(it) }
+        assertEquals("While open", listOf(VAULT, SETTINGS, SECURITY), nav.routes())
+
+        vaultOpen.value = false
+        runCurrent()
+
+        assertEquals(listOf(LOCK), nav.routes())
+    }
+
+    @Test fun a_lock_keeps_the_screens_with_pick_up_where_you_left_off() = runTest {
+        keepBackStack = { true }
+        val nav = controller(VAULT, SETTINGS, SECURITY).also { redirect(it) }
+
+        vaultOpen.value = false
+        runCurrent()
+
+        assertEquals(listOf(VAULT, SETTINGS, SECURITY, LOCK), nav.routes())
+    }
+
+    @Test fun a_lock_leaves_the_Lock_screen_and_onboarding_as_they_are() = runTest {
+        for (screen in listOf(LOCK, ONBOARDING)) {
+            vaultOpen.value = true
+            val nav = controller(screen).also { redirect(it) }
+            val entry = nav.currentBackStackEntry!!.id
+
+            vaultOpen.value = false
+            runCurrent()
+
+            assertEquals(listOf(screen), nav.routes())
+            assertEquals("The same $screen", entry, nav.currentBackStackEntry!!.id)
+        }
+    }
+
+    // ── screens that come up while the vault is locked ───────────────────────
+
+    @Test fun a_restored_back_stack_is_covered_when_the_vault_is_locked() = runTest {
+        val saved = controller(VAULT, SETTINGS).saveState()
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = false
+            // A new process starts at the Lock screen, but the restored back stack wins.
+            val nav = controller(LOCK, restored = saved)
+            assertEquals("Restored", listOf(VAULT, SETTINGS), nav.routes())
+
+            redirect(nav)
+
+            assertEquals(if (keep) listOf(VAULT, SETTINGS, LOCK) else listOf(LOCK), nav.routes())
+        }
+    }
+
+    @Test fun a_restored_back_stack_stays_when_the_vault_is_open() = runTest {
+        val nav = controller(LOCK, restored = controller(VAULT, SETTINGS).saveState())
+
+        redirect(nav)
+
+        assertEquals(listOf(VAULT, SETTINGS), nav.routes())
+    }
+
+    @Test fun the_end_of_onboarding_goes_to_the_Lock_screen_when_the_new_vault_is_locked() = runTest {
+        vaultOpen.value = false
+        val nav = controller(ONBOARDING).also { redirect(it) }
+
+        nav.navigate(VAULT) { popUpTo(ONBOARDING) { inclusive = true } }
+        runCurrent()
+
+        assertEquals(listOf(LOCK), nav.routes())
+    }
+
+    @Test fun a_screen_that_a_pop_uncovers_right_after_the_lock_is_covered() = runTest {
+        keepBackStack = { true }
+        val nav = controller(VAULT, SETTINGS, SECURITY).also { redirect(it) }
+
+        vaultOpen.value = false
+        nav.popBackStack()
+        runCurrent()
+
+        assertEquals(listOf(VAULT, SETTINGS, LOCK), nav.routes())
+    }
+
+    @Test fun the_scanner_stays_over_onboarding_and_goes_under_the_Lock_screen_over_Backup() = runTest {
+        vaultOpen.value = false
+        val signUp = controller(ONBOARDING).also { redirect(it) }
+        signUp.navigate(SCANNER)
+        runCurrent()
+        assertEquals("From onboarding", listOf(ONBOARDING, SCANNER), signUp.routes())
+
+        vaultOpen.value = true
+        val import = controller(VAULT, BACKUP).also { redirect(it) }
+        import.navigate(SCANNER)
+        runCurrent()
+        assertEquals("From Backup, open", listOf(VAULT, BACKUP, SCANNER), import.routes())
+
+        vaultOpen.value = false
+        runCurrent()
+        assertEquals("From Backup, locked", listOf(LOCK), import.routes())
+    }
+
+    // ── unlocks ──────────────────────────────────────────────────────────────
+
+    @Test fun an_unlock_is_never_sent_back_whichever_change_is_noticed_first() = runTest {
+        for (vaultFirst in listOf(true, false)) {
+            vaultOpen.value = false
+            val nav = controller(LOCK).also { redirect(it) }
+
+            vaultOpen.value = true
+            if (vaultFirst) runCurrent()
+            nav.handOver()
+            runCurrent()
+
+            assertEquals("Vault noticed first: $vaultFirst", listOf(VAULT), nav.routes())
+        }
+    }
+
+    @Test fun an_unlock_that_a_lock_overtook_ends_on_the_Lock_screen() = runTest {
+        vaultOpen.value = false
+        val nav = controller(LOCK).also { redirect(it) }
+
+        // Open for less time than it takes to notice, then the unlock screen hands over.
+        vaultOpen.value = true
+        vaultOpen.value = false
+        nav.handOver()
+        runCurrent()
+
+        assertEquals(listOf(LOCK), nav.routes())
+    }
+
+    @Test fun a_vault_that_is_open_again_is_not_taken_for_locked() = runTest {
+        val nav = controller(VAULT, SETTINGS).also { redirect(it) }
+
+        vaultOpen.value = false
+        vaultOpen.value = true
+        runCurrent()
+
+        assertEquals(listOf(VAULT, SETTINGS), nav.routes())
+    }
+
+    // ── while the setting is read ────────────────────────────────────────────
+
+    @Test fun the_screens_are_kept_or_dropped_only_once_the_setting_is_known() = runTest {
+        val setting = CompletableDeferred<Boolean>()
+        keepBackStack = { setting.await() }
+        val nav = controller(VAULT, SETTINGS).also { redirect(it) }
+
+        vaultOpen.value = false
+        runCurrent()
+        assertEquals("Not known yet", listOf(VAULT, SETTINGS), nav.routes())
+
+        setting.complete(true)
+        runCurrent()
+        assertEquals(listOf(VAULT, SETTINGS, LOCK), nav.routes())
+    }
+
+    @Test fun a_vault_opened_while_the_setting_is_read_is_left_alone_until_the_next_lock() = runTest {
+        val setting = CompletableDeferred<Boolean>()
+        keepBackStack = { setting.await() }
+        val nav = controller(VAULT, SETTINGS).also { redirect(it) }
+        vaultOpen.value = false
+        runCurrent()
+
+        vaultOpen.value = true
+        setting.complete(false)
+        runCurrent()
+        assertEquals("Open again", listOf(VAULT, SETTINGS), nav.routes())
+
+        vaultOpen.value = false
+        runCurrent()
+        assertEquals("Next lock", listOf(LOCK), nav.routes())
+    }
+
+    /** "Delete vault" locks the vault first, and then replaces the screens with onboarding. */
+    @Test fun onboarding_that_comes_up_while_the_setting_is_read_stays() = runTest {
+        val setting = CompletableDeferred<Boolean>()
+        keepBackStack = { setting.await() }
+        val nav = controller(VAULT, SETTINGS).also { redirect(it) }
+        vaultOpen.value = false
+        runCurrent()
+
+        // The setting's answer is first in line, before the new screen is noticed.
+        setting.complete(false)
+        nav.navigate(ONBOARDING) { popUpTo(nav.graph.id) { inclusive = true } }
+        runCurrent()
+
+        assertEquals(listOf(ONBOARDING), nav.routes())
+    }
+
+    // ── one Lock screen, and it stays ────────────────────────────────────────
+
+    @Test fun a_screen_that_comes_up_over_the_Lock_screen_goes_again() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = true
+            val nav = controller(VAULT, SETTINGS).also { redirect(it) }
+            vaultOpen.value = false
+            runCurrent()
+            val locked = nav.routes()
+            val lockEntry = nav.currentBackStackEntry!!.id
+
+            nav.navigate(EMERGENCY_KIT)
+            runCurrent()
+
+            assertEquals("Kept: $keep", locked, nav.routes())
+            assertEquals("The same Lock screen", lockEntry, nav.currentBackStackEntry!!.id)
+        }
+    }
+
+    @Test fun work_that_ends_under_the_Lock_screen_leaves_it_up_and_its_own_screen_goes_after_the_unlock() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = true
+            val nav = controller(VAULT, SETTINGS, SETUP_PIN).also { redirect(it) }
+            val pinScreen = nav.currentBackStackEntry!!
+            val whenSaved = { nav.popIfOnTop(pinScreen) }
+            assertTrue("Before the lock", nav.isOnTop(pinScreen))
+            vaultOpen.value = false
+            runCurrent()
+
+            whenSaved()
+            runCurrent()
+
+            assertFalse("Under the Lock screen", nav.isOnTop(pinScreen))
+            assertEquals(if (keep) listOf(VAULT, SETTINGS, SETUP_PIN, LOCK) else listOf(LOCK), nav.routes())
+            if (!keep) continue
+
+            vaultOpen.value = true
+            nav.popBackStack(LOCK, inclusive = true)
+            whenSaved()
+            runCurrent()
+
+            assertEquals("After the unlock", listOf(VAULT, SETTINGS), nav.routes())
+        }
+    }
+
+    @Test fun a_second_tap_on_Back_leaves_the_screen_below_alone() {
+        val nav = controller(VAULT, SETTINGS, SECURITY)
+        val security = nav.currentBackStackEntry!!
+
+        // The first one closes the screen, which still takes taps while it fades out.
+        repeat(2) { nav.popIfOnTop(security) }
+
+        assertEquals(listOf(VAULT, SETTINGS), nav.routes())
+    }
+
+    // ── the bottom bar, which takes taps until it has slid out ───────────────
+
+    @Test fun a_tab_tapped_right_after_a_lock_does_not_save_the_Lock_screen_with_the_tab_it_leaves() = runTest {
+        keepBackStack = { true }
+        val nav = controller(VAULT).also { redirect(it) }
+        nav.navigateToTab(SETTINGS)
+        vaultOpen.value = false
+        runCurrent()
+
+        nav.navigateToTab(TWO_FA)
+        runCurrent()
+        assertEquals("Locked", listOf(VAULT, SETTINGS, LOCK), nav.routes())
+
+        vaultOpen.value = true
+        nav.popBackStack(LOCK, inclusive = true)
+        nav.navigateToTab(TWO_FA)
+        nav.navigateToTab(SETTINGS)
+        runCurrent()
+        assertEquals("Open, back on the tab from before the lock", listOf(VAULT, SETTINGS), nav.routes())
+    }
+
+    @Test fun a_tab_tapped_right_after_Delete_vault_leaves_onboarding_alone() = runTest {
+        val nav = controller(VAULT, SETTINGS).also { redirect(it) }
+        vaultOpen.value = false
+        nav.navigate(ONBOARDING) { popUpTo(nav.graph.id) { inclusive = true } }
+
+        nav.navigateToTab(TWO_FA)
+        runCurrent()
+
+        assertEquals(listOf(ONBOARDING), nav.routes())
+    }
+
+    @Test fun a_tab_tapped_right_after_another_screen_opened_still_opens() {
+        val nav = controller(VAULT, SETTINGS, SECURITY)
+
+        nav.navigateToTab(TWO_FA)
+
+        assertEquals(listOf(VAULT, TWO_FA), nav.routes())
+    }
+
+    // ── harness ──────────────────────────────────────────────────────────────
+
+    /** A back stack of [start] and [others], or the one in [restored]. */
+    private fun controller(start: String, vararg others: String, restored: Bundle? = null): NavHostController =
+        NavHostController(RuntimeEnvironment.getApplication()).apply {
+            navigatorProvider.addNavigator(ComposeNavigator())
+            restored?.let { restoreState(it) }
+            graph = createGraph(startDestination = start) {
+                for (route in ROUTES) composable(route) {}
+            }
+            others.forEach { navigate(it) }
+        }
+
+    /** Runs the redirect on [nav] until the test ends, up to where it waits for something. */
+    private fun TestScope.redirect(nav: NavHostController) {
+        backgroundScope.launch { nav.showLockScreenWhenLocked(vaultOpen) { keepBackStack() } }
+        runCurrent()
+    }
+
+    /** What the Lock screen does after its unlock animation, with "Pick up where you left off" off. */
+    private fun NavHostController.handOver() = navigate(VAULT) { popUpTo(LOCK) { inclusive = true } }
+
+    private fun NavHostController.routes(): List<String> =
+        currentBackStack.value.mapNotNull { it.destination.route }
+
+    private companion object {
+        val LOCK = Screen.Lock.route
+        val ONBOARDING = Screen.Onboarding.route
+        val VAULT = Screen.Vault.route
+        val TWO_FA = Screen.TwoFaList.route
+        val SETTINGS = Screen.Settings.route
+        val SECURITY = Screen.SettingsSecurity.route
+        val SETUP_PIN = Screen.SetupPin.route
+        val EMERGENCY_KIT = Screen.SettingsSecretKeyEmergencyKit.route
+        val BACKUP = Screen.Backup.route
+        val SCANNER = Screen.SecretKeyImportScanner.route
+        val ROUTES =
+            listOf(LOCK, ONBOARDING, VAULT, TWO_FA, SETTINGS, SECURITY, SETUP_PIN, EMERGENCY_KIT, BACKUP, SCANNER)
+    }
+}

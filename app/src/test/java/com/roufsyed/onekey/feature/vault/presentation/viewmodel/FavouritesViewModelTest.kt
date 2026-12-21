@@ -517,6 +517,7 @@ class FavouritesViewModelTest {
         override suspend fun setShowPasskeys(show: Boolean) = error("unused")
         override suspend fun setRecycleBinRetention(retention: RecycleBinRetention) = error("unused")
         override fun isRestoreLastScreenOnUnlock(): Flow<Boolean> = error("unused")
+        override suspend fun isRestoreLastScreenOnUnlockDirect(): Boolean = error("unused")
         override suspend fun setRestoreLastScreenOnUnlock(enabled: Boolean) = error("unused")
         override fun isAutofillEnabled(): Flow<Boolean> = error("unused")
         override suspend fun setAutofillEnabled(enabled: Boolean) = error("unused")

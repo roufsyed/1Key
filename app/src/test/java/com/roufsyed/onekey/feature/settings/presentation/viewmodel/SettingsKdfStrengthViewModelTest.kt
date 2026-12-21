@@ -640,6 +640,7 @@ class SettingsKdfStrengthViewModelTest {
         override fun isRecycleBinEnabled(): Flow<Boolean> = recycleEnabled
         override suspend fun setRecycleBinEnabled(enabled: Boolean) { recycleEnabled.value = enabled }
         override fun isRestoreLastScreenOnUnlock(): Flow<Boolean> = restoreLastScreen
+        override suspend fun isRestoreLastScreenOnUnlockDirect(): Boolean = restoreLastScreen.value
         override suspend fun setRestoreLastScreenOnUnlock(enabled: Boolean) { restoreLastScreen.value = enabled }
         override fun isAutofillEnabled(): Flow<Boolean> = flowOf(true)
         override suspend fun setAutofillEnabled(enabled: Boolean) = Unit

@@ -15,6 +15,7 @@ import com.roufsyed.onekey.core.presentation.message.appMessageDisplay
 import com.roufsyed.onekey.feature.sync.domain.SyncEngine
 import com.roufsyed.onekey.feature.sync.domain.SyncState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -26,7 +27,7 @@ import javax.inject.Inject
 @HiltViewModel
 class AppViewModel @Inject constructor(
     authRepository: AuthRepository,
-    appPrefs: AppPreferencesRepository,
+    private val appPrefs: AppPreferencesRepository,
     private val purgeExpiredRecycleBin: PurgeExpiredRecycleBinUseCase,
     private val restoreFromRecycleBin: RestoreFromRecycleBinUseCase,
     private val syncEngine: SyncEngine,
@@ -36,6 +37,9 @@ class AppViewModel @Inject constructor(
 
     val isUnlocked: StateFlow<Boolean> = authRepository.isUnlocked()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** Whether the vault is open, from the vault itself: [isUnlocked] is a copy that follows a moment later. */
+    val vaultOpen: Flow<Boolean> = authRepository.isUnlocked()
 
     val isShowFavourites: StateFlow<Boolean> = appPrefs.isShowFavourites()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -75,6 +79,13 @@ class AppViewModel @Inject constructor(
             }
         }
     }
+
+    /**
+     * Whether a lock leaves the open screens in place under the Lock screen, to return to
+     * after unlock. Read from the store itself, because [isRestoreLastScreenOnUnlock] is off
+     * until the store has loaded.
+     */
+    suspend fun keepsScreensOnLock(): Boolean = appPrefs.isRestoreLastScreenOnUnlockDirect()
 
     fun dismissSyncChip() = syncEngine.dismissChip()
 

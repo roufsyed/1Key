@@ -246,8 +246,8 @@ class TwoFaListViewModel @Inject constructor(
      *   is true, but defence-in-depth here catches anything that bypasses the UI.
      *
      * Vault locking mid-generate maps to [VaultLockedException] from the save
-     * path; we swallow it because NavGraph routes to LockScreen on the next
-     * recomposition. The counter has not been advanced (the transaction failed
+     * path; we swallow it because NavGraph's LockScreenRedirect goes to
+     * LockScreen. The counter has not been advanced (the transaction failed
      * before the UPDATE committed), so no desync.
      */
     fun generateNextHotpCode(entry: HotpListEntry) {

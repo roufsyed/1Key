@@ -1,5 +1,6 @@
 package com.roufsyed.onekey.core.presentation.navigation
 
+import android.app.Activity
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutLinearInEasing
@@ -26,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
@@ -195,27 +197,15 @@ fun OneKeyNavGraph(
         }
     }
 
-    // Navigate to Lock whenever the vault locks mid-session.
-    // Skip if already on Lock or Onboarding to avoid redundant navigation.
+    // Navigate to Lock whenever the vault is locked under a screen that needs it open.
     // When "restore last screen" is enabled we just push Lock on top of the existing
     // back stack - popping it on unlock returns the user to whatever they were on.
-    // When disabled we pop back to start (Vault) so unlock always lands on Vault.
-    LaunchedEffect(isUnlocked) {
-        if (!isUnlocked &&
-            currentRoute != null &&
-            currentRoute != Screen.Lock.route &&
-            currentRoute != Screen.Onboarding.route
-        ) {
-            navController.navigate(Screen.Lock.route) {
-                // Reuse the existing Lock entry if it's already on top so a brief
-                // isUnlocked oscillation can't stack multiple Lock entries.
-                launchSingleTop = true
-                if (!restoreLastScreenOnUnlock) {
-                    popUpTo(navController.graph.id) { inclusive = false }
-                }
-            }
-        }
-    }
+    // When disabled we drop the back stack so unlock always lands on Vault.
+    LockScreenRedirect(
+        navController = navController,
+        vaultOpen = appViewModel.vaultOpen,
+        keepBackStack = appViewModel::keepsScreensOnLock,
+    )
 
     // If Favourites is hidden while the user is on that tab, bounce them to Vault.
     LaunchedEffect(isShowFavourites) {
@@ -277,6 +267,25 @@ fun OneKeyNavGraph(
 
                 composable(Screen.Onboarding.route) { backStackEntry ->
                     val vm = hiltViewModel<AuthViewModel>()
+                    val onSetupComplete = {
+                        navController.navigate(Screen.Vault.route) {
+                            popUpTo(Screen.Onboarding.route) { inclusive = true }
+                        }
+                    }
+                    // A back stack restored after Android closed the app can still hold the
+                    // sign-up of a vault that exists by now. It must not start again.
+                    val setupWasAlreadyComplete by vm.setupWasAlreadyComplete.collectAsStateWithLifecycle()
+                    if (setupWasAlreadyComplete) {
+                        LaunchedEffect(Unit) {
+                            // Android can also close only the activity under the sign-up's file
+                            // picker, as the developer option "Don't keep activities" does. The
+                            // picker's result then finds no screen to receive it, so the picker's
+                            // hold on auto-lock has to end here.
+                            vm.notifyPickerDone()
+                            onSetupComplete()
+                        }
+                        return@composable
+                    }
                     // SavedStateHandle landing pad for the SK scanner's
                     // result. When the scanner pops it writes the
                     // canonical SK string under SK_IMPORT_SCAN_RESULT_KEY;
@@ -287,11 +296,7 @@ fun OneKeyNavGraph(
                         .remove(SK_IMPORT_SCAN_RESULT_KEY)
                     OnboardingScreen(
                         viewModel = vm,
-                        onSetupComplete = {
-                            navController.navigate(Screen.Vault.route) {
-                                popUpTo(Screen.Onboarding.route) { inclusive = true }
-                            }
-                        },
+                        onSetupComplete = onSetupComplete,
                         onScanEmergencyKitQr = {
                             navController.navigate(Screen.SecretKeyImportScanner.route)
                         },
@@ -301,6 +306,10 @@ fun OneKeyNavGraph(
 
                 composable(Screen.Lock.route) {
                     val vm = hiltViewModel<AuthViewModel>()
+                    val activity = LocalContext.current as? Activity
+                    // To the background, as Android 12 and later do on Back themselves: the
+                    // screens under Lock stay for after the unlock.
+                    LockScreenBackHandler(navController, leaveApp = { activity?.moveTaskToBack(true) })
                     LockScreen(
                         viewModel = vm,
                         appViewModel = appViewModel,
@@ -367,7 +376,7 @@ fun OneKeyNavGraph(
                     val passkeyMovedTo by remember(movedResults) { PasskeyMovedResult.observe(movedResults) }
                         .collectAsStateWithLifecycle()
                     CredentialDetailScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(backStackEntry) },
                         onDeleted = { kind, credentialId ->
                             // Show the toast on the app-root SnackbarHost so it survives
                             // the imminent disposal of the detail composable. snackbarScope
@@ -390,15 +399,17 @@ fun OneKeyNavGraph(
                                     appViewModel.undoRecycleBinDelete(credentialId)
                                 }
                             }
-                            navController.popBackStack()
+                            navController.popIfOnTop(backStackEntry)
                         },
                         onSavedNew = { newId ->
                             // Replace the "new credential" entry on the back stack with
                             // the freshly-created detail view so system-back lands on
                             // the list (where it would have been if the user had
                             // cancelled), not back inside the editor.
-                            navController.popBackStack()
-                            navController.navigate(Screen.CredentialDetail.createRoute(newId))
+                            if (navController.isOnTop(backStackEntry)) {
+                                navController.popBackStack()
+                                navController.navigate(Screen.CredentialDetail.createRoute(newId))
+                            }
                         },
                         onCombine = { id -> navController.navigate(Screen.Combine.createRoute(id)) },
                         onMovePasskey = { credentialId, passkeyId ->
@@ -452,7 +463,7 @@ fun OneKeyNavGraph(
 
                 composable(Screen.TwoFaList.route) {
                     TwoFaListScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(it) },
                         showBack = false,
                         onScanQr = { navController.navigate(Screen.QrScanner.route) },
                     )
@@ -466,14 +477,14 @@ fun OneKeyNavGraph(
                     )
                 }
 
-                composable(Screen.QrScanner.route) {
+                composable(Screen.QrScanner.route) { backStackEntry ->
                     QrScannerScreen(
-                        onBack = { navController.popBackStack() },
-                        onSaved = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(backStackEntry) },
+                        onSaved = { navController.popIfOnTop(backStackEntry) },
                     )
                 }
 
-                composable(Screen.SecretKeyImportScanner.route) {
+                composable(Screen.SecretKeyImportScanner.route) { backStackEntry ->
                     // On a successful scan, write the canonical SK
                     // string to the PREVIOUS back-stack entry's
                     // SavedStateHandle under SK_IMPORT_SCAN_RESULT_KEY
@@ -483,21 +494,25 @@ fun OneKeyNavGraph(
                     // SavedStateHandle survives configuration changes
                     // and rotates - the field will still be filled
                     // even if the user rotates the device on the way
-                    // back from the scanner.
+                    // back from the scanner. Only while this screen is on
+                    // top: under the Lock screen, the previous entry is
+                    // not the one that asked for the scan.
                     com.roufsyed.onekey.feature.secretkey.scan.SecretKeyImportScannerScreen(
                         onScanned = { canonicalSk ->
-                            navController.previousBackStackEntry
-                                ?.savedStateHandle
-                                ?.set(SK_IMPORT_SCAN_RESULT_KEY, canonicalSk)
-                            navController.popBackStack()
+                            if (navController.isOnTop(backStackEntry)) {
+                                navController.previousBackStackEntry
+                                    ?.savedStateHandle
+                                    ?.set(SK_IMPORT_SCAN_RESULT_KEY, canonicalSk)
+                                navController.popBackStack()
+                            }
                         },
-                        onCancel = { navController.popBackStack() },
+                        onCancel = { navController.popIfOnTop(backStackEntry) },
                     )
                 }
 
                 composable(Screen.Settings.route) {
                     SettingsScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(it) },
                         showBack = false,
                         onSetupPin = { navController.navigate(Screen.SetupPin.route) },
                         onChangePassword = { navController.navigate(Screen.ChangePassword.route) },
@@ -519,14 +534,14 @@ fun OneKeyNavGraph(
 
                 composable(Screen.SettingsGeneral.route) {
                     SettingsGeneralScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(it) },
                         onManageCategories = { navController.navigate(Screen.ManageCategories.route) },
                     )
                 }
 
                 composable(Screen.SettingsSecurity.route) {
                     SettingsSecurityScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(it) },
                         onSetupPin = { navController.navigate(Screen.SetupPin.route) },
                         onChangePassword = { navController.navigate(Screen.ChangePassword.route) },
                         onEncryptionStrength = {
@@ -539,12 +554,12 @@ fun OneKeyNavGraph(
                 }
 
                 composable(Screen.SettingsKdfStrength.route) {
-                    SettingsKdfStrengthScreen(onBack = { navController.popBackStack() })
+                    SettingsKdfStrengthScreen(onBack = { navController.popIfOnTop(it) })
                 }
 
                 composable(Screen.SettingsSecretKey.route) {
                     SettingsSecretKeyScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(it) },
                         onNavigateToEnableExplainer = {
                             navController.navigate(Screen.SettingsSecretKeyEnableExplainer.route)
                         },
@@ -573,10 +588,12 @@ fun OneKeyNavGraph(
                         // and the user could never actually enable SK -
                         // see blocker B4.
                         onContinue = {
-                            skSettingsVm.markEnableRequested()
-                            navController.popBackStack()
+                            if (navController.isOnTop(it)) {
+                                skSettingsVm.markEnableRequested()
+                                navController.popBackStack()
+                            }
                         },
-                        onCancel = { navController.popBackStack() },
+                        onCancel = { navController.popIfOnTop(it) },
                     )
                 }
 
@@ -598,41 +615,41 @@ fun OneKeyNavGraph(
                     val skSettingsVm: com.roufsyed.onekey.feature.settings.presentation.viewmodel
                         .SecretKeySettingsViewModel = hiltViewModel(parentEntry)
                     EmergencyKitSavePromptScreen(
-                        onDone = { navController.popBackStack() },
-                        onBack = { navController.popBackStack() },
+                        onDone = { navController.popIfOnTop(it) },
+                        onBack = { navController.popIfOnTop(it) },
                         vm = skSettingsVm,
                     )
                 }
 
                 composable(Screen.SettingsAutofill.route) {
-                    SettingsAutofillScreen(onBack = { navController.popBackStack() })
+                    SettingsAutofillScreen(onBack = { navController.popIfOnTop(it) })
                 }
 
                 composable(Screen.SettingsPasskeys.route) {
                     SettingsPasskeysScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(it) },
                         onOpenBackup = { navController.navigate(Screen.Backup.route) },
                     )
                 }
 
                 composable(Screen.SettingsSync.route) {
-                    SettingsSyncScreen(onBack = { navController.popBackStack() })
+                    SettingsSyncScreen(onBack = { navController.popIfOnTop(it) })
                 }
 
                 composable(Screen.SettingsPrivacyPolicy.route) {
-                    SettingsPrivacyPolicyScreen(onBack = { navController.popBackStack() })
+                    SettingsPrivacyPolicyScreen(onBack = { navController.popIfOnTop(it) })
                 }
 
                 composable(Screen.SettingsFaq.route) {
-                    SettingsFaqScreen(onBack = { navController.popBackStack() })
+                    SettingsFaqScreen(onBack = { navController.popIfOnTop(it) })
                 }
 
                 composable(Screen.ManageCategories.route) {
-                    ManageCategoriesScreen(onBack = { navController.popBackStack() })
+                    ManageCategoriesScreen(onBack = { navController.popIfOnTop(it) })
                 }
 
                 composable(Screen.RecycleBin.route) {
-                    RecycleBinScreen(onBack = { navController.popBackStack() })
+                    RecycleBinScreen(onBack = { navController.popIfOnTop(it) })
                 }
 
                 composable(Screen.Backup.route) { backStackEntry ->
@@ -646,7 +663,7 @@ fun OneKeyNavGraph(
                         .savedStateHandle
                         .remove(SK_IMPORT_SCAN_RESULT_KEY)
                     BackupScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(backStackEntry) },
                         onNavigateToVault = {
                             navController.navigate(Screen.Vault.route) {
                                 popUpTo(Screen.Vault.route) { inclusive = false }
@@ -660,19 +677,19 @@ fun OneKeyNavGraph(
                     )
                 }
 
-                composable(Screen.SetupPin.route) {
+                composable(Screen.SetupPin.route) { backStackEntry ->
                     val vm = hiltViewModel<AuthViewModel>()
                     SetupPinScreen(
                         viewModel = vm,
-                        onPinSet = { navController.popBackStack() },
-                        onBack = { navController.popBackStack() },
+                        onPinSet = { navController.popIfOnTop(backStackEntry) },
+                        onBack = { navController.popIfOnTop(backStackEntry) },
                     )
                 }
 
-                composable(Screen.ChangePassword.route) {
+                composable(Screen.ChangePassword.route) { backStackEntry ->
                     ChangePasswordScreen(
-                        onBack = { navController.popBackStack() },
-                        onSuccess = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(backStackEntry) },
+                        onSuccess = { navController.popIfOnTop(backStackEntry) },
                     )
                 }
 
@@ -681,7 +698,7 @@ fun OneKeyNavGraph(
                     arguments = listOf(navArgument("tagName") { type = NavType.StringType }),
                 ) {
                     TaggedCredentialListScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popIfOnTop(it) },
                         onCredentialClick = { id ->
                             navController.navigate(Screen.CredentialDetail.createRoute(id))
                         },
@@ -768,7 +785,11 @@ private fun OneKeyBottomNav(
 
 // Pop up to Vault so tabs never build an unbounded back stack.
 // saveState/restoreState preserves per-tab scroll position across tab switches.
-private fun NavController.navigateToTab(route: String) {
+internal fun NavController.navigateToTab(route: String) {
+    // The bar still takes taps while it slides out. One right after a lock would save the Lock screen
+    // with the tab it leaves, to come back with that tab over an open vault. One right after "Delete
+    // vault" would open a tab with no vault behind it.
+    if (!topNeedsOpenVault()) return
     navigate(route) {
         popUpTo(Screen.Vault.route) {
             saveState = true

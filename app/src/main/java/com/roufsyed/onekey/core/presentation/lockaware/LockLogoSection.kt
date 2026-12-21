@@ -44,6 +44,8 @@ import kotlinx.coroutines.launch
  *    full 360° rotation, and a ripple that fades out as it expands.
  *  - [AuthUiState.Error]    → horizontal shake on the outer Box (the same
  *    keyframe curve as the password field shake).
+ *  - [AuthUiState.Idle]     → key and ripple back at rest at once, for an
+ *    unlock that ended because the vault locked again.
  *
  * The animations are deliberately one-shot per [state] change; the autofill
  * surface is short-lived so we don't run idle loops here.
@@ -102,6 +104,12 @@ fun LockLogoSection(
                         0f               at 400
                     },
                 )
+            }
+            is AuthUiState.Idle -> {
+                iconScale.snapTo(2f)
+                keyRotation.snapTo(2f)
+                rippleScale.snapTo(2f)
+                rippleAlpha.snapTo(0f)
             }
             else -> Unit
         }

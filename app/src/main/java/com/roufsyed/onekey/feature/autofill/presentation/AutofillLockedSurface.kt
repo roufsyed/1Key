@@ -123,9 +123,10 @@ private const val POST_FOCUS_SETTLE_MS = 50L
  * @param biometricController activity-scoped lifecycle holder for the
  *   BiometricPrompt (survives configuration change, cancels in `onDestroy`)
  * @param onUnlocked fired after the celebration + morph reaches `Held`,
- *   plus a [UnlockTransitionTimings.POST_HELD_NAV_BUFFER_MS] buffer. The
- *   activity should swap to its post-unlock surface in response. Mirrors
- *   `LockScreen`'s `onUnlocked` contract exactly.
+ *   plus a [UnlockTransitionTimings.POST_HELD_NAV_BUFFER_MS] buffer, and only
+ *   if the vault is still open by then. The activity should swap to its
+ *   post-unlock surface in response. Mirrors `LockScreen`'s `onUnlocked`
+ *   contract exactly.
  * @param onAbort cancel-and-finish from the activity
  */
 @Composable
@@ -194,7 +195,7 @@ fun AutofillLockedSurface(
     // off to the activity-mounted UnlockOverlay so its expanding-circle
     // takes over while we slide the lock surface out. Identical pipeline
     // to LockScreen.kt - same delay constants, same morph hooks, same
-    // Held-phase gate before invoking onUnlocked.
+    // Held-phase gate and check of the vault before invoking onUnlocked.
     LaunchedEffect(state) {
         if (state is AuthUiState.Unlocked) {
             lockScreenExitProgress.snapTo(0f)
@@ -211,7 +212,7 @@ fun AutofillLockedSurface(
                 launch {
                     appViewModel.unlockPhase.first { it is UnlockTransitionPhase.Held }
                     delay(UnlockTransitionTimings.POST_HELD_NAV_BUFFER_MS)
-                    onUnlocked()
+                    if (authViewModel.confirmStillOpen()) onUnlocked()
                 }
             }
         } else {

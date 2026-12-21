@@ -193,6 +193,16 @@ class AuthViewModel @Inject constructor(
     val isSetupComplete: StateFlow<Boolean> = authRepository.isSetupComplete()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
+    /**
+     * Whether a vault already existed when this view model was created. It keeps that first
+     * answer when a sign-up or a restore completes later in the same view model, which a
+     * rotation does not replace. True on an onboarding screen means that Android closed the
+     * app after the set-up, and the restored back stack brought the finished sign-up back.
+     */
+    val setupWasAlreadyComplete: StateFlow<Boolean> = authRepository.isSetupComplete()
+        .take(1)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     val isUnlocked: StateFlow<Boolean> = authRepository.isUnlocked()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
@@ -442,9 +452,9 @@ class AuthViewModel @Inject constructor(
                     passwordAttemptTracker.recordFailure()
                 }
             }
-            _state.value = when (result) {
-                is AppResult.Success -> AuthUiState.Unlocked
-                is AppResult.Error -> AuthUiState.Error(result.message ?: "Invalid password")
+            when (result) {
+                is AppResult.Success -> showUnlockedWhileOpen()
+                is AppResult.Error -> _state.value = AuthUiState.Error(result.message ?: "Invalid password")
             }
         }
     }
@@ -473,7 +483,7 @@ class AuthViewModel @Inject constructor(
             when (result) {
                 is AppResult.Success -> {
                     pinAttemptTracker.reset()
-                    _state.value = AuthUiState.Unlocked
+                    showUnlockedWhileOpen()
                 }
                 is AppResult.Error -> {
                     val cumulative = pinAttemptTracker.recordFailure()
@@ -550,14 +560,47 @@ class AuthViewModel @Inject constructor(
                 return@launch
             }
             _state.value = AuthUiState.Loading
-            _state.value = when (val result = authRepository.unlockWithBiometric()) {
+            when (val result = authRepository.unlockWithBiometric()) {
                 is AppResult.Success -> {
                     biometricAttemptTracker.reset()
-                    AuthUiState.Unlocked
+                    showUnlockedWhileOpen()
                 }
-                is AppResult.Error -> AuthUiState.Error(result.message ?: "Biometric unlock failed")
+                is AppResult.Error -> _state.value = AuthUiState.Error(result.message ?: "Biometric unlock failed")
             }
         }
+    }
+
+    /**
+     * Ends an unlock that succeeded: [AuthUiState.Unlocked] for as long as the vault is open.
+     * If it is locked again, already by now or later, the state goes back to [AuthUiState.Idle],
+     * ready for another try. A state that something else has set meanwhile, such as an error or
+     * a completed set-up, stays.
+     *
+     * It reads the vault's own state, a StateFlow, and not [isUnlocked], which follows a moment
+     * later and could still say locked here. If the vault locks and opens again before this
+     * notices, it is open, and Unlocked is still right.
+     */
+    private suspend fun showUnlockedWhileOpen() {
+        val vaultOpen = authRepository.isUnlocked()
+        if (vaultOpen.first()) {
+            _state.value = AuthUiState.Unlocked
+            vaultOpen.first { open -> !open }
+            _state.compareAndSet(AuthUiState.Unlocked, AuthUiState.Idle)
+        } else {
+            _state.compareAndSet(AuthUiState.Loading, AuthUiState.Idle)
+        }
+    }
+
+    /**
+     * Whether the vault is open right now. The unlock screens ask before they hand over to the
+     * screen after them: their copy of [state] stands still while the app is in the background,
+     * and their unlock animation can end there, after a lock. If the vault is locked, the state
+     * goes back to [AuthUiState.Idle] here, so the screen is never left waiting for a handover.
+     */
+    suspend fun confirmStillOpen(): Boolean {
+        val open = authRepository.isUnlocked().first()
+        if (!open) _state.compareAndSet(AuthUiState.Unlocked, AuthUiState.Idle)
+        return open
     }
 
     /**

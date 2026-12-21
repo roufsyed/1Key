@@ -14,6 +14,10 @@ import java.io.File
  * file name. It also scans the encrypted export and the Emergency Kit's view model for a
  * read of the Secret Key holder other than withBytesOrNull (see
  * [encryptedExportReadsTheSecretKeyHolderOnce] and [emergencyKitReadsTheSecretKeyHolderOnce]).
+ * And it scans the navigation graph, which needs Hilt and so runs in no JVM test, for a pop that
+ * could take the Lock screen away (see [aScreenAsksWhetherItIsOnTopBeforeItPops]) and for the
+ * parts of the Lock screen's rules that it has to put in place (see
+ * [theNavigationGraphPutsTheLockScreenRulesInPlace]).
  * A plain JVM test: unit tests run in the app module's directory, and from the project
  * directory the sources are under app/. Comments are left out of the scan, so a comment
  * that names a call is not taken for the call.
@@ -72,15 +76,87 @@ class SourceGuardTest {
         )
     }
 
+    /**
+     * In OneKeyNavGraph, a screen that closes calls popIfOnTop, or asks isOnTop itself right before
+     * a popBackStack(). Without the question, a pop that comes after a lock would take the Lock
+     * screen away, whether it follows finished work or a tap. LockScreenRedirectTest shows what
+     * such a late pop does.
+     */
+    @Test fun aScreenAsksWhetherItIsOnTopBeforeItPops() {
+        val code = codeOf(NAV_GRAPH)
+        val starts = CALLBACK_OR_DESTINATION.findAll(code).toList()
+        val asking = mutableListOf<String>()
+        val plain = mutableListOf<String>()
+        var afterLastPop = 0
+        for (pop in POP.findAll(code)) {
+            val start = starts.last { it.range.last < pop.range.first }
+            // A question counts only in the callback that asks it, and only for its first pop.
+            val before = code.substring(maxOf(afterLastPop, start.range.last), pop.range.first)
+            val name = start.groupValues[1].ifEmpty { "a destination's own code" }
+            (if (ASKS_ON_TOP.containsMatchIn(before)) asking else plain) += name
+            afterLastPop = pop.range.last + 1
+        }
+        assertTrue("Pops that ask not found: ${ASKING_CALLBACKS - asking}", asking.containsAll(ASKING_CALLBACKS))
+        assertEquals("Pops that do not ask whether the screen is on top", emptyList<String>(), plain)
+    }
+
+    /**
+     * What OneKeyNavGraph puts in place for the Lock screen, which the tests of the parts cannot
+     * tell: the redirect, with the vault itself and the stored setting rather than their copies;
+     * Back on the Lock screen; and, before the sign-up shows, the way out of one that was already
+     * complete, which also ends its file picker's hold on auto-lock.
+     */
+    @Test fun theNavigationGraphPutsTheLockScreenRulesInPlace() {
+        val code = codeOf(NAV_GRAPH)
+        assertInThisOrder(
+            "The redirect", code,
+            "LockScreenRedirect(",
+            "vaultOpen = appViewModel.vaultOpen",
+            "keepBackStack = appViewModel::keepsScreensOnLock",
+            "NavHost(",
+        )
+        assertInThisOrder(
+            "The Lock screen", destination(code, "Screen.Lock.route"),
+            "LockScreenBackHandler(navController",
+            "moveTaskToBack(true)",
+            "LockScreen(",
+        )
+        assertInThisOrder(
+            "Onboarding", destination(code, "Screen.Onboarding.route"),
+            "vm.setupWasAlreadyComplete",
+            "if (setupWasAlreadyComplete)",
+            "vm.notifyPickerDone()",
+            "onSetupComplete()",
+            "return@composable",
+            "OnboardingScreen(",
+        )
+    }
+
     private class Source(val path: String, val code: String)
+
+    private fun codeOf(path: String): String =
+        appSources().firstOrNull { it.path == path }?.code ?: error("$path not found")
+
+    /** The code of the destination at [route] in [graph], up to the next destination. */
+    private fun destination(graph: String, route: String): String =
+        graph.substringAfter("composable($route)", "").substringBefore("composable(")
+
+    /** Fails unless every one of [parts] is in [code], each after the one before it. */
+    private fun assertInThisOrder(what: String, code: String, vararg parts: String) {
+        var from = 0
+        for (part in parts) {
+            val at = code.indexOf(part, from)
+            assertTrue("$what: \"$part\" is missing, or is not where it belongs", at >= 0)
+            from = at + part.length
+        }
+    }
 
     /**
      * The ways the source file at [path] reads the Secret Key holder other than with
      * withBytesOrNull, or "no withBytesOrNull read" when it never reads it that way.
      */
     private fun holderReadProblems(path: String): List<String> {
-        val code = appSources().firstOrNull { it.path == path }?.code
-            ?: error("$path not found")
+        val code = codeOf(path)
         val problems = OTHER_HOLDER_READS.filter { (rule, _) -> rule.containsMatchIn(code) }
             .map { (_, what) -> what }
             .toMutableList()
@@ -210,5 +286,19 @@ class SourceGuardTest {
             Regex("""\bisPresent\s*\(""") to "an isPresent() check",
             Regex("""\bwithBytes\b""") to "a withBytes call, which throws when the holder is empty",
         )
+
+        const val NAV_GRAPH = "main/java/com/roufsyed/onekey/core/presentation/navigation/NavGraph.kt"
+
+        /** The start of a callback, with its name, or of the next destination. */
+        val CALLBACK_OR_DESTINATION = Regex("""\b(on[A-Z]\w*)\s*=\s*\{|\bcomposable\s*\(""")
+
+        /** Every way to close a screen, as a call or a reference, except the Lock screen's own, which names it. */
+        val POP = Regex("""\b(?:popBackStack|navigateUp)\b(?!\s*\(\s*Screen\.Lock\.route\b)""")
+
+        /** isOnTop, or the same question written out. popIfOnTop asks it too, but pops by itself. */
+        val ASKS_ON_TOP = Regex("""\bisOnTop\s*\(|\bcurrentBackStackEntry\?\.id\s*==""")
+
+        /** Callbacks that must be found to ask before a popBackStack(), or the scan is broken. */
+        val ASKING_CALLBACKS = setOf("onSavedNew", "onClose", "onMoved", "onScanned", "onContinue")
     }
 }

@@ -46,6 +46,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 
 private val PinSuccessColor = Color(0xFF4CAF50)
@@ -127,8 +129,21 @@ fun PinUnlockSection(
                 dotScale.animateTo(1.18f, tween(130))
                 dotScale.animateTo(1.00f, tween(130))
             }
+            // The vault locked again after the PIN was accepted. If the digits stayed, the
+            // keyboard's Done key would open it with nothing typed. The state never turns to
+            // this one while digits are being typed, so none of those are lost.
+            is AuthUiState.Idle -> {
+                pin = ""
+                dotScale.snapTo(1f)
+            }
             else -> Unit
         }
+    }
+    // [state] stands still while the app is in the background, so the check of a PIN, its unlock
+    // and the next lock can all pass there unseen. The sixth digit sends the PIN, so six digits
+    // that are not being checked on return are left over from that.
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        if (state is AuthUiState.Idle && pin.length == 6) pin = ""
     }
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {

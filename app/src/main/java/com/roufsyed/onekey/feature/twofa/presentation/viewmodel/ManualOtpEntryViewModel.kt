@@ -108,10 +108,9 @@ class ManualOtpEntryViewModel @Inject constructor(
                 is AppResult.Success -> _state.value = State.Saved
                 is AppResult.Error -> {
                     if (result.exception is VaultLockedException) {
-                        // Vault auto-locked between sheet open and Save tap. NavGraph
-                        // routes to LockScreen on the next recomposition; leaving state
-                        // on Saving avoids surfacing a confusing message before the
-                        // route happens.
+                        // Vault auto-locked between sheet open and Save tap. NavGraph's
+                        // LockScreenRedirect goes to LockScreen; leaving state on Saving
+                        // avoids surfacing a confusing message before the route happens.
                         return@launch
                     }
                     _state.value = State.Error(result.message ?: "Save failed")

@@ -55,6 +55,13 @@ interface AppPreferencesRepository {
     fun isRecycleBinEnabled(): Flow<Boolean>
     suspend fun setRecycleBinEnabled(enabled: Boolean)
     fun isRestoreLastScreenOnUnlock(): Flow<Boolean>
+    /**
+     * [isRestoreLastScreenOnUnlock], read from the store itself, as
+     * [getLockReasonContextDirect] is. The flow reports the default, off, until the store
+     * has loaded, and a caller that took that for the user's choice right after a cold
+     * start would drop the screen the user should come back to.
+     */
+    suspend fun isRestoreLastScreenOnUnlockDirect(): Boolean
     suspend fun setRestoreLastScreenOnUnlock(enabled: Boolean)
     /**
      * Soft kill-switch for the autofill service. The OS-level enablement
