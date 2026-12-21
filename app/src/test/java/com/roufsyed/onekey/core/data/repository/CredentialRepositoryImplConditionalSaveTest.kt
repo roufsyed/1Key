@@ -21,7 +21,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.After
@@ -87,7 +89,9 @@ class CredentialRepositoryImplConditionalSaveTest {
 
     @After
     fun tearDown() {
-        appScope.cancel()
+        // CredentialRepositoryImpl's count flows query the database in coroutines of this
+        // scope: wait until those have ended, so that none of them uses the closed database.
+        runBlocking { appScope.coroutineContext.job.cancelAndJoin() }
         db.close()
     }
 

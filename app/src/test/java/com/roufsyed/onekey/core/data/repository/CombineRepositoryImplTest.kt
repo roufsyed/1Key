@@ -32,9 +32,11 @@ import com.roufsyed.onekey.core.security.VaultLockedException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -123,7 +125,9 @@ class CombineRepositoryImplTest {
 
     @After
     fun tearDown() {
-        appScope.cancel()
+        // CredentialRepositoryImpl's count flows query the database in coroutines of this
+        // scope: wait until those have ended, so that none of them uses the closed database.
+        runBlocking { appScope.coroutineContext.job.cancelAndJoin() }
         db.close()
     }
 
