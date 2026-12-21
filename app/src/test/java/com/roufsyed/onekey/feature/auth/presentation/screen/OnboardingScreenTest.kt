@@ -1,0 +1,1112 @@
+package com.roufsyed.onekey.feature.auth.presentation.screen
+
+import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.Looper
+import android.os.PowerManager
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.AnnotatedString
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import com.roufsyed.onekey.core.data.repository.AuthRepositoryImpl
+import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
+import com.roufsyed.onekey.core.domain.model.InactivityLockTimeout
+import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
+import com.roufsyed.onekey.core.domain.repository.AuthRepository
+import com.roufsyed.onekey.core.presentation.navigation.LockScreenBackHandler
+import com.roufsyed.onekey.core.presentation.navigation.LockScreenRedirect
+import com.roufsyed.onekey.core.presentation.navigation.Screen
+import com.roufsyed.onekey.core.presentation.navigation.leaveLockScreen
+import com.roufsyed.onekey.core.security.AuthAttemptsStore
+import com.roufsyed.onekey.core.security.AuthStoreGuard
+import com.roufsyed.onekey.core.security.AutoLockManager
+import com.roufsyed.onekey.core.security.HardwareKeyIsolationProbe
+import com.roufsyed.onekey.core.security.KdfMigrator
+import com.roufsyed.onekey.core.security.LockReasonStore
+import com.roufsyed.onekey.core.security.SP_SETUP_COMPLETE
+import com.roufsyed.onekey.core.security.ScreenOffLockReceiver
+import com.roufsyed.onekey.core.security.SecretKeyHolder
+import com.roufsyed.onekey.core.security.VaultKeyHolder
+import com.roufsyed.onekey.core.security.VaultVersionTracker
+import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
+import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthViewModel
+import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
+import com.roufsyed.onekey.feature.importexport.domain.ParsedImport
+import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
+import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyDisableUseCase
+import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyEnableUseCase
+import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyRotateUseCase
+import com.roufsyed.onekey.feature.secretkey.pdf.EmergencyKitPdfGenerator
+import com.roufsyed.onekey.feature.secretkey.pdf.Page1Layout
+import com.roufsyed.onekey.feature.secretkey.pdf.Page2Layout
+import com.roufsyed.onekey.feature.secretkey.scan.bytesToCanonicalSk
+import com.roufsyed.onekey.feature.secretkey.scan.formatCanonicalSkForPrint
+import com.roufsyed.onekey.feature.settings.presentation.viewmodel.KitSecretKeyPreview
+import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsViewModel
+import com.roufsyed.onekey.testing.ComposedActivity
+import com.roufsyed.onekey.testing.ComposedActivity.Companion.FRAME_MILLIS
+import com.roufsyed.onekey.testing.FakeUnlockSettings
+import com.roufsyed.onekey.testing.FixedCapacity
+import com.roufsyed.onekey.testing.InMemorySkWrapper
+import com.roufsyed.onekey.testing.NoSync
+import com.roufsyed.onekey.testing.SimulatedDiskPrefs
+import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.newAuthViewModel
+import com.roufsyed.onekey.testing.unused
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.security.KeyStoreException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * The last two pages of a sign-up on [OnboardingScreen], the Emergency Kit and "Your vault is ready":
+ * which of them a set-up ends on, and what a lock, a restart of the app and a rotation make of them.
+ * Both need the open vault, so a lock covers them with the Lock screen, and the unlock has to bring
+ * the page back as it was, with the Secret Key. LockScreenRedirectTest covers the orders in which a
+ * lock and the end of a sign-up can come.
+ *
+ * The screen, its view models, the repository, both auto-locks and [LockScreenRedirect] are the real
+ * ones, in a NavHost whose Lock and Vault screens are plain texts. The doubles of AuthTestDoubles.kt
+ * stand in for the Keystore and Argon2id. The tests drive the pages through their semantics, as
+ * TalkBack does. The repository works on real background threads: the tests wait for its results and
+ * never for a time.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class OnboardingScreenTest {
+
+    @get:Rule val tempFolder = TemporaryFolder()
+
+    private val main = StandardTestDispatcher()
+    private val scopes = mutableListOf<CoroutineScope>()
+
+    /** "Pick up where you left off". */
+    private var keepBackStack: suspend () -> Boolean = { false }
+    private var idleTimeout = InactivityLockTimeout.NEVER
+
+    /** What the backup file that a restore picks turns out to be, with a Secret Key for it or without. */
+    private var backup: (secretKey: ByteArray?) -> EncryptedParseResult = { EMPTY_BACKUP }
+
+    /** Holds back the stored answer to whether a vault exists, until it is complete. */
+    private var storedAnswer = CompletableDeferred(Unit)
+
+    /** Holds back a restore with a Secret Key after it made the vault, until it is complete. */
+    private var entriesRestored = CompletableDeferred(Unit)
+
+    private lateinit var device: Device
+    private lateinit var app: App
+    private lateinit var activity: ComposedActivity
+    private lateinit var nav: NavHostController
+
+    /** Every text that was on screen in any frame since the test last cleared it. */
+    private val seen = mutableSetOf<String>()
+
+    @Before fun setUp() {
+        Dispatchers.setMain(main)
+        device = Device()
+        app = App()
+    }
+
+    @After fun tearDown() {
+        if (::activity.isInitialized) activity.close()
+        scopes.forEach { it.cancel() }
+        Dispatchers.resetMain()
+    }
+
+    // ── locks ────────────────────────────────────────────────────────────────
+
+    @Test fun every_lock_covers_the_kit_page_and_the_unlock_returns_to_it_as_it_was() {
+        signUpWithSecretKey()
+        saveKit()
+        click(CONFIRM)
+        assertKitPage(saved = true, confirmed = true)
+        seen.clear()
+
+        val locks = mapOf<String, () -> Unit>(
+            "Home" to {
+                leave()
+                comeBack()
+            },
+            "Screen off" to {
+                turnScreenOff()
+                leave()
+                comeBack()
+            },
+            "Idle" to { stayIdle() },
+        )
+        for ((how, lock) in locks) for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            lock()
+            assertEquals("$how, kept: $keep", listOf(ONBOARDING, LOCK), routes())
+            assertFalse("$how: the printed Secret Key is gone", kitPreview() is KitSecretKeyPreview.Loaded)
+
+            unlock()
+            assertEquals("$how, kept: $keep", listOf(ONBOARDING), routes())
+            assertKitPage(saved = true, confirmed = true)
+        }
+        assertNoStepShowed()
+
+        click(FINISH)
+        click(OPEN_VAULT)
+        assertEquals(listOf(VAULT), routes())
+    }
+
+    /** Auto-lock locks a vault that opens in the background at once, before the sign-up is done. */
+    @Test fun a_sign_up_that_was_left_while_it_made_the_vault_goes_on_with_the_kit_page_after_the_unlock() {
+        show()
+        goToTheSecretKeyStep()
+        device.crypto.derivationGate.holdNext()
+        click(SAVE_AND_CONTINUE)
+        device.crypto.derivationGate.awaitHeld()
+
+        leave()
+        device.crypto.derivationGate.release()
+        await("the end of the set-up") { signUp().state.value == AuthUiState.SetupComplete }
+        pass(1_000)
+        assertFalse("Open", app.isOpen())
+        assertEquals("In the background", listOf(ONBOARDING), routes())
+        comeBack()
+        assertEquals("After the return", listOf(ONBOARDING, LOCK), routes())
+
+        unlock()
+        assertKitPage(saved = false, confirmed = false)
+    }
+
+    @Test fun the_kit_page_reads_the_Secret_Key_again_when_it_never_left_the_screen() {
+        signUpWithSecretKey()
+        // The Lock screen waits for the setting, so the page is still up when the vault opens again.
+        val setting = CompletableDeferred<Boolean>()
+        keepBackStack = { setting.await() }
+        lock()
+        pass(1_000)
+        assertEquals("Locked", listOf(ONBOARDING), routes())
+        assertTrue("${texts()}", LOADING in texts())
+        assertFalse("Save", isEnabled(SAVE))
+
+        openVault()
+        setting.complete(true)
+        pass(1_000)
+
+        assertEquals("Open again", listOf(ONBOARDING), routes())
+        assertKitPage(saved = false, confirmed = false)
+        saveKit()
+    }
+
+    @Test fun every_lock_covers_the_ready_page_too_and_the_unlock_returns_to_it() {
+        for (withSecretKey in listOf(false, true)) {
+            startOver()
+            if (withSecretKey) {
+                signUpWithSecretKey()
+                saveKit()
+                click(CONFIRM)
+                click(FINISH)
+                assertFalse("The printed Secret Key after the kit page", kitPreview() is KitSecretKeyPreview.Loaded)
+            } else {
+                signUpWithoutSecretKey()
+                assertFalse("The kit page of a vault without a Secret Key", KIT_PAGE in seen)
+            }
+            assertTrue("${texts()}", READY_PAGE in texts())
+            seen.clear()
+
+            for (keep in listOf(false, true)) {
+                keepBackStack = { keep }
+                leave()
+                comeBack()
+                assertEquals("Secret Key: $withSecretKey, kept: $keep", listOf(ONBOARDING, LOCK), routes())
+                if (withSecretKey) {
+                    assertFalse("The printed Secret Key while locked", kitPreview() is KitSecretKeyPreview.Loaded)
+                }
+
+                unlock()
+                assertEquals("Secret Key: $withSecretKey, kept: $keep", listOf(ONBOARDING), routes())
+                assertTrue("${texts()}", READY_PAGE in texts())
+            }
+            assertFalse("Secret Key: $withSecretKey, the kit page", KIT_PAGE in seen)
+            assertNoStepShowed()
+        }
+    }
+
+    @Test fun back_on_the_kit_page_still_asks_before_it_leaves_after_an_unlock() {
+        signUpWithSecretKey()
+        leave()
+        comeBack()
+        unlock()
+
+        assertTrue("Back is handled", activity.pressBack())
+        pass(1_000)
+        assertTrue("${texts()}", LEAVE_QUESTION in texts())
+        click("Continue saving")
+        assertFalse("${texts()}", LEAVE_QUESTION in texts())
+        assertKitPage(saved = false, confirmed = false)
+
+        activity.pressBack()
+        pass(1_000)
+        click("Leave anyway")
+        assertTrue("${texts()}", READY_PAGE in texts())
+    }
+
+    // ── an activity or an app that Android closed ────────────────────────────
+
+    @Test fun after_a_restart_the_unlock_returns_to_the_kit_page_as_it_was() {
+        for (keep in listOf(false, true)) {
+            startOver()
+            keepBackStack = { keep }
+            signUpWithSecretKey()
+            saveKit()
+            click(CONFIRM)
+
+            leave()
+            reopen()
+            assertEquals("Kept: $keep", listOf(ONBOARDING, LOCK), routes())
+
+            unlock()
+            assertEquals("Kept: $keep", listOf(ONBOARDING), routes())
+            assertKitPage(saved = true, confirmed = true)
+        }
+    }
+
+    @Test fun after_a_restart_on_the_Lock_screen_the_unlock_returns_to_the_kit_page_too() {
+        for (keep in listOf(false, true)) {
+            startOver()
+            keepBackStack = { keep }
+            signUpWithSecretKey()
+            leave()
+            comeBack()
+
+            leave()
+            restart()
+            assertEquals("Kept: $keep", listOf(ONBOARDING, LOCK), routes())
+
+            unlock()
+            learnWhetherAVaultExists()
+            assertNoStepShowed()
+            assertEquals("Kept: $keep", listOf(ONBOARDING), routes())
+            assertKitPage(saved = false, confirmed = false)
+        }
+    }
+
+    /** A set-up that has begun is finished even without its screen, which "Don't keep activities" closes. */
+    @Test fun a_sign_up_that_comes_back_before_its_vault_is_made_goes_on_with_the_kit_page() {
+        show()
+        goToTheSecretKeyStep()
+        device.crypto.derivationGate.holdNext()
+        click(SAVE_AND_CONTINUE)
+        device.crypto.derivationGate.awaitHeld()
+
+        leave()
+        restart(wholeApp = false)
+        learnWhetherAVaultExists()
+        assertTrue("There is no vault yet, got ${texts()}", SECRET_KEY_STEP in texts())
+        device.crypto.derivationGate.release()
+        await("the vault", meanwhile = {}) { app.isOpen() }
+        pass(1_000)
+
+        assertFalse("${texts()}", SECRET_KEY_STEP in texts())
+        assertKitPage(saved = false, confirmed = false)
+    }
+
+    @Test fun after_a_restart_a_sign_up_with_no_kit_left_to_confirm_hands_over_to_the_vault() {
+        val signUps = mapOf<String, () -> Unit>(
+            "Confirmed kit" to {
+                signUpWithSecretKey()
+                saveKit()
+                click(CONFIRM)
+                click(FINISH)
+            },
+            "No Secret Key" to { signUpWithoutSecretKey() },
+        )
+        for ((which, signUp) in signUps) for (keep in listOf(false, true)) {
+            startOver()
+            keepBackStack = { keep }
+            signUp()
+
+            leave()
+            reopen()
+            assertEquals("$which, kept: $keep", if (keep) listOf(VAULT, LOCK) else listOf(LOCK), routes())
+            assertFalse("$which: the kit page", KIT_PAGE in seen)
+
+            unlock()
+            assertEquals("$which, kept: $keep", listOf(VAULT), routes())
+        }
+    }
+
+    @Test fun the_kit_page_takes_the_file_pickers_answer_when_only_the_activity_was_closed() {
+        signUpWithSecretKey()
+        val request = openPicker(SAVE)
+        leave()
+        assertTrue("The picker keeps the vault open", app.isOpen())
+
+        reopen(wholeApp = false) { it.answer(request, KIT_PLACE) }
+        awaitText(SAVE_AGAIN)
+
+        assertEquals(listOf(ONBOARDING), routes())
+        assertEquals(listOf(printedSecretKey()), device.kits())
+        assertKitPage(saved = true, confirmed = false)
+        assertFalse("The Lock screen", LOCK in seen)
+        leave()
+        assertFalse("The picker no longer keeps the vault open", app.isOpen())
+    }
+
+    @Test fun a_sign_up_that_hands_over_ends_a_file_pickers_hold_on_auto_lock() {
+        signUpWithoutSecretKey()
+        app.autoLock.suppressForPicker()
+        leave()
+        assertTrue("The picker keeps the vault open", app.isOpen())
+
+        reopen(wholeApp = false)
+
+        assertEquals(listOf(VAULT), routes())
+        leave()
+        assertFalse("The picker no longer keeps the vault open", app.isOpen())
+    }
+
+    // ── the place that was picked for the kit ────────────────────────────────
+
+    @Test fun a_place_picked_while_the_vault_is_locked_gets_the_kit_after_the_unlock() {
+        for (closed in listOf(false, true)) {
+            startOver()
+            signUpWithSecretKey()
+            val request = openPicker(SAVE)
+            leave()
+            turnScreenOff()
+            assertFalse("Open", app.isOpen())
+
+            if (closed) {
+                reopen { it.answer(request, KIT_PLACE) }
+            } else {
+                activity.activity.answer(request, KIT_PLACE)
+                comeBack()
+            }
+            assertEquals("App closed: $closed", listOf(ONBOARDING, LOCK), routes())
+            assertEquals("Written while locked, app closed: $closed", emptyList<String>(), device.kits())
+            assertFalse("Said to be saved", KIT_SAVED in seen || SAVE_AGAIN in seen)
+
+            unlock()
+            awaitText(SAVE_AGAIN)
+            assertEquals("App closed: $closed", listOf(printedSecretKey()), device.kits())
+            assertKitPage(saved = true, confirmed = false)
+        }
+    }
+
+    @Test fun a_place_gets_the_kit_once_each_time_it_is_picked() {
+        signUpWithSecretKey()
+        saveKit()
+
+        leave()
+        comeBack()
+        unlock()
+        activity.rotate()
+        awaitText(SAVE_AGAIN)
+        assertEquals("After an unlock and a rotation", 1, device.kits().size)
+
+        saveKit(SAVE_AGAIN)
+        assertEquals("Picked again", 2, device.kits().size)
+    }
+
+    @Test fun a_file_picker_cancelled_while_the_vault_is_locked_saves_nothing_after_the_unlock() {
+        signUpWithSecretKey()
+        val request = openPicker(SAVE)
+        leave()
+        turnScreenOff()
+        activity.activity.answer(request, place = null)
+        comeBack()
+
+        unlock()
+
+        assertKitPage(saved = false, confirmed = false)
+        assertEquals(emptyList<String>(), device.kits())
+    }
+
+    /** The write after the unlock can fail, for example when the place may no longer be written after a restart. */
+    @Test fun a_place_that_cannot_be_written_after_the_unlock_does_not_count_as_saved() {
+        for (closed in listOf(false, true)) {
+            startOver()
+            signUpWithSecretKey()
+            val request = openPicker(SAVE)
+            leave()
+            turnScreenOff()
+            device.failNextWrite()
+
+            if (closed) {
+                reopen { it.answer(request, KIT_PLACE) }
+            } else {
+                activity.activity.answer(request, KIT_PLACE)
+                comeBack()
+            }
+            unlock()
+            awaitText(WRITE_ERROR)
+
+            assertKitPage(saved = false, confirmed = false)
+            assertFalse("App closed: $closed, said to be saved", KIT_SAVED in seen || SAVE_AGAIN in seen)
+            assertEquals("App closed: $closed", emptyList<String>(), device.kits())
+
+            saveKit()
+            assertEquals("App closed: $closed, picked again", listOf(printedSecretKey()), device.kits())
+        }
+    }
+
+    // ── a set-up after one that failed ───────────────────────────────────────
+
+    @Test fun a_vault_without_a_new_Secret_Key_has_no_kit_page_after_a_set_up_with_one_failed() {
+        val starts = mapOf<String, () -> Unit>(
+            "Skip" to {
+                enterPassword()
+                click(CREATE_VAULT)
+                skipSecretKey()
+            },
+            "Restore" to { restore() },
+            "Restore with a Secret Key" to {
+                restoreUpToTheSecretKey()
+                click(RESTORE)
+            },
+        )
+        for ((how, start) in starts) {
+            startOver()
+            show()
+            goToTheSecretKeyStep()
+            device.failNextWrap()
+            click(SAVE_AND_CONTINUE)
+            awaitText(WRAP_ERROR)
+            click("Back")
+
+            start()
+
+            awaitText(READY_PAGE)
+            assertFalse("$how: the kit page", KIT_PAGE in seen)
+        }
+    }
+
+    @Test fun a_new_Secret_Key_has_its_kit_page_after_a_restore_failed() {
+        backup = { EncryptedParseResult.Failure(IllegalArgumentException(), "Wrong password") }
+        show()
+        goToThePasswordStep()
+        restore()
+        awaitText("Wrong password")
+        click("Cancel")
+
+        enterPassword()
+        click(PRIVACY)
+        click(CREATE_VAULT)
+        click(SAVE_AND_CONTINUE)
+
+        awaitText(KIT_PAGE)
+        assertKitPage(saved = false, confirmed = false)
+    }
+
+    /** The vault of a restore is there before its entries, so to leave the page then would cut it short. */
+    @Test fun a_restore_whose_dialog_was_cancelled_as_it_began_still_ends_on_the_ready_page() {
+        show()
+        goToThePasswordStep()
+        restoreUpToTheSecretKey()
+        entriesRestored = CompletableDeferred()
+
+        // The dialog is up until the next frame, and both taps come before it.
+        val cancel = button("Cancel")
+        button(RESTORE).config[SemanticsActions.OnClick].action!!()
+        main.scheduler.runCurrent()
+        assertEquals("The restore has begun", AuthUiState.Loading, signUp().state.value)
+        cancel.config[SemanticsActions.OnClick].action!!()
+        await("the vault") { app.isOpen() }
+        pass(1_000)
+        assertEquals("While the entries are missing", listOf(ONBOARDING), routes())
+
+        entriesRestored.complete(Unit)
+        awaitText(READY_PAGE)
+    }
+
+    // ── rotations, and a new sign-up ─────────────────────────────────────────
+
+    @Test fun a_rotation_changes_nothing_on_the_kit_page_on_the_Lock_screen_over_it_or_right_after_the_unlock() {
+        signUpWithSecretKey()
+        saveKit()
+        click(CONFIRM)
+        seen.clear()
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+
+            activity.rotate()
+            assertKitPage(saved = true, confirmed = true)
+
+            leave()
+            comeBack()
+            activity.rotate()
+            assertEquals("Locked, kept: $keep", listOf(ONBOARDING, LOCK), routes())
+
+            openVault()
+            nav.leaveLockScreen(keep)
+            activity.rotate()
+            assertEquals("Open, kept: $keep", listOf(ONBOARDING), routes())
+            assertKitPage(saved = true, confirmed = true)
+        }
+        assertNoStepShowed()
+    }
+
+    @Test fun a_sign_up_after_Delete_vault_starts_from_the_first_page() {
+        signUpWithSecretKey()
+        saveKit()
+        click(CONFIRM)
+        click(FINISH)
+        click(OPEN_VAULT)
+
+        runBlocking { app.vault.resetVault() }
+        nav.navigate(ONBOARDING) { popUpTo(nav.graph.id) { inclusive = true } }
+        seen.clear()
+        pass(1_000)
+
+        assertEquals(listOf(ONBOARDING), routes())
+        assertEquals("Pages", emptySet<String>(), seen intersect setOf(SECRET_KEY_STEP, KIT_PAGE, READY_PAGE))
+        goToTheSecretKeyStep()
+        click(SAVE_AND_CONTINUE)
+        awaitText(KIT_PAGE)
+        assertKitPage(saved = false, confirmed = false)
+    }
+
+    // ── what the user does ───────────────────────────────────────────────────
+
+    /** Signs up with a Secret Key, up to the kit page. */
+    private fun signUpWithSecretKey() {
+        show()
+        goToTheSecretKeyStep()
+        click(SAVE_AND_CONTINUE)
+        awaitText(KIT_PAGE)
+        assertKitPage(saved = false, confirmed = false)
+    }
+
+    /** Signs up without a Secret Key, up to the ready page. */
+    private fun signUpWithoutSecretKey() {
+        show()
+        goToTheSecretKeyStep()
+        skipSecretKey()
+        awaitText(READY_PAGE)
+    }
+
+    private fun goToThePasswordStep() {
+        // Nothing shows until the sign-up has read whether a vault exists, on a background thread.
+        awaitText(GET_STARTED)
+        click(GET_STARTED)
+        click("Continue")
+    }
+
+    private fun goToTheSecretKeyStep() {
+        goToThePasswordStep()
+        enterPassword()
+        click(PRIVACY)
+        click(CREATE_VAULT)
+    }
+
+    private fun enterPassword() {
+        type("Master Password", PASSWORD)
+        type("Confirm Password", PASSWORD)
+    }
+
+    private fun skipSecretKey() {
+        click("Continue without Secret Key")
+        click("I understand the risks")
+        click("Skip Secret Key")
+    }
+
+    private fun restore() {
+        val request = openPicker("Restore from encrypted 1Key backup")
+        activity.activity.answer(request, BACKUP_FILE)
+        pass(1_000)
+        type("Backup password", PASSWORD)
+        click(RESTORE)
+    }
+
+    /** Restores a backup that needs a Secret Key, up to the dialog that asks for it, and types it there. */
+    private fun restoreUpToTheSecretKey() {
+        backup = { secretKey -> if (secretKey == null) NEEDS_SECRET_KEY else EMPTY_BACKUP }
+        restore()
+        awaitText("Secret Key required")
+        type("Secret Key (e.g.", formatCanonicalSkForPrint(bytesToCanonicalSk(ByteArray(16) { 7 })))
+    }
+
+    /** Taps [button] and picks [KIT_PLACE]. The button has no text while a save runs. */
+    private fun saveKit(button: String = SAVE) {
+        val request = openPicker(button)
+        leave()
+        activity.activity.answer(request, KIT_PLACE)
+        comeBack()
+        awaitText(SAVE_AGAIN)
+    }
+
+    /** Taps [button] and returns the number under which the file picker that it opens has to answer. */
+    private fun openPicker(button: String): Int {
+        click(button)
+        return checkNotNull(shadowOf(activity.activity).nextStartedActivityForResult) { "No file picker" }.requestCode
+    }
+
+    /** The file picker's answer to [request]: the picked [place], or null for a cancel. */
+    private fun ComponentActivity.answer(request: Int, place: Uri?) {
+        val result = if (place != null) Activity.RESULT_OK else Activity.RESULT_CANCELED
+        val known = activityResultRegistry.dispatchResult(request, result, place?.let { Intent().setData(it) })
+        assertTrue("The activity knows the request", known)
+    }
+
+    private fun leave() {
+        activity.leave()
+        app.process.goToTheBackground()
+        pass(1_000)
+    }
+
+    private fun comeBack() {
+        screen(on = true)
+        app.process.comeToTheForeground()
+        activity.comeBack()
+        pass(1_000)
+    }
+
+    private fun turnScreenOff() {
+        screen(on = false)
+        main.scheduler.runCurrent()
+    }
+
+    private fun screen(on: Boolean) {
+        shadowOf(device.context.getSystemService(PowerManager::class.java)).turnScreenOn(on)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun stayIdle() {
+        idleTimeout = InactivityLockTimeout.THIRTY_SECONDS
+        // The timer read the setting when the vault opened. The end of a hold starts it again.
+        app.autoLock.acquireInactivitySuppression()
+        app.autoLock.releaseInactivitySuppression()
+        activity.pass(30_000)
+        pass(1_000)
+        idleTimeout = InactivityLockTimeout.NEVER
+    }
+
+    private fun lock() = runBlocking { app.vault.lock() }
+
+    private fun openVault() {
+        val result = runBlocking { app.vault.unlockWithPassword(PASSWORD.toCharArray()) }
+        assertTrue("$result", result is AppResult.Success)
+    }
+
+    /** Unlocks with the master password, and leaves the Lock screen as its unlock does. */
+    private fun unlock() {
+        openVault()
+        nav.leaveLockScreen(keepBackStack = runBlocking { keepBackStack() })
+        pass(1_000)
+    }
+
+    // ── the app ──────────────────────────────────────────────────────────────
+
+    /** Opens the app, or brings back what Android [saved] of it. */
+    private fun show(saved: Bundle? = null, beforeContent: (ComponentActivity) -> Unit = {}) {
+        screen(on = true)
+        app.process.comeToTheForeground()
+        // Also the frames that a new activity or a rotation draws before the test goes on.
+        activity = ComposedActivity(main, saved, beforeContent, onFrame = { seen += it.texts() }) {
+            // As in MainActivity: read once in each activity, also in the one that a rotation makes.
+            val start = remember { if (device.prefs.getBoolean(SP_SETUP_COMPLETE, false)) LOCK else ONBOARDING }
+            val controller = rememberNavController()
+            SideEffect { nav = controller }
+            LockScreenRedirect(
+                navController = controller,
+                vaultOpen = app.vault.isUnlocked(),
+                signUpState = { signUp(it).state },
+                keepBackStack = { keepBackStack() },
+            )
+            NavHost(controller, startDestination = start) {
+                composable(ONBOARDING) { SignUp(it) }
+                composable(LOCK) {
+                    LockScreenBackHandler(controller, leaveApp = {})
+                    Text(LOCK)
+                }
+                composable(VAULT) { Text(VAULT) }
+            }
+        }
+    }
+
+    @Composable private fun SignUp(entry: NavBackStackEntry) {
+        val viewModel = viewModel<AuthViewModel>(entry, factory = app)
+        // The kit page asks Hilt for its view model, which this test runs without. Hilt takes the
+        // one that is in the store already, so it is made when the page asks for the store.
+        val store = remember(entry) {
+            object : ViewModelStoreOwner {
+                override val viewModelStore: ViewModelStore
+                    get() {
+                        ViewModelProvider(entry, app)[SecretKeySettingsViewModel::class.java]
+                        return entry.viewModelStore
+                    }
+            }
+        }
+        CompositionLocalProvider(LocalViewModelStoreOwner provides store) {
+            OnboardingScreen(
+                viewModel = viewModel,
+                onSetupComplete = { nav.navigate(VAULT) { popUpTo(ONBOARDING) { inclusive = true } } },
+            )
+        }
+    }
+
+    /** [restart] with the sign-up of a vault that exists on top. */
+    private fun reopen(wholeApp: Boolean = true, beforeContent: (ComponentActivity) -> Unit = {}) {
+        restart(wholeApp, beforeContent)
+        learnWhetherAVaultExists()
+        assertNoStepShowed()
+    }
+
+    /**
+     * Android closes the activity in the background, with [wholeApp] or alone, and the user comes
+     * back to it.
+     */
+    private fun restart(wholeApp: Boolean = true, beforeContent: (ComponentActivity) -> Unit = {}) {
+        val saved = activity.saveAndClose()
+        if (wholeApp) {
+            device.prefs.restart()
+            app = App()
+        }
+        storedAnswer = CompletableDeferred()
+        seen.clear()
+        show(saved, beforeContent)
+    }
+
+    /** The sign-up that came back reads whether a vault exists. Until then nothing may show. */
+    private fun learnWhetherAVaultExists() {
+        assertEquals("Before it is known whether a vault exists", emptyList<String>(), texts())
+        storedAnswer.complete(Unit)
+        await("the stored answer") { app.knowsWhetherAVaultExists() }
+        pass(1_000)
+    }
+
+    /** The steps are over once the vault exists, so none of them may show again, not for a moment. */
+    private fun assertNoStepShowed() =
+        assertEquals("Steps", emptySet<String>(), seen intersect setOf(GET_STARTED, CREATE_VAULT, SECRET_KEY_STEP))
+
+    /** A new device, with the settings of the tests as they are at the start. */
+    private fun startOver() {
+        if (::activity.isInitialized) activity.close()
+        backup = { EMPTY_BACKUP }
+        storedAnswer = CompletableDeferred(Unit)
+        seen.clear()
+        device = Device()
+        app = App()
+    }
+
+    private fun signUp(entry: NavBackStackEntry = nav.getBackStackEntry(ONBOARDING)): AuthViewModel =
+        ViewModelProvider(entry, app)[AuthViewModel::class.java]
+
+    private fun kitPreview(): KitSecretKeyPreview =
+        ViewModelProvider(nav.getBackStackEntry(ONBOARDING), app)[SecretKeySettingsViewModel::class.java]
+            .kitSecretKeyPreview.value
+
+    private fun newScope(dispatcher: CoroutineDispatcher) =
+        CoroutineScope(SupervisorJob() + dispatcher).also { scopes += it }
+
+    /** What stays when Android closes the app. */
+    private inner class Device {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val prefs = SimulatedDiskPrefs()
+        val guard = AuthStoreGuard(prefs)
+        val crypto = TestCrypto()
+        val skWrapper = InMemorySkWrapper(prefs, guard)
+        val settings = PreferenceDataStoreFactory.create(scope = newScope(Dispatchers.IO)) {
+            File(tempFolder.newFolder(), "settings.preferences_pb")
+        }
+        private val writes = CopyOnWriteArrayList<ByteArrayOutputStream>()
+        private val nextWriteFails = AtomicBoolean(false)
+
+        init {
+            val resolver = shadowOf(context.contentResolver)
+            resolver.registerOutputStreamSupplier(KIT_PLACE) {
+                if (nextWriteFails.getAndSet(false)) UnwritableStream() else ByteArrayOutputStream().also { writes += it }
+            }
+            resolver.registerInputStreamSupplier(BACKUP_FILE) { ByteArrayInputStream(byteArrayOf(1)) }
+        }
+
+        /** What was written to [KIT_PLACE], one text for each time it was opened and could be written. */
+        fun kits(): List<String> = writes.map { it.toString() }
+
+        /**
+         * The next write to [KIT_PLACE] fails. It fails in the stream: Robolectric's resolver catches
+         * the SecurityException and FileNotFoundException with which Android refuses to open a place,
+         * and hands out a stream that drops what is written instead.
+         */
+        fun failNextWrite() = nextWriteFails.set(true)
+
+        /** The Keystore cannot wrap the next Secret Key. */
+        fun failNextWrap() {
+            skWrapper.onKeystoreWork = { call ->
+                if (call.startsWith("wrap")) {
+                    skWrapper.onKeystoreWork = null
+                    throw KeyStoreException(WRAP_ERROR)
+                }
+            }
+        }
+    }
+
+    /** The app's process on [device]: what it keeps in memory, and the view models. */
+    private inner class App : ViewModelProvider.Factory {
+        val process = Process()
+        private val scope = newScope(Dispatchers.IO)
+        private val keyHolder = VaultKeyHolder()
+        private val secretKeyHolder = SecretKeyHolder()
+        private val migrator =
+            KdfMigrator(device.prefs, device.crypto, FixedCapacity(device.context), device.skWrapper, device.guard)
+        val vault: AuthRepository = AuthRepositoryImpl(
+            dataStore = device.settings,
+            authPrefs = device.prefs,
+            guard = device.guard,
+            crypto = device.crypto,
+            keyHolder = keyHolder,
+            vaultVersionTracker = VaultVersionTracker(device.settings),
+            syncEngine = NoSync,
+            kdfMigrator = migrator,
+            secretKeyWrapper = device.skWrapper,
+            secretKeyHolder = secretKeyHolder,
+            appScope = scope,
+        )
+        val autoLock = AutoLockManager(vault, LockSettings(), process.lifecycle)
+        private var newestSignUp: AuthViewModel? = null
+
+        init {
+            ScreenOffLockReceiver(device.context, vault, keyHolder, newScope(main)).register()
+        }
+
+        fun isOpen(): Boolean = keyHolder.isUnlocked()
+
+        fun knowsWhetherAVaultExists(): Boolean = newestSignUp?.setupWasAlreadyComplete?.value != null
+
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            val viewModel = when (modelClass) {
+                AuthViewModel::class.java -> newSignUp().also { newestSignUp = it }
+                SecretKeySettingsViewModel::class.java -> newKitViewModel()
+                else -> error("A sign-up has no $modelClass")
+            }
+            return checkNotNull(modelClass.cast(viewModel))
+        }
+
+        private fun newSignUp(): AuthViewModel {
+            val slowVault = object : AuthRepository by vault {
+                override fun isSetupComplete(): Flow<Boolean> = flow {
+                    storedAnswer.await()
+                    emitAll(vault.isSetupComplete())
+                }
+
+                override suspend fun setupWithSecretKeyFromBackup(password: CharArray, secretKey: ByteArray) =
+                    vault.setupWithSecretKeyFromBackup(password, secretKey).also { entriesRestored.await() }
+            }
+            val importer = object : VaultImporter by unused() {
+                override suspend fun parseEncrypted(path: String, password: CharArray, secretKey: ByteArray?) =
+                    backup(secretKey)
+            }
+            // The app's auto-lock, which also knows of the kit page's file picker.
+            return newAuthViewModel(slowVault, FakeUnlockSettings(), device.settings, scope, importer, autoLock)
+        }
+
+        private fun newKitViewModel() = SecretKeySettingsViewModel(
+            authRepository = vault,
+            enableUseCase = SecretKeyEnableUseCase(migrator, secretKeyHolder, device.skWrapper),
+            disableUseCase = SecretKeyDisableUseCase(migrator, secretKeyHolder),
+            rotateUseCase = SecretKeyRotateUseCase(migrator, secretKeyHolder, device.skWrapper),
+            wrapper = device.skWrapper,
+            holder = secretKeyHolder,
+            pdfGenerator = PlainKitPdfGenerator(),
+            authAttemptsStore = AuthAttemptsStore(),
+            lockReasonStore = LockReasonStore(FakeUnlockSettings(), scope),
+            hardwareKeyIsolationProbe = HardwareKeyIsolationProbe(device.crypto, scope),
+            autoLockManager = autoLock,
+            authPrefs = device.prefs,
+            authStoreGuard = device.guard,
+        )
+    }
+
+    /** Stands in for ProcessLifecycleOwner. */
+    private class Process : LifecycleOwner {
+        private val registry = LifecycleRegistry(this).apply { currentState = Lifecycle.State.CREATED }
+        override val lifecycle: Lifecycle get() = registry
+
+        fun comeToTheForeground() {
+            registry.currentState = Lifecycle.State.STARTED
+        }
+
+        fun goToTheBackground() {
+            registry.currentState = Lifecycle.State.CREATED
+        }
+    }
+
+    /** The app's default for the background, and [idleTimeout]. */
+    private inner class LockSettings : AppPreferencesRepository by unused() {
+        override fun getBackgroundLockTimeout(): Flow<BackgroundLockTimeout> = flowOf(BackgroundLockTimeout.IMMEDIATE)
+        override fun getInactivityLockTimeout(): Flow<InactivityLockTimeout> = flow { emit(idleTimeout) }
+    }
+
+    /** Writes the line with the Secret Key in place of a PDF: Robolectric cannot render one. */
+    private class PlainKitPdfGenerator : EmergencyKitPdfGenerator() {
+        override fun writePdf(page1: Page1Layout, page2: Page2Layout): ByteArray =
+            page1.secretKeyLine.text.toByteArray()
+    }
+
+    /** A place that opens but takes nothing, as a full disk does. */
+    private class UnwritableStream : OutputStream() {
+        override fun write(b: Int) {
+            throw IOException(WRITE_ERROR)
+        }
+    }
+
+    // ── what is on screen ────────────────────────────────────────────────────
+
+    /** Lets [millis] pass and notes in [seen] what every frame shows. */
+    private fun pass(millis: Long) = repeat((millis / FRAME_MILLIS).toInt()) {
+        activity.pass(FRAME_MILLIS)
+        // The window of a new dialog comes up on the main looper.
+        shadowOf(Looper.getMainLooper()).idle()
+        seen += texts()
+    }
+
+    /** Waits until [condition] holds. Half a minute of real time is a deadlock guard only. */
+    private fun await(what: String, meanwhile: () -> Unit = { pass(FRAME_MILLIS) }, condition: () -> Boolean) {
+        val giveUp = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (!condition()) {
+            if (System.nanoTime() > giveUp) throw AssertionError("Timed out waiting for $what, with ${texts()}")
+            Thread.sleep(1)
+            meanwhile()
+        }
+    }
+
+    private fun awaitText(text: String) {
+        await(text) { text in texts() }
+        pass(1_000)
+    }
+
+    private fun texts(): List<String> = activity.texts()
+
+    private fun ComposedActivity.texts(): List<String> = semantics().flatMap { it.texts() }
+
+    private fun SemanticsNode.texts(): List<String> =
+        config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+
+    private fun button(text: String): SemanticsNode =
+        activity.semantics().lastOrNull { SemanticsActions.OnClick in it.config && text in it.texts() }
+            ?: throw AssertionError("No $text on screen, with ${texts()}")
+
+    private fun isEnabled(button: String): Boolean = SemanticsProperties.Disabled !in button(button).config
+
+    private fun click(text: String) {
+        assertTrue("$text is enabled", isEnabled(text))
+        button(text).config[SemanticsActions.OnClick].action!!()
+        pass(1_000)
+    }
+
+    /** Types [text] into the field whose label starts with [label]. */
+    private fun type(label: String, text: String) {
+        val field = activity.semantics().lastOrNull { node ->
+            SemanticsActions.SetText in node.config && node.texts().any { it.startsWith(label) }
+        } ?: throw AssertionError("No field $label on screen, with ${texts()}")
+        field.config[SemanticsActions.SetText].action!!(AnnotatedString(text))
+        pass(1_000)
+    }
+
+    private fun routes(): List<String> = nav.currentBackStack.value.mapNotNull { it.destination.route }
+
+    /** The Secret Key of the vault, as the kit prints it. */
+    private fun printedSecretKey(): String = formatCanonicalSkForPrint(bytesToCanonicalSk(device.skWrapper.unwrap()!!))
+
+    /** The kit page with the vault's Secret Key, ready to save. */
+    private fun assertKitPage(saved: Boolean, confirmed: Boolean) {
+        val texts = texts()
+        assertTrue("The kit page, got $texts", KIT_PAGE in texts)
+        assertTrue("The Secret Key, got $texts", printedSecretKey() in texts)
+        assertTrue("Save", isEnabled(if (saved) SAVE_AGAIN else SAVE))
+        val checkbox = activity.semantics().single { SemanticsProperties.ToggleableState in it.config }
+        assertEquals("Confirmed", ToggleableState(confirmed), checkbox.config[SemanticsProperties.ToggleableState])
+        assertEquals("Finish setup", saved && confirmed, isEnabled(FINISH))
+    }
+
+    private companion object {
+        val LOCK = Screen.Lock.route
+        val ONBOARDING = Screen.Onboarding.route
+        val VAULT = Screen.Vault.route
+
+        const val PASSWORD = "correct horse battery"
+        const val WRAP_ERROR = "No key for the Secret Key in this test"
+        const val WRITE_ERROR = "No space for the kit in this test"
+        val KIT_PLACE: Uri = Uri.parse("content://files.test/kit.pdf")
+        val BACKUP_FILE: Uri = Uri.parse("content://files.test/backup.1key")
+        val EMPTY_BACKUP = EncryptedParseResult.Success(ParsedImport(emptyList(), emptyList()))
+        val NEEDS_SECRET_KEY = EncryptedParseResult.SecretKeyRequired(createdAtMs = 1L, vaultVersion = 5)
+
+        // The steps
+        const val GET_STARTED = "Get Started"
+        const val PRIVACY = "I've read and agree to the Privacy Policy"
+        const val CREATE_VAULT = "Create Vault"
+        const val RESTORE = "Restore"
+        const val SECRET_KEY_STEP = "Your Secret Key"
+        const val SAVE_AND_CONTINUE = "Save & Continue"
+
+        // The last two pages
+        const val KIT_PAGE = "Save your Emergency Kit"
+        const val LOADING = "Loading..."
+        const val SAVE = "Save Emergency Kit (PDF)"
+        const val SAVE_AGAIN = "Save Emergency Kit again"
+        const val KIT_SAVED = "Emergency Kit saved"
+        const val CONFIRM = "I have saved my Emergency Kit somewhere safe."
+        const val FINISH = "Finish setup"
+        const val LEAVE_QUESTION = "Leave without saving?"
+        const val READY_PAGE = "Your vault is ready"
+        const val OPEN_VAULT = "Open Vault"
+    }
+}

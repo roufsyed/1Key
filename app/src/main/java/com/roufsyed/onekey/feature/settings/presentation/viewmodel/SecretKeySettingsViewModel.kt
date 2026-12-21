@@ -111,7 +111,10 @@ data class SecretKeyUiState(
  */
 sealed interface KitSecretKeyPreview {
 
-    /** Not read yet, or dropped when Secret Key was turned off. Shown as "Loading...". */
+    /**
+     * Not read yet, or dropped when Secret Key was turned off or the onboarding kit page went
+     * away. Shown as "Loading...".
+     */
     data object Loading : KitSecretKeyPreview
 
     /**
@@ -259,10 +262,11 @@ class SecretKeySettingsViewModel @Inject constructor(
     private val _kitSecretKeyPreview = MutableStateFlow<KitSecretKeyPreview>(KitSecretKeyPreview.Loading)
     /**
      * The Secret Key for the Emergency Kit screens to show. Starts as
-     * [KitSecretKeyPreview.Loading]. [refreshCanonicalKitPrintedForm], which the save
-     * prompt and the onboarding kit page call in a LaunchedEffect each time they enter
-     * composition, sets it from what the holder holds then. A successful enable or rotate
-     * sets the new Secret Key, and a successful disable sets Loading again.
+     * [KitSecretKeyPreview.Loading]. [refreshCanonicalKitPrintedForm] sets it from what the
+     * holder holds then. The save prompt calls that in a LaunchedEffect each time it enters
+     * composition, and the onboarding kit page follows the vault with
+     * [followVaultForKitPreview]. A successful enable or rotate sets the new Secret Key. A
+     * successful disable sets Loading again, and so does the end of the onboarding kit page.
      */
     val kitSecretKeyPreview: StateFlow<KitSecretKeyPreview> = _kitSecretKeyPreview.asStateFlow()
 
@@ -636,6 +640,21 @@ class SecretKeySettingsViewModel @Inject constructor(
         }.getOrNull()
         _kitSecretKeyPreview.value =
             if (printedForm != null) KitSecretKeyPreview.Loaded(printedForm) else KitSecretKeyPreview.NotLoaded
+    }
+
+    /**
+     * Calls [refreshCanonicalKitPrintedForm] now and with every lock and unlock of the vault,
+     * until cancelled: a lock drops the printed form, and an unlock brings it back. The vault
+     * empties the holder before it says that it is locked, and fills it before it says that it
+     * is open, so each read finds what belongs to the state it follows. The end of this call
+     * drops the printed form as well, because no lock after it would.
+     */
+    suspend fun followVaultForKitPreview() {
+        try {
+            authRepository.isUnlocked().collect { refreshCanonicalKitPrintedForm() }
+        } finally {
+            _kitSecretKeyPreview.value = KitSecretKeyPreview.Loading
+        }
     }
 
     /**

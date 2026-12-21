@@ -193,14 +193,28 @@ class AuthViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     /**
-     * Whether a vault already existed when this view model was created. It keeps that first
-     * answer when a sign-up or a restore completes later in the same view model, which a
-     * rotation does not replace. True on an onboarding screen means that Android closed the
-     * app after the set-up, and the restored back stack brought the finished sign-up back.
+     * Whether there is a vault that this view model did not make, or null until that is read. It
+     * keeps its last answer once [state] leaves Idle, so the vault that a sign-up or a restore
+     * makes here never counts. A rotation does not replace this view model. True on an onboarding
+     * screen means that Android closed the app or the activity, and the restored back stack
+     * brought the vault's sign-up back. It can turn true after the screen is back, because a
+     * set-up that has begun is finished even without its screen.
      */
-    val setupWasAlreadyComplete: StateFlow<Boolean> = authRepository.isSetupComplete()
-        .take(1)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val setupWasAlreadyComplete: StateFlow<Boolean?> = combine(
+        authRepository.isSetupComplete(),
+        _state,
+    ) { complete, state -> complete.takeIf { state == AuthUiState.Idle } }
+        .takeWhile { it != null }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /**
+     * Takes up the finished sign-up of a vault that this view model did not make (see
+     * [setupWasAlreadyComplete]): [state] becomes SetupComplete, as at the end of a set-up here.
+     * Without such a vault, nothing happens.
+     */
+    fun resumeFinishedSetup() {
+        if (setupWasAlreadyComplete.value == true) _state.compareAndSet(AuthUiState.Idle, AuthUiState.SetupComplete)
+    }
 
     val isUnlocked: StateFlow<Boolean> = authRepository.isUnlocked()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)

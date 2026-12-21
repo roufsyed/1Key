@@ -28,7 +28,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.hilt.navigation.HiltViewModelFactory
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import androidx.navigation.NavHostController
@@ -200,10 +202,15 @@ fun OneKeyNavGraph(
     // Navigate to Lock whenever the vault is locked under a screen that needs it open.
     // When "restore last screen" is enabled we just push Lock on top of the existing
     // back stack - popping it on unlock returns the user to whatever they were on.
-    // When disabled we drop the back stack so unlock always lands on Vault.
+    // When disabled we drop the back stack so unlock lands on Vault. A finished sign-up
+    // stays either way: its own view model, the one its destination gets below, tells.
+    val context = LocalContext.current
     LockScreenRedirect(
         navController = navController,
         vaultOpen = appViewModel.vaultOpen,
+        signUpState = { onboarding ->
+            ViewModelProvider(onboarding, HiltViewModelFactory(context, onboarding))[AuthViewModel::class.java].state
+        },
         keepBackStack = appViewModel::keepsScreensOnLock,
     )
 
@@ -267,25 +274,6 @@ fun OneKeyNavGraph(
 
                 composable(Screen.Onboarding.route) { backStackEntry ->
                     val vm = hiltViewModel<AuthViewModel>()
-                    val onSetupComplete = {
-                        navController.navigate(Screen.Vault.route) {
-                            popUpTo(Screen.Onboarding.route) { inclusive = true }
-                        }
-                    }
-                    // A back stack restored after Android closed the app can still hold the
-                    // sign-up of a vault that exists by now. It must not start again.
-                    val setupWasAlreadyComplete by vm.setupWasAlreadyComplete.collectAsStateWithLifecycle()
-                    if (setupWasAlreadyComplete) {
-                        LaunchedEffect(Unit) {
-                            // Android can also close only the activity under the sign-up's file
-                            // picker, as the developer option "Don't keep activities" does. The
-                            // picker's result then finds no screen to receive it, so the picker's
-                            // hold on auto-lock has to end here.
-                            vm.notifyPickerDone()
-                            onSetupComplete()
-                        }
-                        return@composable
-                    }
                     // SavedStateHandle landing pad for the SK scanner's
                     // result. When the scanner pops it writes the
                     // canonical SK string under SK_IMPORT_SCAN_RESULT_KEY;
@@ -296,7 +284,11 @@ fun OneKeyNavGraph(
                         .remove(SK_IMPORT_SCAN_RESULT_KEY)
                     OnboardingScreen(
                         viewModel = vm,
-                        onSetupComplete = onSetupComplete,
+                        onSetupComplete = {
+                            navController.navigate(Screen.Vault.route) {
+                                popUpTo(Screen.Onboarding.route) { inclusive = true }
+                            }
+                        },
                         onScanEmergencyKitQr = {
                             navController.navigate(Screen.SecretKeyImportScanner.route)
                         },
@@ -313,24 +305,7 @@ fun OneKeyNavGraph(
                     LockScreen(
                         viewModel = vm,
                         appViewModel = appViewModel,
-                        onUnlocked = {
-                            if (restoreLastScreenOnUnlock) {
-                                // Pop Lock off the top - the screen the user was on before
-                                // auto-lock is right underneath, so this returns them there.
-                                val popped = navController.popBackStack(Screen.Lock.route, inclusive = true)
-                                // Cold-start fallback: if Lock was the only entry on the stack
-                                // (no prior screen to return to), navigate to Vault.
-                                if (!popped || navController.currentBackStackEntry == null) {
-                                    navController.navigate(Screen.Vault.route) {
-                                        popUpTo(navController.graph.id) { inclusive = true }
-                                    }
-                                }
-                            } else {
-                                navController.navigate(Screen.Vault.route) {
-                                    popUpTo(Screen.Lock.route) { inclusive = true }
-                                }
-                            }
-                        }
+                        onUnlocked = { navController.leaveLockScreen(keepBackStack = restoreLastScreenOnUnlock) }
                     )
                 }
 
@@ -788,8 +763,8 @@ private fun OneKeyBottomNav(
 internal fun NavController.navigateToTab(route: String) {
     // The bar still takes taps while it slides out. One right after a lock would save the Lock screen
     // with the tab it leaves, to come back with that tab over an open vault. One right after "Delete
-    // vault" would open a tab with no vault behind it.
-    if (!topNeedsOpenVault()) return
+    // vault" would open a tab with no vault behind it: the new sign-up has only begun.
+    if (!topNeedsOpenVault(signUpFinished = false)) return
     navigate(route) {
         popUpTo(Screen.Vault.route) {
             saveState = true

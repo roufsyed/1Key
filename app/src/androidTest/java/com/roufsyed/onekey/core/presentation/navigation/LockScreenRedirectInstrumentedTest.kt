@@ -21,6 +21,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,6 +48,9 @@ class LockScreenRedirectInstrumentedTest {
 
     private var vaultOpen = MutableStateFlow(true)
 
+    /** The state of the sign-up on the onboarding screen. */
+    private var signUp = MutableStateFlow<AuthUiState>(AuthUiState.Idle)
+
     /** "Pick up where you left off". */
     private var keepBackStack = false
     private val pinSaved = MutableStateFlow(false)
@@ -57,7 +61,7 @@ class LockScreenRedirectInstrumentedTest {
     private fun App(startDestination: String) {
         val controller = rememberNavController()
         SideEffect { navController = controller }
-        LockScreenRedirect(controller, vaultOpen, keepBackStack = { keepBackStack })
+        LockScreenRedirect(controller, vaultOpen, signUpState = { signUp }, keepBackStack = { keepBackStack })
         NavHost(controller, startDestination) {
             for (route in listOf(ONBOARDING, VAULT, SETTINGS, BACKUP, SCANNER)) {
                 composable(route) { Text(route) }
@@ -191,6 +195,69 @@ class LockScreenRedirectInstrumentedTest {
         assertOnTop(LOCK, under = SETTINGS)
     }
 
+    // ── a sign-up ────────────────────────────────────────────────────────────
+
+    @Test
+    fun a_lock_covers_a_finished_sign_up_and_the_unlock_returns_to_it() {
+        launch(ONBOARDING)
+        signUp.value = AuthUiState.SetupComplete
+        assertOnTop(ONBOARDING, under = null)
+
+        for (keep in listOf(false, true)) {
+            keepBackStack = keep
+            vaultOpen.value = false
+            assertOnTop(LOCK, under = ONBOARDING)
+
+            unlock()
+            assertOnTop(ONBOARDING, under = null)
+        }
+    }
+
+    @Test
+    fun a_sign_up_that_finishes_in_the_background_is_covered_on_the_return() {
+        vaultOpen.value = false
+        launch(ONBOARDING)
+        signUp.value = AuthUiState.Loading
+
+        inBackground {
+            // The new vault opens, auto-lock locks it at once, and only then the sign-up is done.
+            vaultOpen.value = true
+            vaultOpen.value = false
+            signUp.value = AuthUiState.SetupComplete
+        }
+
+        assertOnTop(LOCK, under = ONBOARDING)
+    }
+
+    @Test
+    fun a_sign_up_that_is_not_finished_is_left_alone() {
+        vaultOpen.value = false
+        launch(ONBOARDING)
+
+        for (state in listOf(AuthUiState.Loading, AuthUiState.Error("Restore failed"))) {
+            signUp.value = state
+            inBackground {
+                vaultOpen.value = true
+                vaultOpen.value = false
+            }
+            assertOnTop(ONBOARDING, under = null)
+        }
+    }
+
+    @Test
+    fun a_restored_sign_up_is_covered_once_it_turns_out_to_be_finished() {
+        launch(ONBOARDING)
+        signUp.value = AuthUiState.SetupComplete
+
+        restoreInNewProcess(vaultOpen = false)
+        assertOnTop(ONBOARDING, under = null)
+        signUp.value = AuthUiState.SetupComplete
+        assertOnTop(LOCK, under = ONBOARDING)
+
+        unlock()
+        assertOnTop(ONBOARDING, under = null)
+    }
+
     // ── Back on the Lock screen ──────────────────────────────────────────────
 
     @Test
@@ -209,6 +276,19 @@ class LockScreenRedirectInstrumentedTest {
         pressBack()
         assertEquals("Times the app was left", 2, timesLeft)
         assertOnTop(LOCK, under = SETTINGS)
+    }
+
+    @Test
+    fun back_leaves_the_app_instead_of_uncovering_a_finished_sign_up() {
+        launch(ONBOARDING)
+        signUp.value = AuthUiState.SetupComplete
+        vaultOpen.value = false
+        assertOnTop(LOCK, under = ONBOARDING)
+
+        pressBack()
+
+        assertEquals("Times the app was left", 1, timesLeft)
+        assertOnTop(LOCK, under = ONBOARDING)
     }
 
     @Test
@@ -246,8 +326,7 @@ class LockScreenRedirectInstrumentedTest {
         }
         assertOnTop(LOCK, under = SETUP_PIN)
 
-        vaultOpen.value = true
-        composeRule.runOnUiThread { navController.popBackStack(LOCK, inclusive = true) }
+        unlock()
 
         assertOnTop(SETTINGS, under = VAULT)
     }
@@ -281,11 +360,12 @@ class LockScreenRedirectInstrumentedTest {
     }
 
     /**
-     * Android closed the app and restores it: the vault is another one, and MainActivity starts
-     * at the Lock screen, which the restored back stack overrides.
+     * Android closed the app and restores it: the vault and the sign-up are new ones, and
+     * MainActivity starts at the Lock screen, which the restored back stack overrides.
      */
     private fun restoreInNewProcess(vaultOpen: Boolean) {
         this.vaultOpen = MutableStateFlow(vaultOpen)
+        signUp = MutableStateFlow(AuthUiState.Idle)
         startDestination = LOCK
         restoration.emulateSavedInstanceStateRestore()
     }
@@ -299,6 +379,12 @@ class LockScreenRedirectInstrumentedTest {
     private fun go(route: String, options: NavOptionsBuilder.() -> Unit = {}) {
         composeRule.runOnUiThread { navController.navigate(route, options) }
         composeRule.waitForIdle()
+    }
+
+    /** What the Lock screen does after its unlock animation. */
+    private fun unlock() {
+        vaultOpen.value = true
+        composeRule.runOnUiThread { navController.leaveLockScreen(keepBackStack) }
     }
 
     private fun pressBack() =

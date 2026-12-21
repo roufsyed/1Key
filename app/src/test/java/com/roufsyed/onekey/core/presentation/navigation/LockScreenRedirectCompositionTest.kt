@@ -8,6 +8,7 @@ import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.DialogNavigator
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import com.roufsyed.onekey.testing.ComposedActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -31,7 +32,7 @@ import org.robolectric.annotation.Config
  * handler of its own, which closes the screen on top, so only a test with a NavHost can tell that
  * Back does not uncover the screen under the Lock screen. LockScreenRedirectTest covers the orders
  * in which a lock, an unlock and a new screen can come. LockScreenRedirectInstrumentedTest covers
- * more of this on a device, but it is run by hand.
+ * more of this on a device, but it is run by hand. OnboardingScreenTest covers the real sign-up.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -40,6 +41,7 @@ class LockScreenRedirectCompositionTest {
 
     private val main = StandardTestDispatcher()
     private val vaultOpen = MutableStateFlow(true)
+    private val signUp = MutableStateFlow<AuthUiState>(AuthUiState.Idle)
 
     /** "Pick up where you left off". */
     private var keepBackStack = false
@@ -65,6 +67,31 @@ class LockScreenRedirectCompositionTest {
         activity.comeBack()
         activity.pass(1_000)
         assertEquals("After the return", listOf(LOCK), routes())
+    }
+
+    @Test fun a_sign_up_that_finishes_in_the_background_is_covered_on_the_return() {
+        vaultOpen.value = false
+        show(ONBOARDING)
+        signUp.value = AuthUiState.Loading
+
+        activity.leave()
+        // The new vault opens, auto-lock locks it at once, and only then the sign-up is done.
+        vaultOpen.value = true
+        activity.pass(1_000)
+        vaultOpen.value = false
+        activity.pass(1_000)
+        signUp.value = AuthUiState.SetupComplete
+        activity.pass(1_000)
+        assertEquals("In the background", listOf(ONBOARDING), routes())
+
+        activity.comeBack()
+        activity.pass(1_000)
+        assertEquals("After the return", listOf(ONBOARDING, LOCK), routes())
+
+        assertTrue("Back is handled", activity.pressBack())
+        activity.pass(1_000)
+        assertEquals("Times the app was left", 1, timesLeft)
+        assertEquals("After Back", listOf(ONBOARDING, LOCK), routes())
     }
 
     @Test fun a_restored_screen_is_covered_when_the_vault_is_locked() {
@@ -119,9 +146,9 @@ class LockScreenRedirectCompositionTest {
             restored?.let { restoreState(it) }
         }
         activity = ComposedActivity(main) {
-            LockScreenRedirect(nav, vaultOpen, keepBackStack = { keepBackStack })
+            LockScreenRedirect(nav, vaultOpen, signUpState = { signUp }, keepBackStack = { keepBackStack })
             NavHost(nav, startDestination = start) {
-                for (route in listOf(VAULT, SETTINGS)) composable(route) { Text(route) }
+                for (route in listOf(ONBOARDING, VAULT, SETTINGS)) composable(route) { Text(route) }
                 composable(LOCK) {
                     LockScreenBackHandler(nav, leaveApp = { timesLeft++ })
                     Text(LOCK)
@@ -136,6 +163,7 @@ class LockScreenRedirectCompositionTest {
 
     private companion object {
         val LOCK = Screen.Lock.route
+        val ONBOARDING = Screen.Onboarding.route
         val VAULT = Screen.Vault.route
         val SETTINGS = Screen.Settings.route
     }

@@ -102,9 +102,9 @@ class SourceGuardTest {
 
     /**
      * What OneKeyNavGraph puts in place for the Lock screen, which the tests of the parts cannot
-     * tell: the redirect, with the vault itself and the stored setting rather than their copies;
-     * Back on the Lock screen; and, before the sign-up shows, the way out of one that was already
-     * complete, which also ends its file picker's hold on auto-lock.
+     * tell: the redirect, with the vault itself, the sign-up's own state and the stored setting
+     * rather than their copies; Back on the Lock screen, and where its unlock goes; and the
+     * sign-up's view model, which has to be the one that the redirect asks.
      */
     @Test fun theNavigationGraphPutsTheLockScreenRulesInPlace() {
         val code = codeOf(NAV_GRAPH)
@@ -112,6 +112,8 @@ class SourceGuardTest {
             "The redirect", code,
             "LockScreenRedirect(",
             "vaultOpen = appViewModel.vaultOpen",
+            "signUpState = { onboarding ->",
+            "ViewModelProvider(onboarding, HiltViewModelFactory(context, onboarding))[AuthViewModel::class.java].state",
             "keepBackStack = appViewModel::keepsScreensOnLock",
             "NavHost(",
         )
@@ -120,15 +122,13 @@ class SourceGuardTest {
             "LockScreenBackHandler(navController",
             "moveTaskToBack(true)",
             "LockScreen(",
+            "onUnlocked = { navController.leaveLockScreen(keepBackStack = restoreLastScreenOnUnlock) }",
         )
         assertInThisOrder(
             "Onboarding", destination(code, "Screen.Onboarding.route"),
-            "vm.setupWasAlreadyComplete",
-            "if (setupWasAlreadyComplete)",
-            "vm.notifyPickerDone()",
-            "onSetupComplete()",
-            "return@composable",
+            "val vm = hiltViewModel<AuthViewModel>()",
             "OnboardingScreen(",
+            "viewModel = vm,",
         )
     }
 
@@ -292,8 +292,8 @@ class SourceGuardTest {
         /** The start of a callback, with its name, or of the next destination. */
         val CALLBACK_OR_DESTINATION = Regex("""\b(on[A-Z]\w*)\s*=\s*\{|\bcomposable\s*\(""")
 
-        /** Every way to close a screen, as a call or a reference, except the Lock screen's own, which names it. */
-        val POP = Regex("""\b(?:popBackStack|navigateUp)\b(?!\s*\(\s*Screen\.Lock\.route\b)""")
+        /** Every way to close a screen, as a call or a reference. */
+        val POP = Regex("""\b(?:popBackStack|navigateUp)\b""")
 
         /** isOnTop, or the same question written out. popIfOnTop asks it too, but pops by itself. */
         val ASKS_ON_TOP = Regex("""\bisOnTop\s*\(|\bcurrentBackStackEntry\?\.id\s*==""")

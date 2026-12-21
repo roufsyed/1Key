@@ -49,6 +49,7 @@ import com.roufsyed.onekey.feature.settings.presentation.dialog.SecretKeySkipOnb
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.KitSecretKeyPreview
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsEvent
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsViewModel
+import kotlinx.coroutines.flow.first
 
 // Step layout for the onboarding flow:
 //   0 - Welcome
@@ -97,6 +98,7 @@ fun OnboardingScreen(
     scannedSecretKey: String? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val setupWasAlreadyComplete by viewModel.setupWasAlreadyComplete.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -110,18 +112,50 @@ fun OnboardingScreen(
     // Blocker B5 gate: did the user enable Secret Key this run (vs Skip),
     // and have they acknowledged saving the Emergency Kit yet?
     //
-    // - skEnabledThisFlow flips true when the user taps Save & Continue
-    //   on step 3 (the SK ceremony). The Skip path leaves it false so
-    //   the kit-save step is bypassed for opt-out vaults.
+    // - skEnabledThisFlow tells whether the last set-up that was started
+    //   makes a new Secret Key: true for Save & Continue on step 3 (the SK
+    //   ceremony), false for Skip and for a restore, which have no kit to
+    //   save. Every one of them starts through startSetup, which sets it.
     // - kitSaveAcknowledged starts false and only flips true after the
     //   user has (a) successfully written the PDF to a SAF location and
     //   (b) ticked the "I have saved my Emergency Kit" checkbox.
     //
     // Both are rememberSaveable so a rotation mid-step does not lose the
-    // user's progress. The composable that mounts on the kit-save step
-    // installs a BackHandler so system back / IME back cannot bypass.
+    // user's progress, and so that a finished sign-up that Android closed
+    // still knows whether to come back to the kit-save step. The composable
+    // that mounts on the kit-save step installs a BackHandler so system
+    // back / IME back cannot bypass.
     var skEnabledThisFlow by rememberSaveable { mutableStateOf(false) }
     var kitSaveAcknowledgedInOnboarding by rememberSaveable { mutableStateOf(false) }
+    val kitStillToConfirm = skEnabledThisFlow && !kitSaveAcknowledgedInOnboarding
+
+    // Sets the flag before the start: once the set-up runs, the vault can be
+    // there, or the app closed, at any moment. An earlier set-up that failed
+    // leaves nothing behind in it.
+    fun startSetup(withNewSecretKey: Boolean, start: () -> Unit) {
+        skEnabledThisFlow = withNewSecretKey
+        start()
+    }
+
+    // A back stack restored after Android closed the app can still hold the
+    // sign-up of a vault that exists by now. Its steps must not show for that
+    // vault, not even for a moment: the Secret Key step would make and show a
+    // Secret Key that is not the vault's. So nothing shows until the answer is
+    // known. Then the kit page comes back if the kit is still to confirm, and
+    // otherwise the sign-up hands over to the vault.
+    if (state !is AuthUiState.SetupComplete && setupWasAlreadyComplete != false) {
+        if (setupWasAlreadyComplete == true) {
+            LaunchedEffect(Unit) {
+                // Android can also close only the activity under the sign-up's file
+                // picker, as the developer option "Don't keep activities" does. The
+                // picker is closed by now, but its result may find no page to receive
+                // it, so the picker's hold on auto-lock has to end here.
+                viewModel.notifyPickerDone()
+                if (kitStillToConfirm) viewModel.resumeFinishedSetup() else onSetupComplete()
+            }
+        }
+        return
+    }
 
     // Hoisted to survive AnimatedContent transitions (which destroy child composables).
     // SecurePasswordFieldState uses `remember` (not `rememberSaveable`) intentionally:
@@ -177,8 +211,8 @@ fun OnboardingScreen(
     // they acknowledge saving. For Skip / non-SK flows we go straight
     // through to VaultReadyPage as before.
     val setupCompleted = state is AuthUiState.SetupComplete
-    val showKitSavePage = setupCompleted && skEnabledThisFlow && !kitSaveAcknowledgedInOnboarding
-    val showReadyPage = setupCompleted && (!skEnabledThisFlow || kitSaveAcknowledgedInOnboarding)
+    val showKitSavePage = setupCompleted && kitStillToConfirm
+    val showReadyPage = setupCompleted && !kitStillToConfirm
     val skRequiredState = state as? AuthUiState.SecretKeyRequiredForRestore
 
     Column(modifier = Modifier.fillMaxSize().imePadding()) {
@@ -246,13 +280,7 @@ fun OnboardingScreen(
                         // Hand ownership of the snapshot to the VM; null out
                         // our local reference so a re-tap cannot resubmit.
                         pendingMasterPassword = null
-                        // B5 gate: mark this run as SK-enabled BEFORE the
-                        // commit so the kit-save step is reached when
-                        // SetupComplete fires (which happens synchronously
-                        // inside the launched coroutine - the flip must
-                        // already be visible when the state observer runs).
-                        skEnabledThisFlow = true
-                        viewModel.setupWithSecretKey(pwd)
+                        startSetup(withNewSecretKey = true) { viewModel.setupWithSecretKey(pwd) }
                     },
                     onSkip = { showSkipSecretKeyDialog = true },
                 )
@@ -280,7 +308,9 @@ fun OnboardingScreen(
             state = state,
             onConfirm = { charArray ->
                 pendingRestoreUri?.let {
-                    viewModel.restoreFromEncryptedBackup(it, charArray, context)
+                    startSetup(withNewSecretKey = false) {
+                        viewModel.restoreFromEncryptedBackup(it, charArray, context)
+                    }
                 }
             },
             onClearError = { viewModel.clearError() },
@@ -298,7 +328,7 @@ fun OnboardingScreen(
                 showSkipSecretKeyDialog = false
                 val pwd = pendingMasterPassword ?: return@SecretKeySkipOnboardingDialog
                 pendingMasterPassword = null
-                viewModel.setupSkippingSecretKey(pwd)
+                startSetup(withNewSecretKey = false) { viewModel.setupSkippingSecretKey(pwd) }
             },
             onDismiss = {
                 showSkipSecretKeyDialog = false
@@ -315,7 +345,9 @@ fun OnboardingScreen(
             onClearVmError = { viewModel.clearSkRestoreError() },
             onCancel = { viewModel.clearPendingSecretKeyRestore() },
             onSubmit = { canonicalSk ->
-                viewModel.restoreFromEncryptedBackupWithSecretKey(canonicalSk, context)
+                startSetup(withNewSecretKey = false) {
+                    viewModel.restoreFromEncryptedBackupWithSecretKey(canonicalSk, context)
+                }
             },
             onScanQr = onScanEmergencyKitQr,
             preFilledFromScan = scannedSecretKey,
@@ -1340,7 +1372,11 @@ private fun StepIndicator(current: Int, total: Int, modifier: Modifier = Modifie
  * shows, [AuthRepository.setupMasterPasswordWithSecretKey] has already
  * installed the SK into the in-memory
  * [com.roufsyed.onekey.core.security.SecretKeyHolder], which is where that
- * VM reads it from via [SecretKeySettingsViewModel.refreshCanonicalKitPrintedForm].
+ * VM reads it from via [SecretKeySettingsViewModel.followVaultForKitPreview].
+ *
+ * A lock clears the holder, and the Lock screen then covers this page (see
+ * [com.roufsyed.onekey.core.presentation.navigation.LockScreenRedirect]). The
+ * unlock comes back here, with the holder filled again.
  */
 @Composable
 private fun OnboardingKitSavePage(
@@ -1369,11 +1405,12 @@ private fun OnboardingKitSavePage(
         showLeaveWarning = true
     }
 
-    // Refresh the printed-form SK string the moment the page mounts.
-    // The VM derives it from the SK in the in-memory holder; reading it
-    // lazily avoids holding the bytes in VM state longer than necessary.
+    // The VM derives the printed-form SK string from the SK in the in-memory
+    // holder: when the page mounts, and again with every lock, which drops
+    // it, and every unlock, which brings it back. The VM drops it when the
+    // page goes, too: the "vault is ready" page after it needs no SK.
     LaunchedEffect(Unit) {
-        vm.refreshCanonicalKitPrintedForm()
+        vm.followVaultForKitPreview()
     }
 
     LaunchedEffect(Unit) {
@@ -1392,6 +1429,18 @@ private fun OnboardingKitSavePage(
         }
     }
 
+    // The place the user picked, until the kit is written there. The vault can
+    // lock while the picker is open, because the screen went off, and a locked
+    // vault has no SK to write. So the save waits for the SK, over the unlock
+    // and also when Android closed the app in the meantime.
+    var pickedPlace by rememberSaveable { mutableStateOf<Uri?>(null) }
+    LaunchedEffect(pickedPlace) {
+        val place = pickedPlace ?: return@LaunchedEffect
+        vm.kitSecretKeyPreview.first { it is KitSecretKeyPreview.Loaded }
+        pickedPlace = null
+        vm.saveKitToUri(place, context)
+    }
+
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/pdf"),
     ) { uri: Uri? ->
@@ -1404,7 +1453,7 @@ private fun OnboardingKitSavePage(
         // the user reported).
         vm.notifyPickerDone()
         if (uri != null) {
-            vm.saveKitToUri(uri, context)
+            pickedPlace = uri
         }
     }
 

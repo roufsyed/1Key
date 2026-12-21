@@ -87,13 +87,17 @@ internal class FakeUnlockSettings : AppPreferencesRepository by unused() {
     override fun getRecycleBinRetention(): Flow<RecycleBinRetention> = flowOf(RecycleBinRetention.NEVER)
 }
 
-/** [attempts] keeps the count of wrong tries. [scope] stands for the app's own scope. */
+/**
+ * [attempts] keeps the count of wrong tries. [scope] stands for the app's own scope, and [autoLock]
+ * for the app's own auto-lock.
+ */
 internal fun newAuthViewModel(
     vault: AuthRepository,
     settings: AppPreferencesRepository,
     attempts: DataStore<Preferences>,
     scope: CoroutineScope,
     importer: VaultImporter = unused(),
+    autoLock: AutoLockManager = AutoLockManager(vault, settings),
 ) = AuthViewModel(
     authRepository = vault,
     appPrefs = settings,
@@ -101,7 +105,7 @@ internal fun newAuthViewModel(
     unlockVault = UnlockVaultUseCase(vault),
     setupFromBackup = SetupFromBackupUseCase(vault, importer, unused(), unused()),
     lockReasonStore = LockReasonStore(settings, scope),
-    autoLockManager = AutoLockManager(vault, settings),
+    autoLockManager = autoLock,
     authAttemptsStore = AuthAttemptsStore(),
     passwordAttemptTracker = PasswordAttemptTracker(attempts),
     pinAttemptTracker = PinAttemptTracker(attempts),

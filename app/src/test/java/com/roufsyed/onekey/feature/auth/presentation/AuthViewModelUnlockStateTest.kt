@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.Preferences
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState.Idle
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState.Loading
@@ -33,6 +34,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -46,8 +48,8 @@ import java.io.File
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * What [AuthViewModel] makes of an unlock when the vault is locked again, and what it knows of a
- * set-up that was finished before it was created.
+ * What [AuthViewModel] makes of an unlock when the vault is locked again, and what it knows and
+ * makes of a set-up that was finished before it was created.
  *
  * The tests read every state the view model goes through, in order, so none that shows for only a
  * moment is missed. Passwords and PINs are checked on a real background thread. The tests wait for
@@ -211,7 +213,7 @@ class AuthViewModelUnlockStateTest {
 
     @Test fun a_sign_up_that_finishes_stays_finished_after_a_lock_and_is_not_an_earlier_one() = withViewModel { vm ->
         main.scheduler.runCurrent()
-        assertFalse("Already complete before the sign-up", vm.setupWasAlreadyComplete.value)
+        assertEquals("Already complete before the sign-up", false, vm.setupWasAlreadyComplete.value)
 
         vm.setupSkippingSecretKey(password())
         assertNext(Loading, SetupComplete)
@@ -219,22 +221,89 @@ class AuthViewModelUnlockStateTest {
         vault.open.value = false
 
         assertStays()
-        assertFalse("Already complete after the sign-up", vm.setupWasAlreadyComplete.value)
+        assertEquals("Already complete after the sign-up", false, vm.setupWasAlreadyComplete.value)
     }
 
-    @Test fun a_set_up_that_was_finished_before_is_known() {
+    @Test fun whether_a_set_up_was_finished_before_is_open_until_it_is_read() {
+        for (finished in listOf(false, true)) {
+            vault.setUp.value = finished
+            val vm = newAuthViewModel(vault, FakeUnlockSettings(), attempts, appScope)
+            assertNull("Before it is read", vm.setupWasAlreadyComplete.value)
+            // Nothing may be taken up yet: there may be no vault.
+            vm.resumeFinishedSetup()
+
+            main.scheduler.runCurrent()
+
+            assertEquals("Already complete", finished, vm.setupWasAlreadyComplete.value)
+            assertEquals("State", Idle, vm.state.value)
+        }
+    }
+
+    @Test fun a_sign_up_that_was_finished_before_can_be_taken_up_and_stays_finished_after_a_lock() {
         vault.setUp.value = true
+        vault.open.value = true
         withViewModel { vm ->
             main.scheduler.runCurrent()
-            assertTrue("Already complete", vm.setupWasAlreadyComplete.value)
+            assertStays()
+
+            vm.resumeFinishedSetup()
+            assertNext(SetupComplete)
+            vault.open.value = false
+
             assertStays()
         }
     }
 
+    /** A set-up that has begun is finished even without its screen, so its vault can come after the new view model. */
+    @Test fun a_vault_that_an_earlier_view_model_still_makes_is_known_once_it_is_there() = withViewModel { vm ->
+        main.scheduler.runCurrent()
+        assertEquals("Before", false, vm.setupWasAlreadyComplete.value)
+
+        vault.setUp.value = true
+        assertStays()
+        assertEquals("After", true, vm.setupWasAlreadyComplete.value)
+
+        vm.resumeFinishedSetup()
+        assertNext(SetupComplete)
+    }
+
+    @Test fun a_set_up_that_fails_after_it_made_the_vault_is_not_an_earlier_one() {
+        val vaultThenError = object : AuthRepository by vault {
+            override suspend fun setupMasterPasswordOptingOutOfSecretKey(password: CharArray): AppResult<Unit> {
+                vault.setUp.value = true
+                return AppResult.Error(IllegalStateException(), "Import failed")
+            }
+        }
+        withViewModel(vaultThenError) { vm ->
+            main.scheduler.runCurrent()
+            vm.setupSkippingSecretKey(password())
+            assertNext(Loading)
+            assertError("Import failed")
+            assertEquals("With the error", false, vm.setupWasAlreadyComplete.value)
+
+            vm.clearError()
+            assertNext(Idle)
+
+            assertStays()
+            assertEquals("Without it", false, vm.setupWasAlreadyComplete.value)
+        }
+    }
+
+    @Test fun without_a_vault_from_before_there_is_no_sign_up_to_take_up() = withViewModel { vm ->
+        main.scheduler.runCurrent()
+
+        vm.resumeFinishedSetup()
+
+        assertStays()
+    }
+
     // ── harness ──────────────────────────────────────────────────────────────
 
-    private fun withViewModel(check: suspend ReceiveTurbine<AuthUiState>.(AuthViewModel) -> Unit) = runTest(main) {
-        val vm = newAuthViewModel(vault, FakeUnlockSettings(), attempts, appScope, BackupWithSecretKey())
+    private fun withViewModel(
+        repository: AuthRepository = vault,
+        check: suspend ReceiveTurbine<AuthUiState>.(AuthViewModel) -> Unit,
+    ) = runTest(main) {
+        val vm = newAuthViewModel(repository, FakeUnlockSettings(), attempts, appScope, BackupWithSecretKey())
         vm.state.test(timeout = 10.seconds) {
             assertNext(Idle)
             check(vm)

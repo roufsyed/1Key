@@ -1,11 +1,14 @@
 package com.roufsyed.onekey.core.presentation.navigation
 
 import android.app.Application
+import android.net.Uri
 import android.os.Bundle
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.composable
 import androidx.navigation.createGraph
+import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +41,9 @@ class LockScreenRedirectTest {
 
     /** "Pick up where you left off". */
     private var keepBackStack: suspend () -> Boolean = { false }
+
+    /** The state of each sign-up, by its onboarding entry's id. In the app the entry's view model holds it. */
+    private val signUps = mutableMapOf<String, MutableStateFlow<AuthUiState>>()
 
     // ── locks ────────────────────────────────────────────────────────────────
 
@@ -139,7 +145,167 @@ class LockScreenRedirectTest {
         assertEquals("From Backup, locked", listOf(LOCK), import.routes())
     }
 
+    // ── a sign-up ────────────────────────────────────────────────────────────
+
+    @Test fun a_lock_leaves_a_sign_up_alone_that_is_not_finished() = runTest {
+        for (state in UNFINISHED) for (scannerOnTop in listOf(false, true)) {
+            vaultOpen.value = false
+            val nav = controller(ONBOARDING).also { redirect(it) }
+            nav.signUp().value = state
+            if (scannerOnTop) nav.navigate(SCANNER)
+            runCurrent()
+            val entries = nav.entries()
+
+            // A restore opens its new vault before it is done, and it can still fail after that.
+            vaultOpen.value = true
+            runCurrent()
+            vaultOpen.value = false
+            runCurrent()
+
+            assertEquals("$state, scanner on top: $scannerOnTop", entries, nav.entries())
+        }
+    }
+
+    @Test fun every_lock_covers_a_finished_sign_up_and_the_unlock_returns_to_it() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = true
+            val nav = controller(ONBOARDING).also { redirect(it) }
+            nav.signUp().value = AuthUiState.SetupComplete
+            runCurrent()
+            val signUp = nav.entries()
+            assertEquals("While open", listOf(ONBOARDING), nav.routes())
+
+            repeat(2) {
+                vaultOpen.value = false
+                runCurrent()
+                assertEquals("Locked, kept: $keep", listOf(ONBOARDING, LOCK), nav.routes())
+
+                vaultOpen.value = true
+                nav.leaveLockScreen(keepBackStack = keep)
+                runCurrent()
+                assertEquals("The same sign-up, kept: $keep", signUp, nav.entries())
+            }
+        }
+    }
+
+    /** Auto-lock locks a vault that opens in the background at once, before its sign-up is done. */
+    @Test fun a_sign_up_that_finishes_after_its_vault_locked_is_covered() = runTest {
+        for (keep in listOf(false, true)) for (lockNoticedFirst in listOf(true, false)) {
+            keepBackStack = { keep }
+            vaultOpen.value = false
+            val nav = controller(ONBOARDING).also { redirect(it) }
+            nav.signUp().value = AuthUiState.Loading
+            runCurrent()
+
+            vaultOpen.value = true
+            vaultOpen.value = false
+            if (lockNoticedFirst) runCurrent()
+            assertEquals("Not finished", listOf(ONBOARDING), nav.routes())
+            nav.signUp().value = AuthUiState.SetupComplete
+            runCurrent()
+
+            assertEquals("Kept: $keep, lock first: $lockNoticedFirst", listOf(ONBOARDING, LOCK), nav.routes())
+        }
+    }
+
+    /** The view model of a restored sign-up is a new one, which reads whether it was finished. */
+    @Test fun a_restored_sign_up_is_covered_once_it_turns_out_to_be_finished() = runTest {
+        val saved = controller(ONBOARDING).saveState()
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = false
+            signUps.clear()
+            val nav = controller(LOCK, restored = saved).also { redirect(it) }
+            assertEquals("Not known yet", listOf(ONBOARDING), nav.routes())
+
+            nav.signUp().value = AuthUiState.SetupComplete
+            runCurrent()
+
+            assertEquals("Kept: $keep", listOf(ONBOARDING, LOCK), nav.routes())
+        }
+    }
+
+    /** Two quick taps in the dialog that asks for the Secret Key can start a restore and open the scanner. */
+    @Test fun a_lock_closes_the_scanner_over_a_finished_sign_up() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = true
+            val nav = controller(ONBOARDING, SCANNER).also { redirect(it) }
+            nav.previousBackStackEntry!!.signUp().value = AuthUiState.SetupComplete
+            runCurrent()
+            assertEquals("While open", listOf(ONBOARDING, SCANNER), nav.routes())
+
+            vaultOpen.value = false
+            runCurrent()
+
+            assertEquals("Kept: $keep", listOf(ONBOARDING, LOCK), nav.routes())
+        }
+    }
+
+    @Test fun a_sign_up_that_was_left_while_the_setting_is_read_is_gone() = runTest {
+        for (keep in listOf(false, true)) {
+            val setting = CompletableDeferred<Boolean>()
+            keepBackStack = { setting.await() }
+            vaultOpen.value = true
+            val nav = controller(ONBOARDING).also { redirect(it) }
+            nav.signUp().value = AuthUiState.SetupComplete
+            vaultOpen.value = false
+            runCurrent()
+            assertEquals("Not known yet", listOf(ONBOARDING), nav.routes())
+
+            // The setting's answer is first in line, before the new screen is noticed.
+            setting.complete(keep)
+            nav.navigate(VAULT) { popUpTo(ONBOARDING) { inclusive = true } }
+            runCurrent()
+
+            assertEquals(if (keep) listOf(VAULT, LOCK) else listOf(LOCK), nav.routes())
+        }
+    }
+
+    @Test fun the_sign_up_after_Delete_vault_is_not_taken_for_the_finished_one() = runTest {
+        val nav = controller(ONBOARDING).also { redirect(it) }
+        nav.signUp().value = AuthUiState.SetupComplete
+        nav.navigate(VAULT) { popUpTo(ONBOARDING) { inclusive = true } }
+        runCurrent()
+
+        vaultOpen.value = false
+        nav.navigate(ONBOARDING) { popUpTo(nav.graph.id) { inclusive = true } }
+        runCurrent()
+
+        assertEquals(listOf(ONBOARDING), nav.routes())
+    }
+
     // ── unlocks ──────────────────────────────────────────────────────────────
+
+    @Test fun an_unlock_returns_to_the_last_screen_or_starts_at_the_Vault_screen() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = true
+            val nav = controller(VAULT, SETTINGS).also { redirect(it) }
+            vaultOpen.value = false
+            runCurrent()
+
+            vaultOpen.value = true
+            nav.leaveLockScreen(keepBackStack = keep)
+            runCurrent()
+
+            assertEquals(if (keep) listOf(VAULT, SETTINGS) else listOf(VAULT), nav.routes())
+        }
+    }
+
+    @Test fun an_unlock_starts_at_the_Vault_screen_when_the_app_started_at_the_Lock_screen() = runTest {
+        for (keep in listOf(false, true)) {
+            vaultOpen.value = false
+            val nav = controller(LOCK).also { redirect(it) }
+
+            vaultOpen.value = true
+            nav.leaveLockScreen(keepBackStack = keep)
+            runCurrent()
+
+            assertEquals("Kept: $keep", listOf(VAULT), nav.routes())
+        }
+    }
 
     @Test fun an_unlock_is_never_sent_back_whichever_change_is_noticed_first() = runTest {
         for (vaultFirst in listOf(true, false)) {
@@ -148,7 +314,7 @@ class LockScreenRedirectTest {
 
             vaultOpen.value = true
             if (vaultFirst) runCurrent()
-            nav.handOver()
+            nav.leaveLockScreen(keepBackStack = false)
             runCurrent()
 
             assertEquals("Vault noticed first: $vaultFirst", listOf(VAULT), nav.routes())
@@ -162,7 +328,7 @@ class LockScreenRedirectTest {
         // Open for less time than it takes to notice, then the unlock screen hands over.
         vaultOpen.value = true
         vaultOpen.value = false
-        nav.handOver()
+        nav.leaveLockScreen(keepBackStack = false)
         runCurrent()
 
         assertEquals(listOf(LOCK), nav.routes())
@@ -266,7 +432,7 @@ class LockScreenRedirectTest {
             if (!keep) continue
 
             vaultOpen.value = true
-            nav.popBackStack(LOCK, inclusive = true)
+            nav.leaveLockScreen(keepBackStack = true)
             whenSaved()
             runCurrent()
 
@@ -298,7 +464,7 @@ class LockScreenRedirectTest {
         assertEquals("Locked", listOf(VAULT, SETTINGS, LOCK), nav.routes())
 
         vaultOpen.value = true
-        nav.popBackStack(LOCK, inclusive = true)
+        nav.leaveLockScreen(keepBackStack = true)
         nav.navigateToTab(TWO_FA)
         nav.navigateToTab(SETTINGS)
         runCurrent()
@@ -339,15 +505,24 @@ class LockScreenRedirectTest {
 
     /** Runs the redirect on [nav] until the test ends, up to where it waits for something. */
     private fun TestScope.redirect(nav: NavHostController) {
-        backgroundScope.launch { nav.showLockScreenWhenLocked(vaultOpen) { keepBackStack() } }
+        backgroundScope.launch { nav.showLockScreenWhenLocked(vaultOpen, { it.signUp() }, { keepBackStack() }) }
         runCurrent()
     }
 
-    /** What the Lock screen does after its unlock animation, with "Pick up where you left off" off. */
-    private fun NavHostController.handOver() = navigate(VAULT) { popUpTo(LOCK) { inclusive = true } }
+    /** The sign-up that the onboarding on top shows. */
+    private fun NavHostController.signUp() = currentBackStackEntry!!.signUp()
+
+    private fun NavBackStackEntry.signUp(): MutableStateFlow<AuthUiState> {
+        assertEquals("Only onboarding has a sign-up", ONBOARDING, destination.route)
+        return signUps.getOrPut(id) { MutableStateFlow(AuthUiState.Idle) }
+    }
 
     private fun NavHostController.routes(): List<String> =
         currentBackStack.value.mapNotNull { it.destination.route }
+
+    /** Each screen on the back stack with the id of its entry, which tells it from another one at the same route. */
+    private fun NavHostController.entries(): List<String> =
+        currentBackStack.value.filter { it.destination.route != null }.map { "${it.destination.route} ${it.id}" }
 
     private companion object {
         val LOCK = Screen.Lock.route
@@ -362,5 +537,13 @@ class LockScreenRedirectTest {
         val SCANNER = Screen.SecretKeyImportScanner.route
         val ROUTES =
             listOf(LOCK, ONBOARDING, VAULT, TWO_FA, SETTINGS, SECURITY, SETUP_PIN, EMERGENCY_KIT, BACKUP, SCANNER)
+
+        /** The states of a sign-up that has not started, still works, asks for something or ended with an error. */
+        val UNFINISHED = listOf(
+            AuthUiState.Idle,
+            AuthUiState.Loading,
+            AuthUiState.SecretKeyRequiredForRestore(Uri.EMPTY, CharArray(0), backupCreatedAtMs = 1L, backupVaultVersion = 5),
+            AuthUiState.Error("Restore failed"),
+        )
     }
 }
