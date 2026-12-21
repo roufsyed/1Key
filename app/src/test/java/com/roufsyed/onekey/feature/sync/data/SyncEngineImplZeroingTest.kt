@@ -8,6 +8,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.util.Log
 import androidx.core.os.BundleCompat
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -39,6 +40,7 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -53,7 +55,9 @@ import org.robolectric.android.controller.ContentProviderController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
 import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.OutputStream
 import java.lang.reflect.Proxy
 import java.util.concurrent.RejectedExecutionException
 import kotlin.coroutines.CoroutineContext
@@ -63,7 +67,9 @@ import kotlin.coroutines.CoroutineContext
  * Key is on, a copy of the Secret Key. Once maybeTriggerSync has returned, the engine must
  * zero both on every path, and never while its coroutine can still read them. When
  * maybeTriggerSync throws instead, it must leave both to the caller, which zeroes them.
- * Each test takes one path and checks both copies at the end.
+ * Each test takes one path and checks both copies at the end. Where the engine logs what
+ * was thrown, the test also checks that the log holds its class name and nothing else of
+ * it, because a message can name the folder the user picked.
  *
  * Runs the real [SyncEngineImpl] on a test dispatcher, so a test decides when its
  * coroutine runs, and a vault lock can land before the coroutine body starts or while the
@@ -83,6 +89,9 @@ class SyncEngineImplZeroingTest {
     private val keyHolder = VaultKeyHolder()
     private lateinit var tree: DocumentTree
     private lateinit var engine: SyncEngineImpl
+
+    /** The cause of each exception whose message holds [FOLDER_NAME]. Its own holds [DRIVE_NAME]. */
+    private val driveError = IOException("$DRIVE_NAME does not answer")
 
     @Before fun setUp() {
         tree = ContentProviderController.of(DocumentTree()).create(TREE_AUTHORITY).get()
@@ -268,15 +277,63 @@ class SyncEngineImplZeroingTest {
         scheduler.advanceUntilIdle()
 
         assertEquals(SyncState.Failed(SyncFailureReason.INTERNAL_ERROR), engine.state.value)
-        assertTrue(
-            "The failure is logged as before",
-            ShadowLog.getLogsForTag(ENGINE_LOG_TAG).any { it.msg == "Sync failed: unexpected error" },
-        )
+        assertLoggedByClassNameOnly("Sync failed: unexpected error: IllegalStateException")
         assertZeroed(password, secretKey)
         assertTrue("No backup was written", tree.fileNames().isEmpty())
         assertTrue(uncaught.isEmpty())
 
         crypto.duringDerivation = {}
+        assertTheNextSyncRuns()
+    }
+
+    @Test fun a_revoked_storage_permission_is_logged_by_class_name_only_and_zeroes_both_copies() =
+        assertFailedWrite(
+            SyncFailureReason.STORAGE_ACCESS_REVOKED,
+            "Sync failed: storage permission revoked: SecurityException",
+        ) {
+            throw SecurityException("Permission Denial: writing uri content://documents/tree/$FOLDER_NAME", driveError)
+        }
+
+    @Test fun a_full_device_is_logged_by_class_name_only_and_zeroes_both_copies() =
+        assertFailedWrite(SyncFailureReason.STORAGE_FULL, "Sync failed: I/O error: IOException") {
+            // The file opens and the write fails: on Android, opening it throws no plain IOException.
+            RefusingStream(
+                IOException("/storage/$FOLDER_NAME: write failed: ENOSPC (No space left on device)", driveError),
+            )
+        }
+
+    @Test fun another_io_error_is_logged_by_class_name_only_and_zeroes_both_copies() =
+        assertFailedWrite(SyncFailureReason.INTERNAL_ERROR, "Sync failed: I/O error: FileNotFoundException") {
+            throw FileNotFoundException("/storage/$FOLDER_NAME: open failed: EACCES (Permission denied)")
+                .apply { initCause(driveError) }
+        }
+
+    @Test fun an_unexpected_error_is_logged_by_class_name_only_and_zeroes_both_copies() =
+        assertFailedWrite(
+            SyncFailureReason.INTERNAL_ERROR,
+            "Sync failed: unexpected error: IllegalStateException",
+        ) {
+            throw IllegalStateException("The provider of $FOLDER_NAME has died", driveError)
+        }
+
+    @Test fun a_completion_notice_that_fails_is_logged_by_class_name_only_and_zeroes_both_copies() {
+        settings.gate = { SyncGate(enabled = true, locationUri = tree.treeUri.toString()) }
+        settings.notifyOnCompletion = true
+        notifier.release = CompletableDeferred<Unit>().apply {
+            completeExceptionally(IllegalStateException("No notice for $FOLDER_NAME", driveError))
+        }
+        val (password, secretKey) = copies()
+
+        engine.maybeTriggerSync(password, secretKey)
+        scheduler.advanceUntilIdle()
+
+        assertEquals("The backup itself worked", SyncState.Synced, engine.state.value)
+        assertEquals(listOf(BACKUP_NAME), tree.fileNames())
+        assertLoggedByClassNameOnly("Notification post failed; ignored: IllegalStateException")
+        assertZeroed(password, secretKey)
+        assertTrue(uncaught.isEmpty())
+
+        notifier.release = CompletableDeferred(Unit)
         assertTheNextSyncRuns()
     }
 
@@ -318,6 +375,46 @@ class SyncEngineImplZeroingTest {
     /** How many syncs found the sync lock taken and were dropped. */
     private fun droppedAttempts(): Int =
         ShadowLog.getLogsForTag(ENGINE_LOG_TAG).count { it.msg == "Sync already in flight; dropping this attempt" }
+
+    /**
+     * Runs a sync that cannot write its new backup file. [open] runs when the sync opens that
+     * file: it throws, or returns a stream whose write throws. The sync must end with [reason],
+     * log [logged], zero both copies, leave no file behind and give the sync lock back.
+     */
+    private fun assertFailedWrite(reason: SyncFailureReason, logged: String, open: () -> OutputStream) {
+        settings.gate = { SyncGate(enabled = true, locationUri = tree.treeUri.toString()) }
+        tree.openForWriting = { name, file -> if (name == PART_NAME) open() else file }
+        val (password, secretKey) = copies()
+
+        engine.maybeTriggerSync(password, secretKey)
+        scheduler.advanceUntilIdle()
+
+        assertEquals(SyncState.Failed(reason), engine.state.value)
+        assertLoggedByClassNameOnly(logged)
+        assertZeroed(password, secretKey)
+        assertTrue("No file was left behind", tree.fileNames().isEmpty())
+        assertTrue(uncaught.isEmpty())
+
+        tree.openForWriting = { _, file -> file }
+        assertTheNextSyncRuns()
+    }
+
+    /**
+     * Checks that the engine logged one warning, [text], and passed no throwable with it:
+     * Android would print its message, its stack trace and its causes. The names that the
+     * exceptions hold must not be in the log under any other tag either.
+     */
+    private fun assertLoggedByClassNameOnly(text: String) {
+        assertEquals(
+            "Only the class name of what was thrown may be logged",
+            listOf(ShadowLog.LogItem(Log.WARN, ENGINE_LOG_TAG, text, null)),
+            ShadowLog.getLogsForTag(ENGINE_LOG_TAG),
+        )
+        // The text of a log item holds its message and the whole stack trace of its throwable.
+        val log = ShadowLog.getLogs().joinToString()
+        assertFalse("The log holds the name in the message", FOLDER_NAME in log)
+        assertFalse("The log holds the name in the message of the cause", DRIVE_NAME in log)
+    }
 
     /**
      * Starts one more sync to an enabled folder and checks that it takes the sync lock and
@@ -369,6 +466,11 @@ class SyncEngineImplZeroingTest {
         override fun dispatch(context: CoroutineContext, block: Runnable): Unit = throw failure
     }
 
+    /** The stream of an open file that fails every write with [failure], as a full device does. */
+    private class RefusingStream(private val failure: IOException) : OutputStream() {
+        override fun write(b: Int): Unit = throw failure
+    }
+
     /**
      * The sync settings the engine reads; any other preference fails the test. [gate]
      * answers each gate read, so a test can return a gate, throw, or wait.
@@ -391,7 +493,8 @@ class SyncEngineImplZeroingTest {
 
     /**
      * Each completion notice waits for [release], so a test can hold a sync at its last
-     * step while it still holds the engine's sync lock. Released from the start.
+     * step while it still holds the engine's sync lock. Released from the start. A [release]
+     * that completes with an exception makes the notice throw it.
      */
     private class HeldNotifier : SyncCompletionNotifier {
         var release = CompletableDeferred(Unit)
@@ -442,6 +545,12 @@ class SyncEngineImplZeroingTest {
 
         /** The tree URI the user granted, as the sync settings store it. */
         val treeUri: Uri = DocumentsContract.buildTreeDocumentUri(TREE_AUTHORITY, ROOT_ID)
+
+        /**
+         * Returns the stream for each file that is opened for writing, given the file's name and
+         * the stream that fills the file, so a test can fail the open or the write.
+         */
+        var openForWriting: (name: String, file: OutputStream) -> OutputStream = { _, file -> file }
 
         fun fileNames(): List<String> = documents.filterKeys { it != ROOT_ID }.values.map { it.name }
 
@@ -495,7 +604,9 @@ class SyncEngineImplZeroingTest {
                     val newUri = DocumentsContract.buildDocumentUriUsingTree(documentUri, newId)
                     // Opening a file for "w" starts it again from empty.
                     shadowOf(checkNotNull(context).contentResolver)
-                        .registerOutputStreamSupplier(newUri) { document.bytes.apply { reset() } }
+                        .registerOutputStreamSupplier(newUri) {
+                            openForWriting(document.name, document.bytes.apply { reset() })
+                        }
                     result.putParcelable(EXTRA_URI, newUri)
                 }
                 METHOD_RENAME_DOCUMENT ->
@@ -523,6 +634,12 @@ class SyncEngineImplZeroingTest {
 
         const val ENGINE_LOG_TAG = "SyncEngine"
         const val BACKUP_NAME = "vault-backup.1key"
+        const val PART_NAME = "vault-backup.1key.part"
+
+        // Names a user may have given: a test throws an exception that holds the first one in
+        // its message and the second one in the message of its cause.
+        const val FOLDER_NAME = "family-papers"
+        const val DRIVE_NAME = "grey-usb-stick"
 
         // The backup envelope starts with an 8-byte magic, then the version byte, the
         // format byte and, in V5, the flags byte.

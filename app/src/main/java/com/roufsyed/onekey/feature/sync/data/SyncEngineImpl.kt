@@ -86,6 +86,10 @@ import javax.inject.Singleton
  * instead of queueing it. It still replaces [currentJob] with its own job, which then
  * ends, so a lock no longer cancels the sync in flight.
  *
+ * Logging: the warnings give only the class name of an exception. Its message can name
+ * the sync folder or a file in it, and passing the exception to Log.w would print the
+ * message, the stack trace and the causes.
+ *
  * The internal constructor lets a test run the coroutine on its own [ioDispatcher];
  * Hilt uses the other one, which passes [Dispatchers.IO].
  */
@@ -199,7 +203,7 @@ class SyncEngineImpl internal constructor(
                     _state.value = SyncState.Failed(SyncFailureReason.VAULT_LOCKED)
                     throw e // propagate so the launched job ends in cancelled state
                 } catch (e: SecurityException) {
-                    Log.w(TAG, "Sync failed: storage permission revoked", e)
+                    Log.w(TAG, "Sync failed: storage permission revoked: ${e.javaClass.simpleName}")
                     _state.value = SyncState.Failed(SyncFailureReason.STORAGE_ACCESS_REVOKED)
                 } catch (e: IOException) {
                     val reason = if (e.message?.contains("No space", ignoreCase = true) == true) {
@@ -207,10 +211,10 @@ class SyncEngineImpl internal constructor(
                     } else {
                         SyncFailureReason.INTERNAL_ERROR
                     }
-                    Log.w(TAG, "Sync failed: I/O error", e)
+                    Log.w(TAG, "Sync failed: I/O error: ${e.javaClass.simpleName}")
                     _state.value = SyncState.Failed(reason)
                 } catch (e: Exception) {
-                    Log.w(TAG, "Sync failed: unexpected error", e)
+                    Log.w(TAG, "Sync failed: unexpected error: ${e.javaClass.simpleName}")
                     _state.value = SyncState.Failed(SyncFailureReason.INTERNAL_ERROR)
                 } finally {
                     withContext(NonCancellable) {
@@ -375,7 +379,7 @@ class SyncEngineImpl internal constructor(
         // Optional completion notification (gated by the user preference).
         if (appPrefs.isSyncCompletionNotificationEnabled().first()) {
             runCatching { notifier.notifyCompletion() }
-                .onFailure { Log.w(TAG, "Notification post failed; ignored", it) }
+                .onFailure { Log.w(TAG, "Notification post failed; ignored: ${it.javaClass.simpleName}") }
         }
     }
 
