@@ -15,9 +15,10 @@ import java.io.File
  * read of the Secret Key holder other than withBytesOrNull (see
  * [encryptedExportReadsTheSecretKeyHolderOnce] and [emergencyKitReadsTheSecretKeyHolderOnce]).
  * And it scans the navigation graph, which needs Hilt and so runs in no JVM test, for a pop that
- * could take the Lock screen away (see [aScreenAsksWhetherItIsOnTopBeforeItPops]) and for the
+ * could take the Lock screen away (see [aScreenAsksWhetherItIsOnTopBeforeItPops]), for the
  * parts of the Lock screen's rules that it has to put in place (see
- * [theNavigationGraphPutsTheLockScreenRulesInPlace]).
+ * [theNavigationGraphPutsTheLockScreenRulesInPlace]), and for the ways to the Secret Key scanner
+ * (see [theSecretKeyScannerOpensOnlyThroughOpenSecretKeyScanner]).
  * A plain JVM test: unit tests run in the app module's directory, and from the project
  * directory the sources are under app/. Comments are left out of the scan, so a comment
  * that names a call is not taken for the call.
@@ -130,6 +131,27 @@ class SourceGuardTest {
             "OnboardingScreen(",
             "viewModel = vm,",
         )
+    }
+
+    /**
+     * Both dialogs that ask for the Secret Key, in the sign-up's restore and in Backup's import, open
+     * the scanner with openSecretKeyScanner and their own screen's entry, so it opens only while that
+     * screen is on top, and no other code goes to the scanner. Two scanners over the sign-up ended on
+     * a Lock screen with no vault behind it; LockScreenRedirectTest and OnboardingScreenTest show what
+     * a second request does instead.
+     */
+    @Test fun theSecretKeyScannerOpensOnlyThroughOpenSecretKeyScanner() {
+        val code = codeOf(NAV_GRAPH)
+        for (route in listOf("Screen.Onboarding.route", "Screen.Backup.route")) {
+            assertInThisOrder(
+                route, destination(code, route),
+                "onScanEmergencyKitQr = { navController.openSecretKeyScanner(backStackEntry) }",
+            )
+        }
+        val ways = appSources().flatMap { source -> TO_THE_SCANNER.findAll(source.code).map { source.path } }
+        assertEquals("Code that goes to the scanner", listOf(NAV_GRAPH), ways)
+        val opener = code.substringAfter("fun NavController.openSecretKeyScanner(", "").substringBefore("\n}")
+        assertTrue("openSecretKeyScanner goes to the scanner", TO_THE_SCANNER.containsMatchIn(opener))
     }
 
     private class Source(val path: String, val code: String)
@@ -300,5 +322,8 @@ class SourceGuardTest {
 
         /** Callbacks that must be found to ask before a popBackStack(), or the scan is broken. */
         val ASKING_CALLBACKS = setOf("onSavedNew", "onClose", "onMoved", "onScanned", "onContinue")
+
+        /** A navigation to the Secret Key scanner. */
+        val TO_THE_SCANNER = Regex("""\bnavigate\s*\(\s*(?:route\s*=\s*)?Screen\s*\.\s*SecretKeyImportScanner\b""")
     }
 }

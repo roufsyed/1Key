@@ -3,6 +3,10 @@ package com.roufsyed.onekey.core.presentation.navigation
 import android.app.Application
 import android.os.Bundle
 import androidx.compose.material3.Text
+import androidx.compose.runtime.remember
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.DialogNavigator
@@ -33,6 +37,7 @@ import org.robolectric.annotation.Config
  * Back does not uncover the screen under the Lock screen. LockScreenRedirectTest covers the orders
  * in which a lock, an unlock and a new screen can come. LockScreenRedirectInstrumentedTest covers
  * more of this on a device, but it is run by hand. OnboardingScreenTest covers the real sign-up.
+ * Also [openSecretKeyScanner], which has to leave the scanner on top as NavHost first showed it.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -48,6 +53,9 @@ class LockScreenRedirectCompositionTest {
     private var timesLeft = 0
     private lateinit var nav: NavHostController
     private lateinit var activity: ComposedActivity
+
+    /** The owner that each scanner was first shown with. The real scanner binds its camera to it. */
+    private val scannerOwners = mutableListOf<LifecycleOwner>()
 
     @Before fun setUp() = Dispatchers.setMain(main)
 
@@ -136,6 +144,33 @@ class LockScreenRedirectCompositionTest {
         assertFalse("Back is handled", activity.pressBack())
     }
 
+    /**
+     * A second request leaves the scanner on top as it was first shown: the owner that its camera is
+     * bound to follows the app and ends with the scanner. Here before any vault exists, as in a restore.
+     */
+    @Test fun the_scanner_asked_for_again_stays_as_it_was_first_shown() {
+        vaultOpen.value = false
+        show(ONBOARDING)
+        val signUp = nav.currentBackStackEntry!!
+        nav.openSecretKeyScanner(signUp)
+        activity.pass(1_000)
+
+        nav.openSecretKeyScanner(signUp)
+        activity.pass(1_000)
+        assertEquals(listOf(ONBOARDING, SCANNER), routes())
+        assertEquals("Scanners shown", 1, scannerOwners.size)
+        val owner = scannerOwners.single()
+
+        activity.leave()
+        assertEquals("In the background", Lifecycle.State.CREATED, owner.lifecycle.currentState)
+        activity.comeBack()
+        activity.pass(1_000)
+        assertTrue("Back is handled", activity.pressBack())
+        activity.pass(1_000)
+        assertEquals("After Back", listOf(ONBOARDING), routes())
+        assertEquals("After Back", Lifecycle.State.DESTROYED, owner.lifecycle.currentState)
+    }
+
     // ── harness ──────────────────────────────────────────────────────────────
 
     /** Shows [start] and [others], or the screens in [restored], and lets the last one come up. */
@@ -153,6 +188,11 @@ class LockScreenRedirectCompositionTest {
                     LockScreenBackHandler(nav, leaveApp = { timesLeft++ })
                     Text(LOCK)
                 }
+                composable(SCANNER) {
+                    val owner = LocalLifecycleOwner.current
+                    remember { scannerOwners += owner }
+                    Text(SCANNER)
+                }
             }
         }
         others.forEach { nav.navigate(it) }
@@ -166,5 +206,6 @@ class LockScreenRedirectCompositionTest {
         val ONBOARDING = Screen.Onboarding.route
         val VAULT = Screen.Vault.route
         val SETTINGS = Screen.Settings.route
+        val SCANNER = Screen.SecretKeyImportScanner.route
     }
 }

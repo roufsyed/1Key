@@ -18,6 +18,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -27,10 +28,11 @@ import org.robolectric.annotation.Config
 
 /**
  * [showLockScreenWhenLocked] on a real NavController, without a composition, and the ways in which
- * a late tap or late work could take the Lock screen away. What the redirect resumes with waits
- * until [runCurrent], as it waits for the main thread in the app, so each test decides what has
- * happened by the time the redirect looks. LockScreenRedirectCompositionTest covers the composable
- * around it.
+ * a late tap or late work could take the Lock screen away or open the Secret Key scanner over it, or
+ * bring up a Lock screen that nothing can unlock (see [openSecretKeyScanner]). What the redirect
+ * resumes with waits until [runCurrent], as it waits for the main thread in the app, so each test
+ * decides what has happened by the time the redirect looks. LockScreenRedirectCompositionTest covers
+ * the composable around it.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -490,6 +492,98 @@ class LockScreenRedirectTest {
         assertEquals(listOf(VAULT, TWO_FA), nav.routes())
     }
 
+    // ── the Secret Key dialog, which takes taps until its screen has gone ────
+
+    /**
+     * Two quick taps on Scan in the dialog that asks for the Secret Key, which is still up while the
+     * scanner fades in over it. Before any vault exists, a second scanner, over the first one and not
+     * over onboarding, went under a Lock screen that nothing could unlock. The scanner on top stays the
+     * same entry: one put in its place would show the scanner again (see [openSecretKeyScanner]).
+     */
+    @Test fun two_requests_for_the_scanner_from_the_sign_up_open_one_and_no_Lock_screen() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = false
+            val nav = controller(ONBOARDING).also { redirect(it) }
+            val signUp = nav.currentBackStackEntry!!
+            nav.signUp().value = ASKING_FOR_THE_SECRET_KEY
+
+            nav.openSecretKeyScanner(signUp)
+            val scanner = nav.currentBackStackEntry
+            nav.openSecretKeyScanner(signUp)
+            runCurrent()
+
+            assertEquals("Kept: $keep", listOf(ONBOARDING, SCANNER), nav.routes())
+            assertSame("The same scanner, kept: $keep", scanner, nav.currentBackStackEntry)
+        }
+    }
+
+    @Test fun back_from_that_scanner_returns_to_the_sign_up_and_the_next_request_opens_it_again() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = false
+            val nav = controller(ONBOARDING).also { redirect(it) }
+            val signUp = nav.currentBackStackEntry!!
+            nav.signUp().value = ASKING_FOR_THE_SECRET_KEY
+            nav.openSecretKeyScanner(signUp)
+            val scanner = nav.currentBackStackEntry!!
+            nav.openSecretKeyScanner(signUp)
+            runCurrent()
+
+            // The scanner's Back arrow.
+            nav.popIfOnTop(scanner)
+            runCurrent()
+            assertEquals("Back, kept: $keep", listOf(ONBOARDING), nav.routes())
+            assertSame("The sign-up that asked, kept: $keep", signUp, nav.currentBackStackEntry)
+
+            nav.openSecretKeyScanner(signUp)
+            runCurrent()
+            assertEquals("Asked for again, kept: $keep", listOf(ONBOARDING, SCANNER), nav.routes())
+        }
+    }
+
+    /** Backup asks for the scanner in the same way, for an import into the open vault. */
+    @Test fun two_requests_for_the_scanner_from_Backup_open_one_and_Back_returns_to_Backup() = runTest {
+        val nav = controller(VAULT, SETTINGS, BACKUP).also { redirect(it) }
+        val backup = nav.currentBackStackEntry!!
+
+        nav.openSecretKeyScanner(backup)
+        val scanner = nav.currentBackStackEntry!!
+        nav.openSecretKeyScanner(backup)
+        runCurrent()
+        assertEquals(listOf(VAULT, SETTINGS, BACKUP, SCANNER), nav.routes())
+        assertSame("The same scanner", scanner, nav.currentBackStackEntry)
+
+        // The scanner's Back arrow.
+        nav.popIfOnTop(scanner)
+        runCurrent()
+        assertEquals("Back", listOf(VAULT, SETTINGS, BACKUP), nav.routes())
+        assertSame("The Backup screen that asked", backup, nav.currentBackStackEntry)
+    }
+
+    /**
+     * A lock brings up the Lock screen while Backup's dialog asks for the Secret Key, and a tap on
+     * Scan still reaches the dialog while Backup fades out. It opens no scanner, not even for the
+     * moment until the redirect would close it again: only the screen on top opens the scanner.
+     */
+    @Test fun a_tap_on_Scan_after_a_lock_opens_no_scanner_over_the_Lock_screen() = runTest {
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            vaultOpen.value = true
+            val nav = controller(VAULT, SETTINGS, BACKUP).also { redirect(it) }
+            val backup = nav.currentBackStackEntry!!
+            vaultOpen.value = false
+            runCurrent()
+            val locked = if (keep) listOf(VAULT, SETTINGS, BACKUP, LOCK) else listOf(LOCK)
+            assertEquals("Locked, kept: $keep", locked, nav.routes())
+
+            nav.openSecretKeyScanner(backup)
+            assertEquals("Right after the tap, kept: $keep", locked, nav.routes())
+            runCurrent()
+            assertEquals("Kept: $keep", locked, nav.routes())
+        }
+    }
+
     // ── harness ──────────────────────────────────────────────────────────────
 
     /** A back stack of [start] and [others], or the one in [restored]. */
@@ -538,11 +632,15 @@ class LockScreenRedirectTest {
         val ROUTES =
             listOf(LOCK, ONBOARDING, VAULT, TWO_FA, SETTINGS, SECURITY, SETUP_PIN, EMERGENCY_KIT, BACKUP, SCANNER)
 
+        /** The sign-up while its dialog asks for the Secret Key of the backup that it restores. */
+        val ASKING_FOR_THE_SECRET_KEY =
+            AuthUiState.SecretKeyRequiredForRestore(Uri.EMPTY, CharArray(0), backupCreatedAtMs = 1L, backupVaultVersion = 5)
+
         /** The states of a sign-up that has not started, still works, asks for something or ended with an error. */
         val UNFINISHED = listOf(
             AuthUiState.Idle,
             AuthUiState.Loading,
-            AuthUiState.SecretKeyRequiredForRestore(Uri.EMPTY, CharArray(0), backupCreatedAtMs = 1L, backupVaultVersion = 5),
+            ASKING_FOR_THE_SECRET_KEY,
             AuthUiState.Error("Restore failed"),
         )
     }

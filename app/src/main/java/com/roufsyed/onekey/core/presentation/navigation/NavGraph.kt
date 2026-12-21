@@ -32,6 +32,7 @@ import androidx.hilt.navigation.HiltViewModelFactory
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -289,9 +290,7 @@ fun OneKeyNavGraph(
                                 popUpTo(Screen.Onboarding.route) { inclusive = true }
                             }
                         },
-                        onScanEmergencyKitQr = {
-                            navController.navigate(Screen.SecretKeyImportScanner.route)
-                        },
+                        onScanEmergencyKitQr = { navController.openSecretKeyScanner(backStackEntry) },
                         scannedSecretKey = scannedSk,
                     )
                 }
@@ -645,9 +644,7 @@ fun OneKeyNavGraph(
                                 launchSingleTop = true
                             }
                         },
-                        onScanEmergencyKitQr = {
-                            navController.navigate(Screen.SecretKeyImportScanner.route)
-                        },
+                        onScanEmergencyKitQr = { navController.openSecretKeyScanner(backStackEntry) },
                         scannedSecretKey = scannedSk,
                     )
                 }
@@ -772,4 +769,20 @@ internal fun NavController.navigateToTab(route: String) {
         launchSingleTop = true
         restoreState = true
     }
+}
+
+/**
+ * Opens the Secret Key scanner for [from], the screen whose dialog asks for the Secret Key: the
+ * sign-up, for a restore, or Backup, for an import. Only while [from] is on top (see [isOnTop]),
+ * because its dialog stays up until the screen has gone: a quick second tap still reaches it while
+ * the scanner comes in over it, and so does a tap while the Lock screen comes in after a lock. Over
+ * the sign-up, a second scanner would not be directly over onboarding, so the Lock screen would
+ * cover it before any vault exists (see [mayShowWhileLocked]), and nothing there could unlock.
+ *
+ * launchSingleTop would not do instead: for the scanner on top, it puts a new entry in its place
+ * and shows the scanner again, so the camera starts over, and the replaced entry, which the camera
+ * was bound to, is never stopped or destroyed.
+ */
+internal fun NavController.openSecretKeyScanner(from: NavBackStackEntry) {
+    if (isOnTop(from)) navigate(Screen.SecretKeyImportScanner.route)
 }

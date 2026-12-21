@@ -45,6 +45,7 @@ import com.roufsyed.onekey.core.presentation.navigation.LockScreenBackHandler
 import com.roufsyed.onekey.core.presentation.navigation.LockScreenRedirect
 import com.roufsyed.onekey.core.presentation.navigation.Screen
 import com.roufsyed.onekey.core.presentation.navigation.leaveLockScreen
+import com.roufsyed.onekey.core.presentation.navigation.openSecretKeyScanner
 import com.roufsyed.onekey.core.security.AuthAttemptsStore
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.AutoLockManager
@@ -124,13 +125,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * which of them a set-up ends on, and what a lock, a restart of the app and a rotation make of them.
  * Both need the open vault, so a lock covers them with the Lock screen, and the unlock has to bring
  * the page back as it was, with the Secret Key. LockScreenRedirectTest covers the orders in which a
- * lock and the end of a sign-up can come.
+ * lock and the end of a sign-up can come. Also the scanner that a restore's Secret Key dialog opens,
+ * before there is a vault.
  *
  * The screen, its view models, the repository, both auto-locks and [LockScreenRedirect] are the real
- * ones, in a NavHost whose Lock and Vault screens are plain texts. The doubles of AuthTestDoubles.kt
- * stand in for the Keystore and Argon2id. The tests drive the pages through their semantics, as
- * TalkBack does. The repository works on real background threads: the tests wait for its results and
- * never for a time.
+ * ones, in a NavHost whose Lock, Vault and scanner screens are plain texts. The doubles of
+ * AuthTestDoubles.kt stand in for the Keystore and Argon2id. The tests drive the pages through their
+ * semantics, as TalkBack does. The repository works on real background threads: the tests wait for
+ * its results and never for a time.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -623,6 +625,36 @@ class OnboardingScreenTest {
         assertKitPage(saved = false, confirmed = false)
     }
 
+    // ── the Secret Key scanner ───────────────────────────────────────────────
+
+    /**
+     * The dialog that asks for the Secret Key stays up until the scanner has come in over it, so a
+     * quick second tap on Scan reaches it too. Before any vault exists, a second scanner went under a
+     * Lock screen that nothing could unlock.
+     */
+    @Test fun a_double_tap_on_Scan_opens_one_scanner_and_Back_returns_to_the_dialog() {
+        for (keep in listOf(false, true)) {
+            startOver()
+            keepBackStack = { keep }
+            show()
+            goToThePasswordStep()
+            restoreUpToTheSecretKey()
+
+            tapIcon(SCAN)
+            pass(2 * FRAME_MILLIS)
+            // The dialog is still up.
+            tapIcon(SCAN)
+            pass(1_000)
+            assertEquals("Kept: $keep", listOf(ONBOARDING, SCANNER), routes())
+            assertFalse("Kept: $keep, the Lock screen", LOCK in seen)
+
+            assertTrue("Back is handled", activity.pressBack())
+            pass(1_000)
+            assertEquals("Kept: $keep, after Back", listOf(ONBOARDING), routes())
+            assertTrue("Kept: $keep, the dialog, got ${texts()}", SECRET_KEY_DIALOG in texts())
+        }
+    }
+
     // ── what the user does ───────────────────────────────────────────────────
 
     /** Signs up with a Secret Key, up to the kit page. */
@@ -679,7 +711,7 @@ class OnboardingScreenTest {
     private fun restoreUpToTheSecretKey() {
         backup = { secretKey -> if (secretKey == null) NEEDS_SECRET_KEY else EMPTY_BACKUP }
         restore()
-        awaitText("Secret Key required")
+        awaitText(SECRET_KEY_DIALOG)
         type("Secret Key (e.g.", formatCanonicalSkForPrint(bytesToCanonicalSk(ByteArray(16) { 7 })))
     }
 
@@ -777,6 +809,7 @@ class OnboardingScreenTest {
                     Text(LOCK)
                 }
                 composable(VAULT) { Text(VAULT) }
+                composable(SCANNER) { Text(SCANNER) }
             }
         }
     }
@@ -798,6 +831,7 @@ class OnboardingScreenTest {
             OnboardingScreen(
                 viewModel = viewModel,
                 onSetupComplete = { nav.navigate(VAULT) { popUpTo(ONBOARDING) { inclusive = true } } },
+                onScanEmergencyKitQr = { nav.openSecretKeyScanner(entry) },
             )
         }
     }
@@ -1051,6 +1085,16 @@ class OnboardingScreenTest {
         pass(1_000)
     }
 
+    /** Taps the button whose icon is described as [description], without letting time pass. */
+    private fun tapIcon(description: String) {
+        val button = activity.semantics().lastOrNull { node ->
+            SemanticsActions.OnClick in node.config &&
+                description in node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+        } ?: throw AssertionError("No $description on screen, with ${texts()}")
+        assertFalse("$description is enabled", SemanticsProperties.Disabled in button.config)
+        button.config[SemanticsActions.OnClick].action!!()
+    }
+
     /** Types [text] into the field whose label starts with [label]. */
     private fun type(label: String, text: String) {
         val field = activity.semantics().lastOrNull { node ->
@@ -1080,6 +1124,7 @@ class OnboardingScreenTest {
         val LOCK = Screen.Lock.route
         val ONBOARDING = Screen.Onboarding.route
         val VAULT = Screen.Vault.route
+        val SCANNER = Screen.SecretKeyImportScanner.route
 
         const val PASSWORD = "correct horse battery"
         const val WRAP_ERROR = "No key for the Secret Key in this test"
@@ -1094,6 +1139,8 @@ class OnboardingScreenTest {
         const val PRIVACY = "I've read and agree to the Privacy Policy"
         const val CREATE_VAULT = "Create Vault"
         const val RESTORE = "Restore"
+        const val SECRET_KEY_DIALOG = "Secret Key required"
+        const val SCAN = "Scan QR from Emergency Kit"
         const val SECRET_KEY_STEP = "Your Secret Key"
         const val SAVE_AND_CONTINUE = "Save & Continue"
 
