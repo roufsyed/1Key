@@ -67,14 +67,19 @@ import kotlin.coroutines.CoroutineContext
  * Key is on, a copy of the Secret Key. Once maybeTriggerSync has returned, the engine must
  * zero both on every path, and never while its coroutine can still read them. When
  * maybeTriggerSync throws instead, it must leave both to the caller, which zeroes them.
- * Each test takes one path and checks both copies at the end. Where the engine logs what
- * was thrown, the test also checks that the log holds its class name and nothing else of
- * it, because a message can name the folder the user picked.
+ * The sync derives its backup key from these copies, with a new salt, and once the key
+ * derivation has returned, the engine must zero that key and that salt too, on every path
+ * the sync can end by. Each test takes one path and checks at the end both copies, how
+ * many times the key derivation returned, and that each key and salt it returned is
+ * zeroed. Where the engine logs what was thrown, the test also checks that the log holds
+ * its class name and nothing else of it, because a message can name the folder the user
+ * picked.
  *
  * Runs the real [SyncEngineImpl] on a test dispatcher, so a test decides when its
- * coroutine runs, and a vault lock can land before the coroutine body starts or while the
- * key derivation reads the copies. Argon2id needs a native library the host JVM lacks, so
- * the key derivation is a double; the sync folder is a document tree kept in memory.
+ * coroutine runs, and a vault lock can land before the coroutine body starts, while the
+ * key derivation reads the copies, or while the backup is written. Argon2id needs a native
+ * library the host JVM lacks, so the key derivation is a double; the sync folder is a
+ * document tree kept in memory.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -111,6 +116,7 @@ class SyncEngineImplZeroingTest {
 
         assertEquals(1, settings.gateReads)
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 0)
         assertTrue("No key was derived", crypto.passwords.isEmpty())
         assertEquals(SyncState.Idle, engine.state.value)
     }
@@ -144,6 +150,7 @@ class SyncEngineImplZeroingTest {
         notifier.release.complete(Unit)
         scheduler.advanceUntilIdle()
         assertZeroed(firstPassword, firstSecretKey)
+        assertDerivedKeysZeroed(returned = 1)
         assertTheNextSyncRuns()
     }
 
@@ -155,6 +162,7 @@ class SyncEngineImplZeroingTest {
         scheduler.advanceUntilIdle()
 
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 0)
         assertTrue("No key was derived", crypto.passwords.isEmpty())
         assertEquals(SyncState.Idle, engine.state.value)
         // As before this change, the failure still ends the coroutine and reaches the
@@ -173,6 +181,7 @@ class SyncEngineImplZeroingTest {
 
         assertEquals("The coroutine body never ran", 0, settings.gateReads)
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 0)
         assertEquals(SyncState.Idle, engine.state.value)
         assertTrue(uncaught.isEmpty())
     }
@@ -192,6 +201,7 @@ class SyncEngineImplZeroingTest {
         scheduler.advanceUntilIdle()
 
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 0)
         assertTrue("No key was derived", crypto.passwords.isEmpty())
         assertEquals(SyncState.Idle, engine.state.value)
         assertTrue(uncaught.isEmpty())
@@ -212,10 +222,43 @@ class SyncEngineImplZeroingTest {
         assertArrayEquals("and the whole Secret Key", SECRET_KEY, crypto.secretKeys.single())
         assertEquals(SyncState.Failed(SyncFailureReason.VAULT_LOCKED), engine.state.value)
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 1)
         assertTrue("No backup was written", tree.fileNames().isEmpty())
         assertTrue(uncaught.isEmpty())
 
         crypto.duringDerivation = {}
+        assertTheNextSyncRuns()
+    }
+
+    @Test fun a_lock_while_the_backup_is_written_zeroes_both_copies_and_the_derived_key() {
+        settings.gate = { SyncGate(enabled = true, locationUri = tree.treeUri.toString()) }
+        // The vault locks once the key derivation has returned, as the sync opens its new
+        // backup file to write it. The lock cancels the sync, which stops at its next check
+        // for cancellation.
+        var returnedBeforeTheLock = -1
+        tree.openForWriting = { name, file ->
+            if (name == PART_NAME) {
+                returnedBeforeTheLock = crypto.derived.size
+                keyHolder.lock()
+            }
+            file
+        }
+        val (password, secretKey) = copies()
+
+        engine.maybeTriggerSync(password, secretKey)
+        scheduler.advanceUntilIdle()
+
+        assertEquals("The key derivation had returned when the vault locked", 1, returnedBeforeTheLock)
+        // The write and the rename make no check for cancellation, so this sync still saves
+        // its backup, and the lock stops it at its next check, after the rename. The state
+        // shows only that the sync ended through its cancellation path: the backup file is
+        // not this test's subject.
+        assertEquals(SyncState.Failed(SyncFailureReason.VAULT_LOCKED), engine.state.value)
+        assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 1)
+        assertTrue(uncaught.isEmpty())
+
+        tree.openForWriting = { _, file -> file }
         assertTheNextSyncRuns()
     }
 
@@ -230,6 +273,7 @@ class SyncEngineImplZeroingTest {
         assertArrayEquals("The key came from the whole password", PASSWORD, crypto.passwords.single())
         assertArrayEquals("and the whole Secret Key", SECRET_KEY, crypto.secretKeys.single())
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 1)
         assertEquals(listOf(BACKUP_NAME), tree.fileNames())
         val backup = tree.bytesOf(BACKUP_NAME)
         assertEquals("A V5 envelope", 0x05.toByte(), backup[VERSION_OFFSET])
@@ -247,6 +291,7 @@ class SyncEngineImplZeroingTest {
         assertArrayEquals(PASSWORD, crypto.passwords.single())
         assertNull(crypto.secretKeys.single())
         assertZeroed(password, null)
+        assertDerivedKeysZeroed(returned = 1)
         assertEquals(listOf(BACKUP_NAME), tree.fileNames())
         assertEquals("A V4 envelope", 0x04.toByte(), tree.bytesOf(BACKUP_NAME)[VERSION_OFFSET])
     }
@@ -264,6 +309,7 @@ class SyncEngineImplZeroingTest {
         assertArrayEquals(PASSWORD, crypto.passwords.single())
         assertArrayEquals(SECRET_KEY, crypto.secretKeys.single())
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 1)
     }
 
     @Test fun a_key_derivation_that_fails_zeroes_both_copies() {
@@ -279,6 +325,7 @@ class SyncEngineImplZeroingTest {
         assertEquals(SyncState.Failed(SyncFailureReason.INTERNAL_ERROR), engine.state.value)
         assertLoggedByClassNameOnly("Sync failed: unexpected error: IllegalStateException")
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 0)
         assertTrue("No backup was written", tree.fileNames().isEmpty())
         assertTrue(uncaught.isEmpty())
 
@@ -316,6 +363,26 @@ class SyncEngineImplZeroingTest {
             throw IllegalStateException("The provider of $FOLDER_NAME has died", driveError)
         }
 
+    @Test fun running_out_of_memory_while_the_backup_is_written_zeroes_both_copies_and_the_derived_key() {
+        settings.gate = { SyncGate(enabled = true, locationUri = tree.treeUri.toString()) }
+        // An Error, here an OutOfMemoryError, as when the app runs out of memory. The engine
+        // turns only exceptions into a failed sync, so the Error ends the coroutine and
+        // reaches the scope's exception handling.
+        val outOfMemory = OutOfMemoryError("No room for the backup")
+        tree.openForWriting = { name, file -> if (name == PART_NAME) throw outOfMemory else file }
+        val (password, secretKey) = copies()
+
+        engine.maybeTriggerSync(password, secretKey)
+        scheduler.advanceUntilIdle()
+
+        assertSame(outOfMemory, uncaught.single())
+        assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 1)
+
+        tree.openForWriting = { _, file -> file }
+        assertTheNextSyncRuns()
+    }
+
     @Test fun a_completion_notice_that_fails_is_logged_by_class_name_only_and_zeroes_both_copies() {
         settings.gate = { SyncGate(enabled = true, locationUri = tree.treeUri.toString()) }
         settings.notifyOnCompletion = true
@@ -331,6 +398,7 @@ class SyncEngineImplZeroingTest {
         assertEquals(listOf(BACKUP_NAME), tree.fileNames())
         assertLoggedByClassNameOnly("Notification post failed; ignored: IllegalStateException")
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 1)
         assertTrue(uncaught.isEmpty())
 
         notifier.release = CompletableDeferred(Unit)
@@ -349,6 +417,7 @@ class SyncEngineImplZeroingTest {
 
         assertSame(refused, thrown)
         assertEquals("The coroutine body never ran", 0, settings.gateReads)
+        assertDerivedKeysZeroed(returned = 0)
         assertArrayEquals("The caller still owns the whole password", PASSWORD, password)
         assertArrayEquals("and the whole Secret Key", SECRET_KEY, secretKey)
         // As in the app, kotlinx-coroutines hands the failure to the scope's exception
@@ -379,7 +448,8 @@ class SyncEngineImplZeroingTest {
     /**
      * Runs a sync that cannot write its new backup file. [open] runs when the sync opens that
      * file: it throws, or returns a stream whose write throws. The sync must end with [reason],
-     * log [logged], zero both copies, leave no file behind and give the sync lock back.
+     * log [logged], zero both copies and the key and the salt it derived, leave no file behind
+     * and give the sync lock back.
      */
     private fun assertFailedWrite(reason: SyncFailureReason, logged: String, open: () -> OutputStream) {
         settings.gate = { SyncGate(enabled = true, locationUri = tree.treeUri.toString()) }
@@ -392,6 +462,7 @@ class SyncEngineImplZeroingTest {
         assertEquals(SyncState.Failed(reason), engine.state.value)
         assertLoggedByClassNameOnly(logged)
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = 1)
         assertTrue("No file was left behind", tree.fileNames().isEmpty())
         assertTrue(uncaught.isEmpty())
 
@@ -418,7 +489,8 @@ class SyncEngineImplZeroingTest {
 
     /**
      * Starts one more sync to an enabled folder and checks that it takes the sync lock and
-     * runs to the end, so every sync before it has given that lock back.
+     * runs to the end, so every sync before it has given that lock back. It must zero its
+     * copies, and every key and salt derived in the test must be zeroed by then.
      */
     private fun assertTheNextSyncRuns() {
         settings.gate = { SyncGate(enabled = true, locationUri = tree.treeUri.toString()) }
@@ -431,6 +503,7 @@ class SyncEngineImplZeroingTest {
         assertEquals("The next sync derived a key", derivedBefore + 1, crypto.passwords.size)
         assertEquals(SyncState.Synced, engine.state.value)
         assertZeroed(password, secretKey)
+        assertDerivedKeysZeroed(returned = derivedBefore + 1)
     }
 
     private fun assertZeroed(password: CharArray, secretKey: ByteArray?) {
@@ -441,16 +514,31 @@ class SyncEngineImplZeroingTest {
     }
 
     /**
+     * Checks that the key derivation has returned [returned] times in this test, and that the
+     * engine has zeroed the key and the salt of each.
+     */
+    private fun assertDerivedKeysZeroed(returned: Int) {
+        assertEquals("How many times the key derivation returned", returned, crypto.derived.size)
+        crypto.derived.forEach { material ->
+            assertTrue("The derived key is zeroed", material.key.all { it == 0.toByte() })
+            assertTrue("The salt is zeroed", material.salt.all { it == 0.toByte() })
+        }
+    }
+
+    /**
      * Stands in for the Argon2id backup key derivation. Runs [duringDerivation] first, so a
      * test can lock the vault or fail the derivation before it reads the copies. Then keeps
      * a copy of each password and Secret Key it was given, so a test can show the engine
      * let it read both whole, and zeroes the password as the real derivation does. The
-     * fixed key and salt have the sizes the backup envelope needs.
+     * fixed key and salt have the sizes the backup envelope needs, and no byte of either is
+     * zero. It keeps each key and salt it returns in [derived]: the very arrays the engine
+     * gets, so a test can check that the engine zeroed them.
      */
     private class RecordingCrypto : CryptoManager() {
         var duringDerivation: () -> Unit = {}
         val passwords = mutableListOf<CharArray>()
         val secretKeys = mutableListOf<ByteArray?>()
+        val derived = mutableListOf<BackupKeyMaterial>()
 
         override fun deriveBackupKey(password: CharArray, secretKey: ByteArray?): BackupKeyMaterial {
             duringDerivation()
@@ -458,6 +546,7 @@ class SyncEngineImplZeroingTest {
             secretKeys += secretKey?.copyOf()
             password.fill(' ')
             return BackupKeyMaterial(salt = ByteArray(32) { 1 }, key = ByteArray(32) { 2 })
+                .also { derived += it }
         }
     }
 
