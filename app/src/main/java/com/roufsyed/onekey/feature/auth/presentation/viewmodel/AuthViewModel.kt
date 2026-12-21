@@ -301,9 +301,14 @@ class AuthViewModel @Inject constructor(
     }
 
     /**
-     * Completes onboarding with the SK feature enabled. The [password] and
-     * the in-memory [pendingSecretKey] are both consumed - this method
-     * succeeds at most once per [ensurePendingSecretKey] cycle.
+     * Completes onboarding with the SK feature enabled. The [password] is
+     * consumed. The repository gets a copy of the [pendingSecretKey] that
+     * only this set-up uses: Back ([clearPendingSecretKey]) and the screen
+     * closing ([onCleared]) zero the pending SK, also while the set-up runs
+     * on, and the set-up still saves the SK that the step showed. That copy
+     * is zeroed once the set-up has ended, however it ends. The pending SK
+     * itself is consumed only on success; a call made after that finds no
+     * pending SK and fails, until [ensurePendingSecretKey] makes a new one.
      *
      * On success:
      *  - The vault is set up under the SK-aware verifier
@@ -314,18 +319,23 @@ class AuthViewModel @Inject constructor(
      *    Emergency Kit save prompt can render the printed form.
      *  - [AuthUiState.SetupComplete] is emitted; the onboarding screen
      *    navigates to the kit save flow.
+     *  - The pending SK is dropped, as [clearPendingSecretKey] drops it.
      *
      * Failure modes:
      *  - No pending SK (programmer error: caller forgot
      *    [ensurePendingSecretKey]) - surfaces as
      *    [AuthUiState.Error] with a generic message.
      *  - Argon2id / Keystore / SP write failure - same as
-     *    [setupMasterPasswordWithSecretKey]; the SK bytes are zeroed in
-     *    the finally block regardless.
+     *    [setupMasterPasswordWithSecretKey]. The pending SK is kept, so
+     *    the step still shows the SK that another try saves.
      */
     fun setupWithSecretKey(password: CharArray) {
         viewModelScope.launch {
-            val sk = pendingSecretKey
+            // This set-up's own copy, made on the main thread before the first
+            // suspension. clearPendingSecretKey and onCleared zero and drop the
+            // pending SK on the main thread, in one step, so the copy is never
+            // of a zeroed SK, and zeroing the pending SK later leaves it whole.
+            val sk = pendingSecretKey?.copyOf()
             if (sk == null) {
                 password.fill(' ')
                 _state.value = AuthUiState.Error(
@@ -337,7 +347,8 @@ class AuthViewModel @Inject constructor(
             try {
                 // Argon2id verifier + vault key wrap (~600-1600ms) - off Main
                 // so the Loading spinner paints. The repo zeros the password
-                // array in its own finally; we belt-and-suspenders here too.
+                // array only once its save has succeeded; the finally below
+                // zeros it on every path.
                 val result = withContext(Dispatchers.Default) {
                     if (password.size < 8) {
                         AppResult.Error(IllegalArgumentException("Master password must be at least 8 characters"))
@@ -357,15 +368,15 @@ class AuthViewModel @Inject constructor(
                     is AppResult.Error -> AuthUiState.Error(result.message ?: "Setup failed")
                 }
                 if (result is AppResult.Success) {
-                    // Drop our local SK reference now the holder owns the
-                    // canonical copy. The bytes are already zeroed inside
-                    // setupMasterPasswordWithSecretKey's defensive copies,
-                    // but a second fill costs nothing.
-                    sk.fill(0)
-                    pendingSecretKey = null
-                    _pendingSecretKeyCanonical.value = null
+                    // The holder has its own copy of the SK now: drop the
+                    // pending SK, as Back does.
+                    clearPendingSecretKey()
                 }
             } finally {
+                // withContext returns or throws only once its block has
+                // ended, also when this coroutine was cancelled, so the
+                // repository no longer reads the copy.
+                sk.fill(0)
                 password.fill(' ')
             }
         }
