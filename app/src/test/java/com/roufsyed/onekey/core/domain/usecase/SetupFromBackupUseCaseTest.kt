@@ -7,11 +7,16 @@ import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
 import com.roufsyed.onekey.core.domain.model.EditableCredential
 import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
+import com.roufsyed.onekey.core.domain.model.Passkey
+import com.roufsyed.onekey.core.domain.model.PasskeyOrigin
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
+import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
 import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.KdfPreset
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
+import com.roufsyed.onekey.feature.importexport.domain.FailedEntry
+import com.roufsyed.onekey.feature.importexport.domain.ImportResult
 import com.roufsyed.onekey.feature.importexport.domain.ParsedImport
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
 import kotlinx.coroutines.flow.Flow
@@ -34,6 +39,9 @@ import org.junit.Test
  *
  * This test pins down the contract: even when `parseEncrypted` zeros its input,
  * `setupMasterPassword` must receive the original password byte-for-byte.
+ *
+ * It also checks the result of the import. AuthViewModelSecretKeyTest checks what the
+ * import saves, for the restores with and without a Secret Key.
  */
 class SetupFromBackupUseCaseTest {
 
@@ -99,13 +107,53 @@ class SetupFromBackupUseCaseTest {
             capturingAuth.capturedSetupPassword,
         )
     }
+
+    @Test
+    fun `the result counts the passkeys that were saved and keeps the rows that could not be read`() = runBlocking {
+        val unreadable = FailedEntry(rowIndex = 2, reason = "Missing title")
+        val importer = ZeroingFakeImporter(ParsedImport(listOf(loginWithPasskeys(1, 2, 3)), listOf(unreadable)))
+        val saved = FakePasskeyRepository()
+        val passkeys = object : PasskeyRepository by saved {
+            override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                if (passkey.webauthnCredentialId.single() == 2.toByte()) {
+                    AppResult.Error(IllegalStateException("This passkey cannot be saved"))
+                } else {
+                    saved.save(passkey)
+                }
+        }
+        val useCase = SetupFromBackupUseCase(CapturingFakeAuth(), importer, InMemoryCredentialRepository(), passkeys)
+
+        val result = useCase("MyP@ss123!".toCharArray(), "/fake/path.1key")
+
+        assertEquals(
+            AppResult.Success(
+                ImportResult(imported = 1, skipped = emptyList(), failed = listOf(unreadable), importedPasskeys = 2),
+            ),
+            result,
+        )
+    }
+
+    private fun loginWithPasskeys(vararg webauthnIds: Byte) = Credential(
+        id = "login", title = "Example", username = "ann", password = "pw", url = "https://example.com", notes = "",
+        otpParams = null, tags = emptyList(), customFields = emptyList(), createdAt = 1L, updatedAt = 1L,
+        passkeys = webauthnIds.map { webauthnId ->
+            Passkey(
+                id = "", credentialId = "login", rpId = "example.com", rpName = "Example",
+                userName = "ann", userDisplayName = "Ann", userHandle = byteArrayOf(1),
+                webauthnCredentialId = byteArrayOf(webauthnId), privateKeyPkcs8 = byteArrayOf(2), prfSecret = null,
+                origin = PasskeyOrigin.Browser("https://example.com"), createdAt = 1L, lastUsedAt = null, backedUpAt = 1L,
+            )
+        },
+    )
 }
 
 // ── Fakes ─────────────────────────────────────────────────────────────────────
 
 /** Fake importer that mirrors BackupEncryption.decrypt's contract: zeros the password
- *  parameter in place, then returns an empty parsed result. */
-private open class ZeroingFakeImporter : VaultImporter {
+ *  parameter in place, then returns [parsed], which is empty unless a test gives one. */
+private open class ZeroingFakeImporter(
+    private val parsed: ParsedImport = ParsedImport(emptyList(), emptyList()),
+) : VaultImporter {
     var parseEncryptedCalls: Int = 0
     var lastReceivedPasswordAfterReturn: CharArray? = null
 
@@ -121,7 +169,7 @@ private open class ZeroingFakeImporter : VaultImporter {
         parseEncryptedCalls++
         password.fill(' ')
         lastReceivedPasswordAfterReturn = password.copyOf()
-        return EncryptedParseResult.Success(ParsedImport(emptyList(), emptyList()))
+        return EncryptedParseResult.Success(parsed)
     }
 }
 

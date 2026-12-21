@@ -74,9 +74,10 @@ interface AuthRepository {
      *    and verifier under the supplied [password].
      *
      * The caller (typically AuthViewModel.restoreFromEncryptedBackupWithSecretKey)
-     * is responsible for parsing the backup file first (with the SK) and
-     * importing the parsed credentials AFTER this method returns Success;
-     * see [SetupFromBackupUseCase] for the SK-less analogue.
+     * is responsible for parsing the backup file first (with the SK) and, AFTER
+     * this method returns Success, for importing it, passkeys included, with
+     * [com.roufsyed.onekey.core.domain.usecase.SetupFromBackupUseCase.importEntries].
+     * Without an SK, that use case does all of this in one call.
      *
      * Caller owns [password] and [secretKey] - the implementation zeros
      * neither (consistent with [setupMasterPasswordWithSecretKey]). The

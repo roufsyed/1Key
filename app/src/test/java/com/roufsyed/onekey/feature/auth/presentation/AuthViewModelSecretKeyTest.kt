@@ -10,19 +10,20 @@ import androidx.datastore.preferences.core.Preferences
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
 import com.roufsyed.onekey.core.domain.model.Credential
-import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
-import com.roufsyed.onekey.core.domain.model.EditableCredential
-import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
 import com.roufsyed.onekey.core.domain.model.InactivityLockTimeout
 import com.roufsyed.onekey.core.domain.model.MasterPasswordInterval
+import com.roufsyed.onekey.core.domain.model.Passkey
+import com.roufsyed.onekey.core.domain.model.PasskeyOrigin
 import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import com.roufsyed.onekey.core.domain.model.ThemeMode
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.domain.repository.BiometricUnlockGate
 import com.roufsyed.onekey.core.domain.repository.CredentialRepository
+import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
 import com.roufsyed.onekey.core.domain.repository.SyncGate
+import com.roufsyed.onekey.core.domain.usecase.InMemoryCredentialRepository
 import com.roufsyed.onekey.core.domain.usecase.SetupFromBackupUseCase
 import com.roufsyed.onekey.core.domain.usecase.SetupMasterPasswordUseCase
 import com.roufsyed.onekey.core.domain.usecase.UnlockVaultUseCase
@@ -40,11 +41,13 @@ import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthViewModel
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
 import com.roufsyed.onekey.feature.importexport.domain.ParsedImport
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
+import com.roufsyed.onekey.feature.secretkey.scan.bytesToCanonicalSk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -69,6 +72,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import kotlin.coroutines.ContinuationInterceptor
 
 /**
  * Locks in the three Stage-7 contract bullets that the workflow brief calls
@@ -84,6 +88,11 @@ import java.io.File
  *    [AuthUiState.SecretKeyRequiredForRestore] BEFORE any Argon2id /
  *    setup work. We assert the AuthRepository's setup methods are NOT
  *    invoked on the SK-required pivot.
+ *
+ * It also checks what a restore does, with and without a Secret Key: it sets
+ * up the vault once, with the typed Secret Key when the backup needs one, then
+ * imports the logins of the backup and the passkeys of each one. Each of those
+ * checks runs on both restores.
  *
  * Robolectric is used because [AuthViewModel.restoreFromEncryptedBackup]
  * touches `Context` (cacheDir file I/O). `application = Application::class`
@@ -111,7 +120,8 @@ class AuthViewModelSecretKeyTest {
     private lateinit var auth: RecordingAuthRepository
     private lateinit var appPrefs: FakeAppPreferencesRepository
     private lateinit var importer: RecordingVaultImporter
-    private lateinit var credentialRepository: NoopCredentialRepository
+    private lateinit var credentialRepository: InMemoryCredentialRepository
+    private lateinit var passkeyRepository: FakePasskeyRepository
     private lateinit var secretKeyHolder: SecretKeyHolder
 
     @Before fun setup() {
@@ -127,7 +137,8 @@ class AuthViewModelSecretKeyTest {
         auth = RecordingAuthRepository()
         appPrefs = FakeAppPreferencesRepository()
         importer = RecordingVaultImporter()
-        credentialRepository = NoopCredentialRepository()
+        credentialRepository = InMemoryCredentialRepository()
+        passkeyRepository = FakePasskeyRepository()
         secretKeyHolder = SecretKeyHolder()
     }
 
@@ -543,6 +554,209 @@ class AuthViewModelSecretKeyTest {
         )
     }
 
+    // -- Restore from backup: the set-up and the import -----------------------
+
+    @Test
+    fun restore_without_secret_key_sets_up_the_vault_once_without_one() = runBlocking {
+        checkTheVaultIsSetUpOnce(withSecretKey = false)
+    }
+
+    @Test
+    fun restore_with_secret_key_sets_up_the_vault_once_with_that_key() = runBlocking {
+        checkTheVaultIsSetUpOnce(withSecretKey = true)
+    }
+
+    private suspend fun checkTheVaultIsSetUpOnce(withSecretKey: Boolean) {
+        assertEquals(AuthUiState.SetupComplete, restore(buildVm(), withSecretKey))
+
+        assertEquals(
+            "Set-ups without a Secret Key, and with the one of the backup",
+            if (withSecretKey) 0 to 1 else 1 to 0,
+            auth.setupBaseCalls to auth.setupFromBackupSkCalls,
+        )
+        val secretKey = if (withSecretKey) typedSecretKey else null
+        assertArrayEquals("The backup is read with the typed Secret Key", secretKey, importer.lastReceivedSecretKey)
+        assertArrayEquals("The vault is set up with the typed Secret Key", secretKey, auth.capturedSecretKey)
+    }
+
+    @Test
+    fun restore_without_secret_key_saves_each_passkey_for_its_own_login() = runBlocking {
+        checkEachPasskeyIsSavedForItsOwnLogin(withSecretKey = false)
+    }
+
+    @Test
+    fun restore_with_secret_key_saves_each_passkey_for_its_own_login() = runBlocking {
+        checkEachPasskeyIsSavedForItsOwnLogin(withSecretKey = true)
+    }
+
+    private suspend fun checkEachPasskeyIsSavedForItsOwnLogin(withSecretKey: Boolean) {
+        val state = restore(buildVm(), withSecretKey)
+
+        assertEquals(AuthUiState.SetupComplete, state)
+        assertEquals(
+            "The logins are imported once",
+            listOf(listOf("one", "two", "none", "last")),
+            credentialRepository.importedBatches.map { logins -> logins.map { it.id } },
+        )
+        assertEquals(
+            "Every passkey is saved for the login that carries it",
+            listOf("one" to 1, "two" to 2, "two" to 3, "last" to 4),
+            savedPasskeys(),
+        )
+        val passkeysInBackup = backupLogins.flatMap { it.passkeys }
+        assertEquals(
+            "Every passkey keeps its content",
+            passkeysInBackup.map { it.content() },
+            passkeyRepository.all.map { it.content() },
+        )
+        val rowIdsInBackup = passkeysInBackup.map { it.id }
+        assertTrue("Every passkey gets a fresh row id", passkeyRepository.all.none { it.id in rowIdsInBackup })
+        assertTrue("The restore counts as a master password entry", appPrefs.lastMpTs > 0L)
+    }
+
+    @Test
+    fun restore_without_secret_key_succeeds_when_one_passkey_cannot_be_saved() = runBlocking {
+        checkOnePasskeyThatCannotBeSaved(withSecretKey = false)
+    }
+
+    @Test
+    fun restore_with_secret_key_succeeds_when_one_passkey_cannot_be_saved() = runBlocking {
+        checkOnePasskeyThatCannotBeSaved(withSecretKey = true)
+    }
+
+    private suspend fun checkOnePasskeyThatCannotBeSaved(withSecretKey: Boolean) {
+        val vm = buildVm(
+            passkeys = object : PasskeyRepository by passkeyRepository {
+                override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                    if (passkey.webauthnId() == 2) {
+                        AppResult.Error(IllegalStateException("This passkey cannot be saved"))
+                    } else {
+                        passkeyRepository.save(passkey)
+                    }
+            },
+        )
+
+        assertEquals(AuthUiState.SetupComplete, restore(vm, withSecretKey))
+        assertEquals(
+            "The others are saved, the next one of the same login too",
+            listOf("one" to 1, "two" to 3, "last" to 4),
+            savedPasskeys(),
+        )
+    }
+
+    @Test
+    fun restore_without_secret_key_shows_a_failed_login_import_and_saves_no_passkey() = runBlocking {
+        checkFailedLoginImport(withSecretKey = false)
+    }
+
+    @Test
+    fun restore_with_secret_key_shows_a_failed_login_import_and_saves_no_passkey() = runBlocking {
+        checkFailedLoginImport(withSecretKey = true)
+    }
+
+    private suspend fun checkFailedLoginImport(withSecretKey: Boolean) {
+        val message = "The logins cannot be saved"
+        for ((given, shown) in listOf(message to message, null to "Restore failed")) {
+            val vm = buildVm(
+                credentials = object : CredentialRepository by credentialRepository {
+                    override suspend fun importCredentials(credentials: List<Credential>): AppResult<Int> =
+                        AppResult.Error(IllegalStateException("The import failed"), given)
+                },
+            )
+
+            assertEquals(AuthUiState.Error(shown), restore(vm, withSecretKey))
+        }
+        assertEquals("No passkey without its login", emptyList<Pair<String, Int>>(), savedPasskeys())
+        assertEquals("A failed restore is no master password entry", 0L, appPrefs.lastMpTs)
+    }
+
+    @Test
+    fun restore_without_secret_key_imports_nothing_after_a_failed_setup() = runBlocking {
+        auth.setupResult = AppResult.Error(IllegalStateException("The set-up failed"), "The vault cannot be set up")
+
+        assertEquals(AuthUiState.Error("The vault cannot be set up"), restore(buildVm(), withSecretKey = false))
+        assertNothingWasImported()
+    }
+
+    @Test
+    fun restore_with_secret_key_imports_nothing_after_a_failed_setup_and_keeps_the_prompt() = runBlocking {
+        auth.setupResult = AppResult.Error(IllegalStateException("The set-up failed"), "The vault cannot be set up")
+
+        val state = restore(buildVm(), withSecretKey = true)
+
+        assertTrue("The prompt stays up for another try (was $state)", state is AuthUiState.SecretKeyRequiredForRestore)
+        state as AuthUiState.SecretKeyRequiredForRestore
+        assertEquals("The vault cannot be set up", state.error)
+        assertArrayEquals(BACKUP_PASSWORD.toCharArray(), state.pendingPassword)
+        assertNothingWasImported()
+    }
+
+    private fun assertNothingWasImported() {
+        assertEquals(emptyList<List<Credential>>(), credentialRepository.importedBatches)
+        assertEquals(emptyList<Pair<String, Int>>(), savedPasskeys())
+        assertEquals(0L, appPrefs.lastMpTs)
+    }
+
+    @Test
+    fun restore_without_secret_key_imports_off_the_main_thread() = runBlocking {
+        checkTheImportRunsOnTheDefaultDispatcher(withSecretKey = false)
+    }
+
+    @Test
+    fun restore_with_secret_key_imports_off_the_main_thread() = runBlocking {
+        checkTheImportRunsOnTheDefaultDispatcher(withSecretKey = true)
+    }
+
+    private suspend fun checkTheImportRunsOnTheDefaultDispatcher(withSecretKey: Boolean) {
+        val ranOn = mutableListOf<ContinuationInterceptor?>()
+        val vm = buildVm(
+            credentials = object : CredentialRepository by credentialRepository {
+                override suspend fun importCredentials(credentials: List<Credential>): AppResult<Int> {
+                    ranOn += currentCoroutineContext()[ContinuationInterceptor]
+                    return credentialRepository.importCredentials(credentials)
+                }
+            },
+            passkeys = object : PasskeyRepository by passkeyRepository {
+                override suspend fun save(passkey: Passkey): AppResult<Passkey> {
+                    ranOn += currentCoroutineContext()[ContinuationInterceptor]
+                    return passkeyRepository.save(passkey)
+                }
+            },
+        )
+
+        assertEquals(AuthUiState.SetupComplete, restore(vm, withSecretKey))
+        assertEquals("The logins, then the four passkeys", List(5) { Dispatchers.Default }, ranOn)
+    }
+
+    /**
+     * Restores a backup of [backupLogins] with [vm] and returns the state it ends in. With a
+     * Secret Key, the first try ends at the prompt for it, as with a real backup, and the
+     * second one gives [typedSecretKey].
+     */
+    private suspend fun restore(vm: AuthViewModel, withSecretKey: Boolean): AuthUiState {
+        val ctx = RuntimeEnvironment.getApplication() as Context
+        val file = File(ctx.cacheDir, "fake_backup_import.1key").apply { writeBytes(byteArrayOf(0x01)) }
+        val uri = Uri.fromFile(file)
+        if (withSecretKey) {
+            importer.nextParseResult = EncryptedParseResult.SecretKeyRequired(createdAtMs = 1L, vaultVersion = 5)
+            vm.restoreFromEncryptedBackup(uri, BACKUP_PASSWORD.toCharArray(), ctx)
+            waitFor { vm.state.value is AuthUiState.SecretKeyRequiredForRestore }
+        }
+        val before = vm.state.value
+        importer.nextParseResult = EncryptedParseResult.Success(ParsedImport(backupLogins, emptyList()))
+        if (withSecretKey) {
+            vm.restoreFromEncryptedBackupWithSecretKey(bytesToCanonicalSk(typedSecretKey), ctx)
+        } else {
+            vm.restoreFromEncryptedBackup(uri, BACKUP_PASSWORD.toCharArray(), ctx)
+        }
+        waitFor { vm.state.value !== before && vm.state.value !is AuthUiState.Loading }
+        return vm.state.value
+    }
+
+    /** Each saved passkey as the id of its login and its own WebAuthn id, in the order they were saved. */
+    private fun savedPasskeys(): List<Pair<String, Int>> =
+        passkeyRepository.all.map { it.credentialId to it.webauthnId() }
+
     /**
      * Polls [condition] on the Main test dispatcher until it becomes true.
      * Used by tests that drive AuthViewModel coroutines which hop to the
@@ -573,13 +787,16 @@ class AuthViewModelSecretKeyTest {
         )
     }
 
-    private fun buildVm(): AuthViewModel {
+    private fun buildVm(
+        credentials: CredentialRepository = credentialRepository,
+        passkeys: PasskeyRepository = passkeyRepository,
+    ): AuthViewModel {
         return AuthViewModel(
             authRepository = auth,
             appPrefs = appPrefs,
             setupMasterPassword = SetupMasterPasswordUseCase(auth),
             unlockVault = UnlockVaultUseCase(auth),
-            setupFromBackup = SetupFromBackupUseCase(auth, importer, credentialRepository, FakePasskeyRepository()),
+            setupFromBackup = SetupFromBackupUseCase(auth, importer, credentials, passkeys),
             lockReasonStore = LockReasonStore(appPrefs, appScope),
             autoLockManager = AutoLockManager(auth, appPrefs),
             authAttemptsStore = AuthAttemptsStore(),
@@ -588,16 +805,17 @@ class AuthViewModelSecretKeyTest {
             biometricAttemptTracker = BiometricAttemptTracker(biometricTrackerStore),
             secretKeyHolder = secretKeyHolder,
             importer = importer,
-            credentialRepository = credentialRepository,
         )
     }
 
     /**
      * Fake [AuthRepository] that records how many times each setup variant
      * was invoked and captures the SK bytes handed to the SK-enabled path.
+     * The two variants a restore uses answer with [setupResult].
      * Everything not exercised by these tests fails loudly.
      */
     private class RecordingAuthRepository : AuthRepository {
+        var setupResult: AppResult<Unit> = AppResult.Success(Unit)
         var setupBaseCalls = 0
         var setupWithSkCalls = 0
         var setupOptOutCalls = 0
@@ -607,7 +825,7 @@ class AuthViewModelSecretKeyTest {
         override suspend fun setupMasterPassword(password: CharArray): AppResult<Unit> {
             setupBaseCalls++
             password.fill(' ')
-            return AppResult.Success(Unit)
+            return setupResult
         }
 
         override suspend fun setupMasterPasswordWithSecretKey(
@@ -635,7 +853,7 @@ class AuthViewModelSecretKeyTest {
             setupFromBackupSkCalls++
             capturedSecretKey = secretKey.copyOf()
             password.fill(' ')
-            return AppResult.Success(Unit)
+            return setupResult
         }
 
         override fun isSetupComplete(): Flow<Boolean> = flowOf(false)
@@ -686,50 +904,14 @@ class AuthViewModelSecretKeyTest {
         }
     }
 
-    /** Empty CredentialRepository - the SetupFromBackup tests are not invoked here. */
-    private class NoopCredentialRepository : CredentialRepository {
-        override suspend fun importCredentials(credentials: List<Credential>): AppResult<Int> =
-            AppResult.Success(credentials.size)
-
-        override fun observeCredential(id: String): Flow<Credential?> = flowOf(null)
-        override fun observeCredentialIncludingDeleted(id: String): Flow<Credential?> = flowOf(null)
-        override suspend fun getCredential(id: String): AppResult<Credential> = error("unused")
-        override suspend fun getForUpdate(id: String): AppResult<EditableCredential> = error("unused")
-        override suspend fun saveIfUnchanged(credential: Credential, revision: EntryRevision): AppResult<ConditionalSaveResult> = error("unused")
-        override suspend fun saveCredential(credential: Credential): AppResult<Unit> = error("unused")
-        override suspend fun deleteCredential(id: String): AppResult<Unit> = error("unused")
-        override suspend fun hardDeleteCredential(id: String): AppResult<Unit> = error("unused")
-        override suspend fun restoreCredential(id: String): AppResult<Unit> = error("unused")
-        override suspend fun purgeFromRecycleBin(id: String): AppResult<Unit> = error("unused")
-        override suspend fun emptyRecycleBin(): AppResult<Int> = error("unused")
-        override suspend fun purgeRecycleBinOlderThan(cutoff: Long): AppResult<Int> = error("unused")
-        override fun observeRecycleBin(): Flow<List<Credential>> = flowOf(emptyList())
-        override fun observeRecycleBinCount(): Flow<Int> = flowOf(0)
-        override suspend fun getAllCredentials(): AppResult<List<Credential>> = error("unused")
-        override suspend fun getAllInRecycleBin(): AppResult<List<Credential>> = error("unused")
-        override fun observeCount(): Flow<Int> = flowOf(0)
-        override fun observeCountForTag(tag: String): Flow<Int> = flowOf(0)
-        override fun observeFavoriteCount(): Flow<Int> = flowOf(0)
-        override fun observeFavorites(): Flow<List<Credential>> = flowOf(emptyList())
-        @Suppress("OVERRIDE_DEPRECATION")
-        override fun observeCredentials(query: String, tag: String, sortOrder: CredentialSortOrder): Flow<List<Credential>> = flowOf(emptyList())
-        @Suppress("OVERRIDE_DEPRECATION")
-        override fun observeFavoritesSorted(sortOrder: CredentialSortOrder): Flow<List<Credential>> = flowOf(emptyList())
-        override fun observeRotatingOtp(): Flow<List<Credential>> = flowOf(emptyList())
-        override fun observeHotpEntries(): Flow<List<Credential>> = flowOf(emptyList())
-        override suspend fun incrementHotpCounter(credentialId: String): AppResult<Long?> = error("unused")
-        override suspend fun toggleFavorite(id: String, isFavorite: Boolean): AppResult<Unit> = error("unused")
-        override suspend fun deleteAllCredentials(): AppResult<Unit> = error("unused")
-        override suspend fun markAccessed(id: String): AppResult<Unit> = error("unused")
-    }
-
     /**
      * Minimal AppPreferencesRepository fake covering only the surface
      * AuthViewModel touches in the SK paths. Everything else throws so a
      * future ill-placed dependency is loud.
      */
     private class FakeAppPreferencesRepository : AppPreferencesRepository {
-        private var lastMpTs = 0L
+        var lastMpTs = 0L
+            private set
         override suspend fun setLastMasterPasswordTimestamp(timestamp: Long) {
             lastMpTs = timestamp
         }
@@ -792,5 +974,59 @@ class AuthViewModelSecretKeyTest {
         override suspend fun setSyncLastSuccessAt(timestamp: Long) = error("unused")
         override suspend fun getSyncGateDirect(): SyncGate =
             SyncGate(enabled = false, locationUri = null)
+    }
+
+    private companion object {
+        const val BACKUP_PASSWORD = "BackupPassword!1"
+
+        /** It has no zero byte, so a key that was wiped too early cannot pass for it. */
+        val typedSecretKey = ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it + 1).toByte() }
+
+        /** The logins of a backup: with one passkey, with two, with none, and with one again. */
+        val backupLogins = listOf(login("one", 1), login("two", 2, 3), login("none"), login("last", 4))
+
+        fun login(id: String, vararg webauthnIds: Int) = Credential(
+            id = id,
+            title = id,
+            username = "ann",
+            password = "pw",
+            url = "https://example.com",
+            notes = "",
+            otpParams = null,
+            tags = emptyList(),
+            customFields = emptyList(),
+            createdAt = 1L,
+            updatedAt = 1L,
+            passkeys = webauthnIds.map(::passkey),
+        )
+
+        /**
+         * Its row id and its login's id are wrong on purpose: a restore has to set both. Its
+         * user handle, private key and PRF secret are its own, so a mix-up shows.
+         */
+        fun passkey(webauthnId: Int) = Passkey(
+            id = "row $webauthnId in the backup",
+            credentialId = "another login",
+            rpId = "example.com",
+            rpName = "Example",
+            userName = "ann",
+            userDisplayName = "Ann",
+            userHandle = byteArrayOf(webauthnId.toByte(), 1),
+            webauthnCredentialId = byteArrayOf(webauthnId.toByte()),
+            privateKeyPkcs8 = byteArrayOf(webauthnId.toByte(), 2),
+            prfSecret = byteArrayOf(webauthnId.toByte(), 3),
+            origin = PasskeyOrigin.Browser("https://example.com"),
+            createdAt = 1L,
+            lastUsedAt = 2L,
+            backedUpAt = 3L,
+        )
+
+        fun Passkey.webauthnId(): Int = webauthnCredentialId.single().toInt()
+
+        /** Everything but the two ids that a restore sets. Two passkeys are equal by row id alone. */
+        fun Passkey.content(): List<Any?> = listOf(
+            rpId, rpName, userName, userDisplayName, userHandle.toList(), webauthnCredentialId.toList(),
+            privateKeyPkcs8.toList(), prfSecret?.toList(), origin, createdAt, lastUsedAt, backedUpAt,
+        )
     }
 }

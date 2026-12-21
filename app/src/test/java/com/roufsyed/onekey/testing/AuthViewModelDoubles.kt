@@ -108,7 +108,6 @@ internal fun newAuthViewModel(
     biometricAttemptTracker = BiometricAttemptTracker(attempts),
     secretKeyHolder = SecretKeyHolder(),
     importer = importer,
-    credentialRepository = unused(),
 )
 
 internal fun newAppViewModel(vault: AuthRepository, settings: AppPreferencesRepository) = AppViewModel(

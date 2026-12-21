@@ -133,7 +133,6 @@ class AuthViewModel @Inject constructor(
     // straight from the in-memory bytes.
     private val secretKeyHolder: SecretKeyHolder,
     private val importer: VaultImporter,
-    private val credentialRepository: com.roufsyed.onekey.core.domain.repository.CredentialRepository,
 ) : ViewModel() {
 
     fun notifyPickerLaunched() { autoLockManager.suppressForPicker() }
@@ -844,7 +843,9 @@ class AuthViewModel @Inject constructor(
      * canonical SK string (no dashes, no prefix). The VM decodes it into
      * raw bytes, parses the backup file with the SK, and on success calls
      * [AuthRepository.setupWithSecretKeyFromBackup] to commit the vault key,
-     * verifier, and wrapped-SK blob in a single edit().commit().
+     * verifier, and wrapped-SK blob in a single edit().commit(). It then
+     * imports the backup with [SetupFromBackupUseCase.importEntries], the step
+     * that the restore without a Secret Key uses too.
      *
      * The [pendingPassword] / [pendingUri] are pulled from the current
      * [AuthUiState.SecretKeyRequiredForRestore]; this method refuses to run
@@ -956,19 +957,16 @@ class AuthViewModel @Inject constructor(
                         }
                         when (setupResult) {
                             is AppResult.Success -> {
-                                // Import the parsed credentials into the
-                                // freshly-set-up vault.
-                                val credentials = parseResult.parsed.credentials
-                                if (credentials.isNotEmpty()) {
-                                    val importResult = withContext(Dispatchers.Default) {
-                                        credentialRepository.importCredentials(credentials)
-                                    }
-                                    if (importResult is AppResult.Error) {
-                                        _state.value = AuthUiState.Error(
-                                            importResult.message ?: "Restore failed",
-                                        )
-                                        return@launch
-                                    }
+                                // Import the parsed credentials and their
+                                // passkeys into the freshly-set-up vault.
+                                val importResult = withContext(Dispatchers.Default) {
+                                    setupFromBackup.importEntries(parseResult.parsed)
+                                }
+                                if (importResult is AppResult.Error) {
+                                    _state.value = AuthUiState.Error(
+                                        importResult.message ?: "Restore failed",
+                                    )
+                                    return@launch
                                 }
                                 appPrefs.setLastMasterPasswordTimestamp(System.currentTimeMillis())
                                 _state.value = AuthUiState.SetupComplete

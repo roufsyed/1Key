@@ -6,6 +6,7 @@ import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
 import com.roufsyed.onekey.feature.importexport.domain.ImportResult
+import com.roufsyed.onekey.feature.importexport.domain.ParsedImport
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
 import javax.inject.Inject
 
@@ -21,7 +22,8 @@ class SetupFromBackupUseCase @Inject constructor(
      * Order matters:
      *  1. Decrypt the backup first - fast-fail on wrong password before touching auth state.
      *  2. Set up the vault using the same password - also unlocks it in memory.
-     *  3. Import decrypted credentials into the fresh vault.
+     *  3. Import the decrypted credentials and their passkeys into the fresh vault
+     *     ([importEntries]).
      *
      * **Password handling:** both [VaultImporter.parseEncrypted] and
      * [AuthRepository.setupMasterPassword] consume their input - they zero the
@@ -55,7 +57,7 @@ class SetupFromBackupUseCase @Inject constructor(
             )
             is EncryptedParseResult.SecretKeyRequired -> {
                 // The restore-from-backup-with-SK pivot is owned by the
-                // onboarding ViewModel (Stage 7). This use case is the
+                // onboarding ViewModel (Stage 7). This function is the
                 // legacy MP-only path: surface an error so the caller can
                 // route to the SK-aware entry point instead of silently
                 // failing. The message carries the parsed header metadata
@@ -67,17 +69,27 @@ class SetupFromBackupUseCase @Inject constructor(
                 )
             }
         }
-        val failed = parsed.failed
-        val credentials = parsed.credentials
 
         // Step 2 - password is still intact here. setupMasterPassword zeros it
         // internally before returning.
         val setupResult = authRepository.setupMasterPassword(password)
         if (setupResult is AppResult.Error) return setupResult
 
-        // Step 3 - vault is now unlocked; import credentials, then their passkeys
-        // (a fresh vault, so no de-duplication is needed; per-passkey failures
-        // never fail the restore).
+        // Step 3 - vault is now unlocked.
+        return importEntries(parsed)
+    }
+
+    /**
+     * Imports a decrypted backup into the vault that was just set up for it: the credentials,
+     * then the passkeys of each one. Both onboarding restores use this step: [invoke], and
+     * AuthViewModel's restore with a Secret Key, which sets up the vault itself.
+     *
+     * If the credentials cannot be imported, that error is the result and no passkey is saved.
+     * A passkey that cannot be saved never fails the restore; it is only missing from
+     * [ImportResult.importedPasskeys]. The vault is new, so no de-duplication is needed.
+     */
+    suspend fun importEntries(parsed: ParsedImport): AppResult<ImportResult> {
+        val credentials = parsed.credentials
         var importedPasskeys = 0
         if (credentials.isNotEmpty()) {
             val importResult = credentialRepository.importCredentials(credentials)
@@ -90,7 +102,7 @@ class SetupFromBackupUseCase @Inject constructor(
         }
 
         return AppResult.Success(
-            ImportResult(imported = credentials.size, skipped = emptyList(), failed = failed, importedPasskeys = importedPasskeys),
+            ImportResult(imported = credentials.size, skipped = emptyList(), failed = parsed.failed, importedPasskeys = importedPasskeys),
         )
     }
 }
