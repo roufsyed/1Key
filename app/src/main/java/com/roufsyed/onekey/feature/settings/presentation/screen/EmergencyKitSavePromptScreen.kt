@@ -63,7 +63,10 @@ import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySett
  * [com.roufsyed.onekey.core.security.SecretKeyHolder.withBytesOrNull] through to the kit
  * formatter). The lambda zeros the defensive copy when it exits. When the
  * holder holds no Secret Key, the screen says so in place of the value,
- * and "Save PDF" stays disabled.
+ * and "Save PDF" stays disabled. While the screen is in composition, the VM
+ * follows the vault ([SecretKeySettingsViewModel.followVaultForKitPreview]):
+ * a lock drops the printed form and an unlock reads it again. It is dropped
+ * when the screen goes, too, unless another copy of it stays up.
  *
  * # Why we read from the holder (not a navigation argument)
  *
@@ -143,16 +146,20 @@ fun EmergencyKitSavePromptScreen(
         }
     }
 
-    // Read the holder each time the screen enters composition: when the
-    // user arrives, and when the screen comes back from one shown over it,
-    // such as the Lock screen. Each read replaces what the VM's
-    // kitSecretKeyPreview held before ("Loading...", a Secret Key from an
-    // earlier read or from an enable or rotate, or "not loaded") with what
-    // the holder holds now. Save PDF is enabled only while a Secret Key is
-    // loaded. The KDoc on the screen has always claimed this was wired up;
-    // this LaunchedEffect is the actual wiring.
+    // The VM reads the holder while the screen is in composition: when it
+    // enters (when the user arrives, also right after an enable or a rotate,
+    // and when the screen comes back from one shown over it, such as the Lock
+    // screen), and again with every lock and unlock of the vault. Each read
+    // replaces what the VM's kitSecretKeyPreview held before ("Loading...", a
+    // Secret Key from an earlier read or from an enable or rotate, or "not
+    // loaded") with what the holder holds then, and a lock empties the holder.
+    // When the screen leaves composition, the VM drops the printed form,
+    // because the VM outlives this screen: it belongs to the Secret Key screen
+    // under it, and with "Pick up where you left off" a lock keeps both under
+    // the Lock screen. Another copy of this screen that is still up keeps it.
+    // Save PDF is enabled only while a Secret Key is loaded.
     LaunchedEffect(Unit) {
-        vm.refreshCanonicalKitPrintedForm()
+        vm.followVaultForKitPreview()
     }
 
     LaunchedEffect(Unit) {

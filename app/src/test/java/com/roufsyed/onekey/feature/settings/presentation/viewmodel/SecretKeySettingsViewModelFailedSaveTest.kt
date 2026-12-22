@@ -84,15 +84,15 @@ import java.util.concurrent.Executors
  * memory and latches, and the view model logs it and carries on, showing what the save
  * meant to write rather than the old values.
  *
- * The Emergency Kit tests further down pin the state that the view model gives the
- * kit's save prompt, and what a save does, with and without a Secret Key in memory (edge
- * case 56 of the password-locked key plan). The state is Loading only until the prompt
- * first reads the holder. A read that finds no Secret Key, or that throws, gives
- * NotLoaded with the text for a Secret Key that is not loaded, never Loading and never a
- * Secret Key read earlier, and a later read that finds the Secret Key gives it again.
- * Turning Secret Key off drops it from the state, and the state's own text never shows
- * it. A save with no Secret Key writes nothing and reports that text. How the screen
- * shows each state is not tested here.
+ * The Emergency Kit tests further down pin the state that the view model gives the kit's
+ * save prompt, and what a save does, with and without a Secret Key in memory (edge case 56
+ * of the password-locked key plan). The state is Loading until the prompt first reads the
+ * holder, and again once the prompt has gone (EmergencyKitSavePromptScreenTest). A read
+ * that finds no Secret Key, or that throws, gives NotLoaded with the text for a Secret Key
+ * that is not loaded, never Loading and never a Secret Key read earlier, and a later read
+ * that finds the Secret Key gives it again. Turning Secret Key off drops it from the
+ * state, and the state's own text never shows it. A save with no Secret Key writes nothing
+ * and reports that text. How the screen shows each state is not tested here.
  *
  * Runs the real view model, use cases, migrator and [AuthRepositoryImpl] on
  * [SimulatedDiskPrefs]. [TestCrypto] stands in for Argon2id and [InMemorySkWrapper] for
