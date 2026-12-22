@@ -21,8 +21,10 @@ import com.roufsyed.onekey.core.domain.usecase.ExportFormat
 import com.roufsyed.onekey.core.domain.usecase.InMemoryCredentialRepository
 import com.roufsyed.onekey.core.security.BackupKeyMaterial
 import com.roufsyed.onekey.core.security.CryptoManager
+import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
+import com.roufsyed.onekey.feature.importexport.domain.BackupEncryption
 import com.roufsyed.onekey.feature.importexport.domain.VaultExporter
 import com.roufsyed.onekey.feature.sync.domain.SyncCompletionNotifier
 import com.roufsyed.onekey.feature.sync.domain.SyncFailureReason
@@ -60,6 +62,8 @@ import java.io.IOException
 import java.io.OutputStream
 import java.lang.reflect.Proxy
 import java.util.concurrent.RejectedExecutionException
+import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -75,11 +79,17 @@ import kotlin.coroutines.CoroutineContext
  * its class name and nothing else of it, because a message can name the folder the user
  * picked.
  *
+ * The engine must not zero that key or that salt before it has encrypted the backup with
+ * the key and put the salt in it: no restore could open that backup. Zeros at the end
+ * cannot show zeros that came too early, so the tests of a sync that writes a V5 backup,
+ * with the Secret Key, and a V4 backup, without it, also open that backup with the
+ * restore's own code.
+ *
  * Runs the real [SyncEngineImpl] on a test dispatcher, so a test decides when its
  * coroutine runs, and a vault lock can land before the coroutine body starts, while the
  * key derivation reads the copies, or while the backup is written. Argon2id needs a native
- * library the host JVM lacks, so the key derivation is a double; the sync folder is a
- * document tree kept in memory.
+ * library the host JVM lacks, so a double stands in for the key derivations of the sync
+ * and of the restore; the sync folder is a document tree kept in memory.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -278,6 +288,7 @@ class SyncEngineImplZeroingTest {
         val backup = tree.bytesOf(BACKUP_NAME)
         assertEquals("A V5 envelope", 0x05.toByte(), backup[VERSION_OFFSET])
         assertEquals("with the Secret Key flag", 0x01.toByte(), backup[FLAGS_OFFSET])
+        assertTheBackupOpens(secretKey = SECRET_KEY.copyOf())
     }
 
     @Test fun a_sync_without_a_secret_key_writes_a_v4_backup_and_zeroes_the_password() {
@@ -294,6 +305,7 @@ class SyncEngineImplZeroingTest {
         assertDerivedKeysZeroed(returned = 1)
         assertEquals(listOf(BACKUP_NAME), tree.fileNames())
         assertEquals("A V4 envelope", 0x04.toByte(), tree.bytesOf(BACKUP_NAME)[VERSION_OFFSET])
+        assertTheBackupOpens(secretKey = null)
     }
 
     @Test fun a_sync_whose_folder_is_gone_zeroes_both_copies() {
@@ -526,6 +538,22 @@ class SyncEngineImplZeroingTest {
     }
 
     /**
+     * Opens the sync's backup with the restore's own code, [BackupEncryption.decrypt], given
+     * the password and [secretKey], and checks that it holds the vault that the sync
+     * serialised. It fails when the sync encrypted the backup with a zeroed key or put a
+     * zeroed salt in it (see [RecordingCrypto]), which [assertDerivedKeysZeroed] cannot see.
+     */
+    private fun assertTheBackupOpens(secretKey: ByteArray?) {
+        val restored = BackupEncryption.decrypt(
+            fileBytes = tree.bytesOf(BACKUP_NAME),
+            password = PASSWORD.copyOf(),
+            secretKey = secretKey,
+            crypto = crypto,
+        )
+        assertEquals("The backup holds the vault", VAULT_JSON, restored.plaintext.toString(Charsets.UTF_8))
+    }
+
+    /**
      * Stands in for the Argon2id backup key derivation. Runs [duringDerivation] first, so a
      * test can lock the vault or fail the derivation before it reads the copies. Then keeps
      * a copy of each password and Secret Key it was given, so a test can show the engine
@@ -533,20 +561,43 @@ class SyncEngineImplZeroingTest {
      * fixed key and salt have the sizes the backup envelope needs, and no byte of either is
      * zero. It keeps each key and salt it returns in [derived]: the very arrays the engine
      * gets, so a test can check that the engine zeroed them.
+     *
+     * Also stands in for the two key derivations that a restore of the sync's backups runs,
+     * with and without a Secret Key. They give back the fixed key, but only for the fixed
+     * salt, and fail the test for any other: a backup that the sync wrote with a zeroed salt
+     * fails here, and one that it encrypted with a zeroed key fails the restore's check of
+     * the AES-GCM tag.
      */
     private class RecordingCrypto : CryptoManager() {
         var duringDerivation: () -> Unit = {}
         val passwords = mutableListOf<CharArray>()
         val secretKeys = mutableListOf<ByteArray?>()
         val derived = mutableListOf<BackupKeyMaterial>()
+        private val fixedSalt = ByteArray(32) { 1 }
+        private val fixedKey = ByteArray(32) { 2 }
 
         override fun deriveBackupKey(password: CharArray, secretKey: ByteArray?): BackupKeyMaterial {
             duringDerivation()
             passwords += password.copyOf()
             secretKeys += secretKey?.copyOf()
             password.fill(' ')
-            return BackupKeyMaterial(salt = ByteArray(32) { 1 }, key = ByteArray(32) { 2 })
+            return BackupKeyMaterial(salt = fixedSalt.copyOf(), key = fixedKey.copyOf())
                 .also { derived += it }
+        }
+
+        override fun deriveKeyFromPasswordArgon2id(password: CharArray, salt: ByteArray): SecretKey =
+            fixedKeyFor(salt)
+
+        override fun deriveKeyFromPasswordWithSecretKeyArgon2id(
+            password: CharArray,
+            secretKey: ByteArray,
+            salt: ByteArray,
+            params: KdfParams,
+        ): SecretKey = fixedKeyFor(salt)
+
+        private fun fixedKeyFor(salt: ByteArray): SecretKey {
+            assertArrayEquals("The backup holds the salt that the key derivation gave out", fixedSalt, salt)
+            return SecretKeySpec(fixedKey, "AES")
         }
     }
 
@@ -599,7 +650,7 @@ class SyncEngineImplZeroingTest {
      */
     private class EmptyVaultExporter : VaultExporter by unused<VaultExporter>() {
         override fun serializeForSync(credentials: List<Credential>, format: ExportFormat): ByteArray =
-            "[]".toByteArray()
+            VAULT_JSON.toByteArray()
     }
 
     /**
@@ -720,6 +771,9 @@ class SyncEngineImplZeroingTest {
     private companion object {
         val PASSWORD = "Tr0ub4dor&3".toCharArray()
         val SECRET_KEY = ByteArray(16) { (it * 7 + 3).toByte() }
+
+        // EmptyVaultExporter serialises any vault as this empty JSON list.
+        const val VAULT_JSON = "[]"
 
         const val ENGINE_LOG_TAG = "SyncEngine"
         const val BACKUP_NAME = "vault-backup.1key"
