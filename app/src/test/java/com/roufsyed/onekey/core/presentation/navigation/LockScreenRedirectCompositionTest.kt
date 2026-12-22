@@ -46,6 +46,7 @@ class LockScreenRedirectCompositionTest {
 
     private val main = StandardTestDispatcher()
     private val vaultOpen = MutableStateFlow(true)
+    private val vaultExists = MutableStateFlow(true)
     private val signUp = MutableStateFlow<AuthUiState>(AuthUiState.Idle)
 
     /** "Pick up where you left off". */
@@ -144,12 +145,38 @@ class LockScreenRedirectCompositionTest {
         assertFalse("Back is handled", activity.pressBack())
     }
 
+    @Test fun a_vault_deleted_in_the_background_gives_the_sign_up_on_the_return_and_no_Lock_screen() {
+        deleteInTheBackground()
+    }
+
+    @Test fun a_vault_deleted_in_the_background_gives_the_sign_up_on_the_return_also_with_pick_up_where_you_left_off() {
+        keepBackStack = true
+        deleteInTheBackground()
+    }
+
+    /** Android closed 1Key on the Lock screen of a vault that "Delete vault" then removed. */
+    @Test fun a_restored_Lock_screen_without_a_vault_gives_way_to_the_sign_up() {
+        keepBackStack = true
+        show(VAULT, SETTINGS)
+        vaultOpen.value = false
+        activity.pass(1_000)
+        assertEquals("Locked", listOf(VAULT, SETTINGS, LOCK), routes())
+        val saved = nav.saveState()
+        activity.close()
+
+        vaultExists.value = false
+        show(ONBOARDING, restored = saved)
+
+        assertEquals(listOf(ONBOARDING), routes())
+    }
+
     /**
      * A second request leaves the scanner on top as it was first shown: the owner that its camera is
      * bound to follows the app and ends with the scanner. Here before any vault exists, as in a restore.
      */
     @Test fun the_scanner_asked_for_again_stays_as_it_was_first_shown() {
         vaultOpen.value = false
+        vaultExists.value = false
         show(ONBOARDING)
         val signUp = nav.currentBackStackEntry!!
         nav.openSecretKeyScanner(signUp)
@@ -173,6 +200,26 @@ class LockScreenRedirectCompositionTest {
 
     // ── harness ──────────────────────────────────────────────────────────────
 
+    /**
+     * "Delete vault" ends while 1Key is in the background: its lock, then the end of the vault. The
+     * redirect waits there, and on the return there is no vault to unlock.
+     */
+    private fun deleteInTheBackground() {
+        show(VAULT, SETTINGS)
+        val tops = nav.tops()
+
+        activity.leave()
+        vaultOpen.value = false
+        vaultExists.value = false
+        activity.pass(1_000)
+        assertEquals("In the background", listOf(VAULT, SETTINGS), routes())
+
+        activity.comeBack()
+        activity.pass(1_000)
+        assertEquals("After the return", listOf(ONBOARDING), routes())
+        assertEquals("The screens that came on top", listOf(SETTINGS, ONBOARDING), tops)
+    }
+
     /** Shows [start] and [others], or the screens in [restored], and lets the last one come up. */
     private fun show(start: String, vararg others: String, restored: Bundle? = null) {
         nav = NavHostController(RuntimeEnvironment.getApplication()).apply {
@@ -181,7 +228,7 @@ class LockScreenRedirectCompositionTest {
             restored?.let { restoreState(it) }
         }
         activity = ComposedActivity(main) {
-            LockScreenRedirect(nav, vaultOpen, signUpState = { signUp }, keepBackStack = { keepBackStack })
+            LockScreenRedirect(nav, vaultOpen, vaultExists, signUpState = { signUp }, keepBackStack = { keepBackStack })
             NavHost(nav, startDestination = start) {
                 for (route in listOf(ONBOARDING, VAULT, SETTINGS)) composable(route) { Text(route) }
                 composable(LOCK) {
@@ -200,6 +247,11 @@ class LockScreenRedirectCompositionTest {
     }
 
     private fun routes(): List<String> = nav.currentBackStack.value.mapNotNull { it.destination.route }
+
+    /** Each screen that comes on top from now on, as it comes, starting with the one on top now. */
+    private fun NavHostController.tops(): List<String?> = mutableListOf<String?>().also { tops ->
+        addOnDestinationChangedListener { _, destination, _ -> tops += destination.route }
+    }
 
     private companion object {
         val LOCK = Screen.Lock.route

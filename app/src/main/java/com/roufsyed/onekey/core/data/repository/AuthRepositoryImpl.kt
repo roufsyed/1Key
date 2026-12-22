@@ -336,9 +336,24 @@ class AuthRepositoryImpl @Inject constructor(
         return putBoolean(SP_KEYSTORE_UPGRADED, wrapped.upgradedKeystore)
     }
 
+    /**
+     * Reads the store again whenever its listener reports a change and after every save that
+     * cleared the store, which the listener does not report ([AuthStoreGuard.clears]). So it
+     * also says when [resetVault] has removed the vault. The first value comes only once both
+     * are listened to, so no change falls between them.
+     *
+     * A save that fails stays in memory until the guard has undone it, and a read on another
+     * thread can see it there. [resetVault] and [clearAll] save in their caller's context,
+     * which for "Delete vault" is the main thread, where the redirect that acts on this reads
+     * as well: so the redirect never takes a clear that failed for a vault that is gone.
+     */
     override fun isSetupComplete(): Flow<Boolean> = flow {
         migrationComplete.await()
-        emitAll(authPrefs.watchBoolean(SP_SETUP_COMPLETE, false))
+        emitAll(
+            combine(authPrefs.watchBoolean(SP_SETUP_COMPLETE, false), guard.clears) { _, _ ->
+                authPrefs.getBoolean(SP_SETUP_COMPLETE, false)
+            },
+        )
     }.distinctUntilChanged()
 
     // ── Setup ─────────────────────────────────────────────────────────────────

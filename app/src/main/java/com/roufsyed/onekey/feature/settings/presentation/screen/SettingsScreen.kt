@@ -52,7 +52,6 @@ fun SettingsScreen(
     showBack: Boolean = true,
     onSetupPin: () -> Unit,
     onChangePassword: () -> Unit,
-    onVaultReset: () -> Unit,
     onGeneral: () -> Unit,
     onSecurity: () -> Unit,
     onAutofill: () -> Unit,
@@ -82,11 +81,11 @@ fun SettingsScreen(
         settingsVm.event.collect { event ->
             when (event) {
                 SettingsEvent.VaultContentsDeleted -> {
+                    // The sign-up comes by itself once no vault exists (LockScreenRedirect).
                     showDeleteVaultDialog = false
                     deleteVaultPasswordVisible = false
                     deleteVaultPasswordError = null
                     deleteVaultAttemptsRemaining = 3
-                    onVaultReset()
                 }
                 is SettingsEvent.SeedComplete ->
                     snackbarHostState.showSnackbar("${event.count} sample credentials added")

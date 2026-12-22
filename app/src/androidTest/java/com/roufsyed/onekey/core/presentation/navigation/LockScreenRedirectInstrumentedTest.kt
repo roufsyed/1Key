@@ -48,6 +48,9 @@ class LockScreenRedirectInstrumentedTest {
 
     private var vaultOpen = MutableStateFlow(true)
 
+    /** A vault exists in every test here. */
+    private val vaultExists = MutableStateFlow(true)
+
     /** The state of the sign-up on the onboarding screen. */
     private var signUp = MutableStateFlow<AuthUiState>(AuthUiState.Idle)
 
@@ -61,7 +64,13 @@ class LockScreenRedirectInstrumentedTest {
     private fun App(startDestination: String) {
         val controller = rememberNavController()
         SideEffect { navController = controller }
-        LockScreenRedirect(controller, vaultOpen, signUpState = { signUp }, keepBackStack = { keepBackStack })
+        LockScreenRedirect(
+            controller,
+            vaultOpen,
+            vaultExists,
+            signUpState = { signUp },
+            keepBackStack = { keepBackStack },
+        )
         NavHost(controller, startDestination) {
             for (route in listOf(ONBOARDING, VAULT, SETTINGS, BACKUP, SCANNER)) {
                 composable(route) { Text(route) }

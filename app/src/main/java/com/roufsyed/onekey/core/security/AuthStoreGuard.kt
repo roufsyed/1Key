@@ -4,6 +4,10 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.roufsyed.onekey.core.domain.model.AuthFailure
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import javax.inject.Inject
 import javax.inject.Named
@@ -197,8 +201,20 @@ class AuthStoreGuard @Inject constructor(
      */
     val failedClosed: Boolean get() = isFailedClosed
 
+    private val clearCount = MutableStateFlow(0)
+
     /**
-     * Saves [changes] in one commit.
+     * How many saves that clear the whole store ([AuthChanges.clearAll]) have reached storage.
+     * The store's own listeners never hear such a save: EncryptedSharedPreferences tells them
+     * only about the keys that an edit puts or removes by name, not about those that its
+     * clear() removes. So a reader that has to notice a clear watches this as well
+     * (AuthRepositoryImpl.isSetupComplete).
+     */
+    val clears: StateFlow<Int> = clearCount.asStateFlow()
+
+    /**
+     * Saves [changes] in one commit. A save that clears the whole store and reaches storage
+     * counts in [clears].
      *
      * @return true when the save reached storage; false when it did not. The guard is then
      *   [latched], and the save was undone in memory unless [failedClosed] is also true.
@@ -209,7 +225,16 @@ class AuthStoreGuard @Inject constructor(
      * @throws CancellationException when the commit threw it, after the undo; or when a
      *   read threw it, with nothing written.
      */
-    fun commit(changes: AuthChanges): Boolean = synchronized(saveMonitor) {
+    fun commit(changes: AuthChanges): Boolean {
+        val saved = synchronized(saveMonitor) { commitUnderMonitor(changes) }
+        // Only once the monitor is given back: a reader that this wakes up can run on this
+        // thread at once (Dispatchers.Main.immediate), and none may run while it is held.
+        if (saved && changes.clearsAll) clearCount.update { it + 1 }
+        return saved
+    }
+
+    /** The save of [commit], under its monitor. */
+    private fun commitUnderMonitor(changes: AuthChanges): Boolean {
         requireWritable()
         val before = try {
             snapshot(changes)
@@ -226,10 +251,10 @@ class AuthStoreGuard @Inject constructor(
             thrown = t
             false
         }
-        if (saved) return@synchronized true
+        if (saved) return true
         undo(before, thrown)
         if (thrown is CancellationException) throw thrown
-        false
+        return false
     }
 
     /**

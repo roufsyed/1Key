@@ -418,8 +418,13 @@ internal class KeepingSync : SyncEngine {
  * the committing thread before commit() returns, also when commit() throws. Tests that
  * act from a listener rely only on it running before commit() returns, which holds for
  * this class and for EncryptedSharedPreferences.
+ *
+ * @param reportsClear whether listeners hear a clear(), with a null key, as those of
+ *   SharedPreferencesImpl do in an app that targets API 30 or later.
+ *   EncryptedSharedPreferences tells its listeners only about the keys that an edit names,
+ *   never about a clear(): false stands for it.
  */
-internal class SimulatedDiskPrefs : SharedPreferences {
+internal class SimulatedDiskPrefs(private val reportsClear: Boolean = true) : SharedPreferences {
 
     private sealed interface Failure {
         object ReturnFalse : Failure
@@ -542,8 +547,8 @@ internal class SimulatedDiskPrefs : SharedPreferences {
         // A throw ends commit() before SharedPreferencesImpl would notify anyone.
         if (failure is Failure.Throw) throw failure.error
         // Otherwise listeners hear about the change whether or not it reached the disk:
-        // null for a clear, then each changed key, the last one first.
-        if (clear) toNotify.forEach { it.onSharedPreferenceChanged(this, null) }
+        // null for a clear (see reportsClear), then each changed key, the last one first.
+        if (clear && reportsClear) toNotify.forEach { it.onSharedPreferenceChanged(this, null) }
         for (key in keysModified.asReversed()) toNotify.forEach { it.onSharedPreferenceChanged(this, key) }
         return failure == null
     }

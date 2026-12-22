@@ -205,10 +205,12 @@ fun OneKeyNavGraph(
     // back stack - popping it on unlock returns the user to whatever they were on.
     // When disabled we drop the back stack so unlock lands on Vault. A finished sign-up
     // stays either way: its own view model, the one its destination gets below, tells.
+    // Once no vault exists, after "Delete vault", a new sign-up replaces every screen.
     val context = LocalContext.current
     LockScreenRedirect(
         navController = navController,
         vaultOpen = appViewModel.vaultOpen,
+        vaultExists = appViewModel.vaultExists,
         signUpState = { onboarding ->
             ViewModelProvider(onboarding, HiltViewModelFactory(context, onboarding))[AuthViewModel::class.java].state
         },
@@ -490,11 +492,6 @@ fun OneKeyNavGraph(
                         showBack = false,
                         onSetupPin = { navController.navigate(Screen.SetupPin.route) },
                         onChangePassword = { navController.navigate(Screen.ChangePassword.route) },
-                        onVaultReset = {
-                            navController.navigate(Screen.Onboarding.route) {
-                                popUpTo(navController.graph.id) { inclusive = true }
-                            }
-                        },
                         onGeneral = { navController.navigate(Screen.SettingsGeneral.route) },
                         onSecurity = { navController.navigate(Screen.SettingsSecurity.route) },
                         onAutofill = { navController.navigate(Screen.SettingsAutofill.route) },

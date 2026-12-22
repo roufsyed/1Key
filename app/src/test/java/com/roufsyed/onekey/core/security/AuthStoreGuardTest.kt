@@ -333,6 +333,29 @@ class AuthStoreGuardTest {
         assertEquals("disk", emptyMap<String, Any>(), prefs.onDisk())
     }
 
+    /**
+     * In the app no listener of the store hears a clear (EncryptedSharedPreferences), so the
+     * guard counts the saves that clear the store, and only those that reach storage.
+     */
+    @Test fun clears_countsTheClearingSavesThatReachStorage() {
+        seed(before)
+        assertEquals("At the start", 0, guard.clears.value)
+
+        assertTrue(guard.commit(changeEverything()))
+        assertEquals("A save that clears nothing", 0, guard.clears.value)
+
+        assertTrue(guard.commit(AuthChanges().clearAll()))
+        assertEquals("A clear", 1, guard.clears.value)
+
+        seed(before)
+        prefs.failNextCommit()
+        assertFalse(guard.commit(AuthChanges().clearAll()))
+        assertEquals("A clear that failed", 1, guard.clears.value)
+
+        assertThrows(AuthFailure.AuthStateReadOnly::class.java) { guard.commit(AuthChanges().clearAll()) }
+        assertEquals("A clear that was refused", 1, guard.clears.value)
+    }
+
     @Test fun saveOnAnotherThread_waitsForTheUndo_thenRefused() {
         seed(before)
         // The other save's result, or what it threw.

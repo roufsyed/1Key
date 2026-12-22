@@ -14,11 +14,14 @@ import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Whether the screen at [route] may be on top while the vault is locked. [previousRoute] is
  * the screen under it. Any screen not named here needs an open vault, also one added later.
+ * While no vault exists, [mayShowWithoutVault] decides instead.
  *
  * - The Lock screen itself.
  * - Onboarding, until its sign-up is finished ([signUpFinished]). Until then there is no vault, or
@@ -38,13 +41,32 @@ internal fun mayShowWhileLocked(route: String?, previousRoute: String?, signUpFi
 }
 
 /**
+ * Whether the screen at [route] may be on top while no vault exists. [previousRoute] is the screen
+ * under it. Only the sign-up, which makes a vault, and the Secret Key scanner that it opens over
+ * itself for a restore. Every other screen needs a vault, also one added later, and so does the
+ * Lock screen: without a vault there is nothing to unlock. No route: no screen is up yet, so there
+ * is nothing to replace.
+ */
+internal fun mayShowWithoutVault(route: String?, previousRoute: String?): Boolean = when (route) {
+    null, Screen.Onboarding.route -> true
+    Screen.SecretKeyImportScanner.route -> previousRoute == Screen.Onboarding.route
+    else -> false
+}
+
+/**
  * Goes to the Lock screen whenever the vault is locked and the screen on top needs it open (see
  * [mayShowWhileLocked]), however it got there: a lock, a back stack restored after Android
  * closed the app, a sign-up that finished after its vault had locked, the end of onboarding, an
- * unlock that a new lock overtook, or another screen that popped itself. While the app is in the
- * background it waits, and it checks again on return.
+ * unlock that a new lock overtook, or another screen that popped itself.
+ *
+ * Goes to the sign-up instead whenever no vault exists and the screen on top is not part of it
+ * (see [mayShowWithoutVault]): after "Delete vault", whose lock brings up the Lock screen while the
+ * delete runs, and on a back stack that Android restored after the vault was gone. Once it has
+ * read that no vault exists, it brings up no Lock screen, and the sign-up takes the place of one
+ * that is up. While the app is in the background it waits, and it checks again on return.
  *
  * @param vaultOpen the vault's own state. A copy of it could still say locked right after an unlock.
+ * @param vaultExists whether a vault exists, from the auth store itself (AuthRepository.isSetupComplete).
  * @param signUpState the state of the sign-up that an onboarding entry shows, from the entry's own
  *   view model: a copy that the screen keeps stands still in the background.
  * @param keepBackStack whether the screens stay in place under the Lock screen, so that the
@@ -56,16 +78,19 @@ internal fun mayShowWhileLocked(route: String?, previousRoute: String?, signUpFi
 internal fun LockScreenRedirect(
     navController: NavController,
     vaultOpen: Flow<Boolean>,
+    vaultExists: Flow<Boolean>,
     signUpState: (NavBackStackEntry) -> StateFlow<AuthUiState>,
     keepBackStack: suspend () -> Boolean,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentSignUpState by rememberUpdatedState(signUpState)
     val currentKeepBackStack by rememberUpdatedState(keepBackStack)
-    LaunchedEffect(navController, vaultOpen, lifecycleOwner) {
+    LaunchedEffect(navController, vaultOpen, vaultExists, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            launch { navController.showSignUpWhenNoVault(vaultExists) }
             navController.showLockScreenWhenLocked(
                 vaultOpen = vaultOpen,
+                vaultExists = vaultExists,
                 signUpState = { onboarding -> currentSignUpState(onboarding) },
                 keepBackStack = { currentKeepBackStack() },
             )
@@ -74,28 +99,36 @@ internal fun LockScreenRedirect(
 }
 
 /**
- * The work of [LockScreenRedirect], until it is cancelled. Each decision reads the vault, the
- * sign-up and the back stack as they are at that moment, so it does not matter which change is
- * noticed first: after an unlock the vault is open by the time the Lock screen goes, and a lock
- * that came just before a screen, or before a sign-up finished, is still found.
+ * The Lock screen's part of [LockScreenRedirect], until it is cancelled. Each decision reads the
+ * vault, the sign-up and the back stack as they are at that moment, so it does not matter which
+ * change is noticed first: after an unlock the vault is open by the time the Lock screen goes, and
+ * a lock that came just before a screen, or before a sign-up finished, is still found. It brings
+ * up no Lock screen once it has read that the vault is gone, also when the vault goes while the
+ * setting is read. A vault that goes in the few turns of the main thread between its last read
+ * and the Lock screen gets that Lock screen, and [showSignUpWhenNoVault] then puts the sign-up in
+ * its place.
  */
 internal suspend fun NavController.showLockScreenWhenLocked(
     vaultOpen: Flow<Boolean>,
+    vaultExists: Flow<Boolean>,
     signUpState: (NavBackStackEntry) -> StateFlow<AuthUiState>,
     keepBackStack: suspend () -> Boolean,
 ) {
+    // A vault to unlock: one that exists and is not open.
+    val locked = combine(vaultOpen, vaultExists) { open, exists -> exists && !open }
     fun signUpFinished() = signUpOnTop()?.let { signUpState(it).value } is AuthUiState.SetupComplete
     // Runs again for every screen that comes on top, and for the one that is there at the start.
     currentBackStackEntryFlow.collectLatest {
         // A sign-up finishes without a new screen on top, and its vault can lock before that.
         signUpOnTop()?.let { signUp -> signUpState(signUp).first { it is AuthUiState.SetupComplete } }
         while (topNeedsOpenVault(signUpFinished())) {
-            vaultOpen.first { open -> !open }
+            locked.first { it }
             // Something came up over the Lock screen. It goes, so there is never a second Lock screen.
             if (popBackStack(Screen.Lock.route, inclusive = false)) break
             val keep = keepBackStack()
-            // Reading that takes a moment, and by now the vault can be open or another screen on top.
-            if (vaultOpen.first() || !topNeedsOpenVault(signUpFinished())) continue
+            // Reading that takes a moment, and by now the vault can be open or gone, or another
+            // screen on top.
+            if (!locked.first() || !topNeedsOpenVault(signUpFinished())) continue
             val signUpStays = signUpOnTop() != null
             navigate(Screen.Lock.route) {
                 launchSingleTop = true
@@ -104,6 +137,25 @@ internal suspend fun NavController.showLockScreenWhenLocked(
                 } else if (!keep) {
                     popUpTo(graph.id) { inclusive = false }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * The sign-up's part of [LockScreenRedirect], until it is cancelled. While no vault exists, a screen
+ * on top that [mayShowWithoutVault] does not allow goes, with every screen under it, and a new
+ * sign-up takes their place, as at the first start of the app. A sign-up that is there stays as it
+ * is, with its scanner, also while it makes the vault.
+ */
+internal suspend fun NavController.showSignUpWhenNoVault(vaultExists: Flow<Boolean>) {
+    vaultExists.collectLatest { exists ->
+        if (exists) return@collectLatest
+        // Runs again for every screen that comes on top, and for the one that is there now.
+        currentBackStackEntryFlow.collect {
+            val top = currentBackStackEntry?.destination?.route
+            if (!mayShowWithoutVault(top, previousBackStackEntry?.destination?.route)) {
+                navigate(Screen.Onboarding.route) { popUpTo(graph.id) { inclusive = true } }
             }
         }
     }

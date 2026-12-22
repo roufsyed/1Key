@@ -6,6 +6,10 @@ import com.roufsyed.onekey.core.security.KdfPreset
 import kotlinx.coroutines.flow.Flow
 
 interface AuthRepository {
+    /**
+     * Whether a vault exists: true once a set-up has saved it, false again once [resetVault] or
+     * [clearAll] has cleared the auth store. Emits the stored value, then each change.
+     */
     fun isSetupComplete(): Flow<Boolean>
     suspend fun setupMasterPassword(password: CharArray): AppResult<Unit>
 

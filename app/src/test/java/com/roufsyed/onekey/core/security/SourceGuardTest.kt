@@ -113,6 +113,7 @@ class SourceGuardTest {
             "The redirect", code,
             "LockScreenRedirect(",
             "vaultOpen = appViewModel.vaultOpen",
+            "vaultExists = appViewModel.vaultExists",
             "signUpState = { onboarding ->",
             "ViewModelProvider(onboarding, HiltViewModelFactory(context, onboarding))[AuthViewModel::class.java].state",
             "keepBackStack = appViewModel::keepsScreensOnLock",

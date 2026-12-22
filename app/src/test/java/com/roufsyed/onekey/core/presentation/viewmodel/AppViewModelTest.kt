@@ -44,6 +44,17 @@ class AppViewModelTest {
         assertFalse("The copy has not followed yet", app.isUnlocked.value)
     }
 
+    @Test fun vaultExists_is_the_stored_answer_itself() = runTest(main) {
+        val app = newAppViewModel(vault, FakeUnlockSettings())
+        vault.setUp.value = true
+        assertTrue(app.vaultExists.first())
+
+        // "Delete vault" has cleared the auth store.
+        vault.setUp.value = false
+
+        assertFalse(app.vaultExists.first())
+    }
+
     @Test fun keepsScreensOnLock_is_the_stored_setting_and_not_the_copy_that_follows_it() = runTest(main) {
         val app = newAppViewModel(
             vault,

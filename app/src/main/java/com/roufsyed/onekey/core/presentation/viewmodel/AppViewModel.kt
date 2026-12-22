@@ -41,6 +41,9 @@ class AppViewModel @Inject constructor(
     /** Whether the vault is open, from the vault itself: [isUnlocked] is a copy that follows a moment later. */
     val vaultOpen: Flow<Boolean> = authRepository.isUnlocked()
 
+    /** Whether a vault exists, from the auth store itself: false again once "Delete vault" has cleared it. */
+    val vaultExists: Flow<Boolean> = authRepository.isSetupComplete()
+
     val isShowFavourites: StateFlow<Boolean> = appPrefs.isShowFavourites()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 

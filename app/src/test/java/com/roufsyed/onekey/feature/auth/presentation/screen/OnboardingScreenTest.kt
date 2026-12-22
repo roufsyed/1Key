@@ -799,6 +799,7 @@ class OnboardingScreenTest {
             LockScreenRedirect(
                 navController = controller,
                 vaultOpen = app.vault.isUnlocked(),
+                vaultExists = remember { app.vault.isSetupComplete() },
                 signUpState = { signUp(it).state },
                 keepBackStack = { keepBackStack() },
             )

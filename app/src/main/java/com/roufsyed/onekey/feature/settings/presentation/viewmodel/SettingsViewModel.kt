@@ -30,15 +30,22 @@ import com.roufsyed.onekey.core.security.LockReasonStore
 import com.roufsyed.onekey.core.security.SP_SK_GENERATED_AT
 import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Named
 
 sealed class SettingsEvent {
     data object PinRemoved : SettingsEvent()
     data class PinRemoveConfirmFailed(val attemptsRemaining: Int) : SettingsEvent()
+
+    /**
+     * The vault is deleted. Only a Settings screen that is still on screen gets this, to close
+     * its dialog: the sign-up comes once no vault exists, without it (LockScreenRedirect).
+     */
     data object VaultContentsDeleted : SettingsEvent()
     data class SeedComplete(val count: Int) : SettingsEvent()
     data class TwoFaSeedComplete(val count: Int) : SettingsEvent()
@@ -432,34 +439,45 @@ class SettingsViewModel @Inject constructor(
     /**
      * Wipes the vault only after the user re-enters their master password. Three wrong
      * attempts lock the vault - same policy as the biometric-enable flow.
+     *
+     * Once the user has confirmed, this runs to its end even if this view model is cleared
+     * on the way, which cancels its scope. The delete locks the vault first
+     * ([ResetVaultUseCase]). Without "Pick up where you left off" the Lock screen that comes
+     * up then drops the Settings screen, and this view model with it. With the setting, the
+     * Settings screen stays under the Lock screen until Android closes the activity, or until
+     * the sign-up replaces it, which comes as soon as the auth store is cleared, before the
+     * reset's last steps. The sign-up does not wait for this view model either: it comes once
+     * no vault exists (LockScreenRedirect).
      */
     fun deleteVaultContentsWithVerification(password: CharArray) {
         viewModelScope.launch {
             try {
                 _isVerifyingDeleteVault.value = true
-                when (authRepository.unlockWithPassword(password)) {
-                    is AppResult.Success -> {
-                        deleteVaultAttempts = 0
-                        when (val result = resetVaultUseCase()) {
-                            is AppResult.Success -> _event.emit(SettingsEvent.VaultContentsDeleted)
-                            is AppResult.Error -> _event.emit(
-                                SettingsEvent.Error(result.message ?: "Failed to delete vault")
-                            )
-                        }
-                    }
-                    is AppResult.Error -> {
-                        deleteVaultAttempts++
-                        if (deleteVaultAttempts >= MAX_BIOMETRIC_ATTEMPTS) {
+                withContext(NonCancellable) {
+                    when (authRepository.unlockWithPassword(password)) {
+                        is AppResult.Success -> {
                             deleteVaultAttempts = 0
-                            lockReasonStore.set(LockReason.TooManyFailedAttempts("vault deletion"))
-                            authRepository.lock()
-                            _event.emit(SettingsEvent.VaultLocked)
-                        } else {
-                            _event.emit(
-                                SettingsEvent.DeleteVaultConfirmFailed(
-                                    attemptsRemaining = MAX_BIOMETRIC_ATTEMPTS - deleteVaultAttempts,
+                            when (val result = resetVaultUseCase()) {
+                                is AppResult.Success -> _event.emit(SettingsEvent.VaultContentsDeleted)
+                                is AppResult.Error -> _event.emit(
+                                    SettingsEvent.Error(result.message ?: "Failed to delete vault")
                                 )
-                            )
+                            }
+                        }
+                        is AppResult.Error -> {
+                            deleteVaultAttempts++
+                            if (deleteVaultAttempts >= MAX_BIOMETRIC_ATTEMPTS) {
+                                deleteVaultAttempts = 0
+                                lockReasonStore.set(LockReason.TooManyFailedAttempts("vault deletion"))
+                                authRepository.lock()
+                                _event.emit(SettingsEvent.VaultLocked)
+                            } else {
+                                _event.emit(
+                                    SettingsEvent.DeleteVaultConfirmFailed(
+                                        attemptsRemaining = MAX_BIOMETRIC_ATTEMPTS - deleteVaultAttempts,
+                                    )
+                                )
+                            }
                         }
                     }
                 }
