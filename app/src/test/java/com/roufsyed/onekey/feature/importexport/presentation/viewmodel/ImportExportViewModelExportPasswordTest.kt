@@ -102,6 +102,10 @@ import java.io.ByteArrayOutputStream
  * nothing reaches the file the user picked, and no passkey is marked backed
  * up. They run that round-trip through the real export use case and
  * exporter, with [TestCrypto] in place of Argon2id.
+ *
+ * The tests after them pin the message after an encrypted export, through
+ * the same round-trip: it names the Secret Key and where to find it exactly
+ * when the backup it saved needs the Secret Key to restore.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -294,6 +298,35 @@ class ImportExportViewModelExportPasswordTest {
         assertEquals("FLAGS bit 0 must say that the Secret Key is needed", 0x01.toByte(), backup[10])
         assertEquals(listOf(listOf(PASSKEY_ID)), passkeys.markedBackedUp)
     }
+
+    // ── The message after an encrypted export ────────────────────────────────
+
+    @Test
+    fun the_message_after_an_encrypted_export_names_the_secret_key_while_it_is_on() = runBlocking {
+        auth.secretKeyEnabled = true
+        val saved = givenAnEntryWithAPasskeyAndAPickedFile()
+        val holder = SecretKeyHolder()
+        holder.setBytes(ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it + 1).toByte() })
+        val vm = buildVm(exporter = VaultExporterImpl(TestCrypto(), holder))
+
+        exportEncryptedAndWait(vm)
+
+        assertEquals("The backup needs the Secret Key", 0x01.toByte(), saved.toByteArray()[10])
+        assertEquals(ImportExportUiState.Success(SAVED_WITH_SECRET_KEY_TEXT), vm.uiState.value)
+    }
+
+    @Test
+    fun the_message_after_an_encrypted_export_names_only_the_master_password_while_the_secret_key_is_off() =
+        runBlocking {
+            auth.secretKeyEnabled = false
+            val saved = givenAnEntryWithAPasskeyAndAPickedFile()
+            val vm = buildVm(exporter = VaultExporterImpl(TestCrypto(), SecretKeyHolder()))
+
+            exportEncryptedAndWait(vm)
+
+            assertEquals("The backup needs only the master password", 0x00.toByte(), saved.toByteArray()[10])
+            assertEquals(ImportExportUiState.Success(SAVED_WITHOUT_SECRET_KEY_TEXT), vm.uiState.value)
+        }
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
@@ -587,6 +620,14 @@ class ImportExportViewModelExportPasswordTest {
         /** The owner's approved text, verbatim (plan section 10, owner decisions 2026-12-17). */
         const val SECRET_KEY_NOT_LOADED_TEXT =
             "1Key couldn't load your Secret Key. Unlock with your master password, then try again."
+
+        /** The second sentence is the owner's approved text, verbatim (plan section 10, EX1, 2026-12-22). */
+        const val SAVED_WITH_SECRET_KEY_TEXT = "Your encrypted backup has been saved successfully. " +
+            "Keep it somewhere safe - you'll need your master password and your Secret Key (it's on your Emergency Kit) to restore from it."
+
+        /** The message as it was before EX1, unchanged while the Secret Key is off. */
+        const val SAVED_WITHOUT_SECRET_KEY_TEXT = "Your encrypted backup has been saved successfully. " +
+            "Keep it somewhere safe - you'll need your master password to restore from it."
 
         const val PASSKEY_ID = "pk-1"
     }

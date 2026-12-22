@@ -213,9 +213,13 @@ class ImportCompletePageTest {
         }
         val credentials = InMemoryCredentialRepository(vault)
         // The import never asks whether the vault is open. A locked one keeps AutoLockManager's
-        // timers off, which would read the settings that these tests leave unused().
+        // timers off, which would read the settings that these tests leave unused(). The view
+        // model reads whether the Secret Key is on, for the note under "Encrypt export": here it
+        // is off.
         val lockedVault = object : AuthRepository by unused() {
             override fun isUnlocked(): Flow<Boolean> = flowOf(false)
+            override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
+            override suspend fun isSecretKeyEnabled(): Boolean = false
         }
         val settings = object : AppPreferencesRepository by unused() {
             override fun isSyncEnabled(): Flow<Boolean> = flowOf(false)

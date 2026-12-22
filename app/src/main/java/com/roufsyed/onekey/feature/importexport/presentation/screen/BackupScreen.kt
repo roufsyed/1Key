@@ -299,8 +299,14 @@ fun BackupScreen(
             }
 
             if (encryptExport) {
+                val secretKeyEnabled by viewModel.secretKeyEnabled.collectAsStateWithLifecycle()
                 Text(
-                    "Encrypted with AES-256-GCM. You'll need your master password to restore from this backup.",
+                    if (secretKeyEnabled) {
+                        "Encrypted with AES-256-GCM. You'll need your master password and your Secret Key " +
+                            "(it's on your Emergency Kit) to restore from this backup."
+                    } else {
+                        "Encrypted with AES-256-GCM. You'll need your master password to restore from this backup."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )

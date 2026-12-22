@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -118,6 +119,23 @@ class ImportExportViewModel @Inject constructor(
      */
     val syncEnabled: StateFlow<Boolean> = appPreferencesRepository.isSyncEnabled()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+
+    /**
+     * Whether the Secret Key is on, for the note the Backup screen shows while encryption is
+     * on: while it is on, an encrypted export needs it to restore as well.
+     *
+     * Read with [AuthRepository.isSecretKeyEnabled], as the export reads it. That read waits
+     * while auth state is being changed, so it gives what a finished change left; the value
+     * that [AuthRepository.observeIsSecretKeyEnabled] emits can also be that of a save that
+     * failed, before the guard has undone it. That flow only says when to read: first when this
+     * view model is created, then after each change it reports, so a Secret Key turned on or
+     * off while the Backup screen is open changes the note once the change has finished. False,
+     * the note without the Secret Key, until the first read is done, which also waits for a
+     * change that is still running when this view model is created.
+     */
+    val secretKeyEnabled: StateFlow<Boolean> = authRepository.observeIsSecretKeyEnabled()
+        .map { authRepository.isSecretKeyEnabled() }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     // Held between "file picked" and "password submitted / cancelled".
     private var pendingImportFile: File? = null
@@ -208,9 +226,17 @@ class ImportExportViewModel @Inject constructor(
                             context.contentResolver.openOutputStream(uri)
                                 ?.use { out -> tmpFile.inputStream().use { it.copyTo(out) } }
                         }
+                        // While the Secret Key is on, the backup is locked with it as well: the
+                        // export reads this same setting (ExportVaultUseCase).
+                        val needsSecretKey = authRepository.isSecretKeyEnabled()
                         _uiState.value = ImportExportUiState.Success(
                             "Your encrypted backup has been saved successfully. " +
-                            "Keep it somewhere safe - you'll need your master password to restore from it."
+                            if (needsSecretKey) {
+                                "Keep it somewhere safe - you'll need your master password and your " +
+                                    "Secret Key (it's on your Emergency Kit) to restore from it."
+                            } else {
+                                "Keep it somewhere safe - you'll need your master password to restore from it."
+                            }
                         )
                     }
                     is AppResult.Error ->
