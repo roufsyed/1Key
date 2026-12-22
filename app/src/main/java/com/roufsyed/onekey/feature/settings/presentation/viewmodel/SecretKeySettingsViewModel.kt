@@ -84,15 +84,20 @@ enum class SecretKeyStorageTier { UNKNOWN, STRONGBOX, TEE, SOFTWARE }
  *
  *  - [isPresent] - true when SP_SECRET_KEY_ENABLED is set. Cold-start
  *    reflects what the wrapper sees after [SecretKeyKeystoreWrapper.activeBlob].
- *  - [generationDateMs] - wall-clock ms epoch when this SK was last
- *    generated (enable or rotate). Null when the feature has never been
- *    enabled on this install.
+ *  - [generationDateMs] - wall-clock ms epoch when this SK took effect (the
+ *    sign-up, an enable or a rotate). Null when none is stored, as after a
+ *    Disable, a restore or a sign-up of an older version
+ *    ([isEmergencyKitUpToDate] lists every case).
  *  - [lastKitDownloadAtMs] - wall-clock ms epoch of the most recent
  *    Emergency Kit save. Null when no save has occurred yet.
  *  - [storageBacking] - resolved tier for the SK Keystore alias.
- *  - [kitNotYetSavedAfterRotation] - true when [generationDateMs] is more
- *    recent than [lastKitDownloadAtMs]. Drives the post-rotate "save a new
- *    kit" banner; cleared by a subsequent save.
+ *  - [kitNotYetSavedAfterRotation] - true while SK is on and no kit saved
+ *    on this device is known to hold it ([isEmergencyKitUpToDate], from the
+ *    two times and the generation of the SK in use): after a sign-up or a
+ *    restore with an SK, an enable or a rotate, until a kit is saved. False
+ *    while SK is on only when [lastKitDownloadAtMs] is set. The status card
+ *    of the Secret Key screen shows this same verdict, so the card and the
+ *    reminder cannot disagree.
  *  - [corruptionDetected] - true when the wrapper reports the active blob
  *    is present but unwrapping fails (Keystore wiped under us, etc.).
  *    Cosmetic flag; the unlock path also surfaces a separate error.
@@ -365,8 +370,7 @@ class SecretKeySettingsViewModel @Inject constructor(
             val lastKitDownloadAtMs =
                 if (unsaved != null) null else readLongOrNull(SP_SK_LAST_KIT_DOWNLOAD_AT)
             val kitNotYetSavedAfterRotation = isPresent &&
-                generationDateMs != null &&
-                (lastKitDownloadAtMs == null || lastKitDownloadAtMs < generationDateMs)
+                !isEmergencyKitUpToDate(generationDateMs, lastKitDownloadAtMs, wrapper.activeVersion())
             val corruptionDetected = isPresent && runCatching { wrapper.activeBlob() }
                 .getOrNull() == null
             val storageBacking = if (isPresent) resolveStorageTier() else SecretKeyStorageTier.UNKNOWN

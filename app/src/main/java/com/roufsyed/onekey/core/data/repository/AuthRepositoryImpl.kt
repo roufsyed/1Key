@@ -39,6 +39,8 @@ import com.roufsyed.onekey.core.security.SP_SECRET_KEY_ENABLED
 import com.roufsyed.onekey.core.security.SP_SECRET_KEY_WRAPPED
 import com.roufsyed.onekey.core.security.SP_SETUP_COMPLETE
 import com.roufsyed.onekey.core.security.SP_SK_ACTIVE_ALIAS_VERSION
+import com.roufsyed.onekey.core.security.SP_SK_GENERATED_AT
+import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
 import com.roufsyed.onekey.core.security.SP_SK_OPTED_OUT
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT_V2
@@ -445,7 +447,15 @@ class AuthRepositoryImpl @Inject constructor(
                     .putInt(SP_KDF_VERSION, KDF_ARGON2ID)
                     .putBoolean(SP_SECRET_KEY_ENABLED, true)
                     .putString(SP_SECRET_KEY_WRAPPED, wrappedSkBlob)
-                    .putInt(SP_SK_ACTIVE_ALIAS_VERSION, skAliasVersion),
+                    .putInt(SP_SK_ACTIVE_ALIAS_VERSION, skAliasVersion)
+                    // The time this Secret Key takes effect, and no Emergency Kit
+                    // saved for it yet, as Enable and Rotate in Settings store them
+                    // for theirs. Settings > Secret Key shows the time as the
+                    // generation date, and counts a kit saved at or after it, such
+                    // as the one the next page of the sign-up saves, as holding
+                    // this Secret Key.
+                    .putLong(SP_SK_GENERATED_AT, System.currentTimeMillis())
+                    .remove(SP_SK_LAST_KIT_DOWNLOAD_AT),
             )
 
             password.fill(' ')
@@ -546,7 +556,12 @@ class AuthRepositoryImpl @Inject constructor(
             // version, SK flag, and wrapped SK blob all land atomically.
             // Process death between writes would otherwise brick the next
             // unlock. As in setupMasterPassword, the vault opens only after the
-            // save reached storage.
+            // save reached storage. Unlike setupMasterPasswordWithSecretKey, it
+            // stores no generation time (SP_SK_GENERATED_AT): this Secret Key was
+            // made before the backup, at a time this device does not know.
+            // Settings > Secret Key then shows no generation date, and counts an
+            // Emergency Kit saved on this device as holding it until a rotate
+            // replaces it.
             save(
                 AuthChanges()
                     .putBoolean(SP_SETUP_COMPLETE, true)
@@ -559,7 +574,11 @@ class AuthRepositoryImpl @Inject constructor(
                     // The user just demonstrated they have the SK from the kit; a
                     // previously-set opt-out flag (from a different vault on the
                     // same device) would now be stale.
-                    .remove(SP_SK_OPTED_OUT),
+                    .remove(SP_SK_OPTED_OUT)
+                    // Likewise a generation time or an Emergency Kit time saved
+                    // before this set-up, which would describe another Secret Key.
+                    .remove(SP_SK_GENERATED_AT)
+                    .remove(SP_SK_LAST_KIT_DOWNLOAD_AT),
             )
 
             password.fill(' ')

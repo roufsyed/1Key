@@ -247,7 +247,8 @@ fun SettingsSecretKeyScreen(
             if (state.isPresent) {
                 EnabledStateContent(
                     generationDateMs = state.generationDateMs,
-                    lastKitDownloadAtMs = state.lastKitDownloadAtMs,
+                    upToDateKitSavedAtMs = state.lastKitDownloadAtMs
+                        .takeUnless { state.kitNotYetSavedAfterRotation },
                     storageBacking = state.storageBacking,
                     isBusy = isBusy,
                     onRotate = {
@@ -415,19 +416,20 @@ private fun DisabledStateContent(
 @Composable
 private fun EnabledStateContent(
     generationDateMs: Long?,
-    lastKitDownloadAtMs: Long?,
+    upToDateKitSavedAtMs: Long?,
     storageBacking: SecretKeyStorageTier,
     isBusy: Boolean,
     onRotate: () -> Unit,
     onDisable: () -> Unit,
     onRedownloadKit: () -> Unit,
 ) {
-    // "Up to date" means a kit save exists AND is at least as recent
-    // as the most recent generation (enable or rotate). Anything older
-    // is staler than the active SK and would not protect new backups.
-    val kitUpToDate = lastKitDownloadAtMs != null &&
-        generationDateMs != null &&
-        lastKitDownloadAtMs >= generationDateMs
+    // upToDateKitSavedAtMs: when the kit saved last was saved, while that kit
+    // is known to hold the active SK, and null while a kit is still to be
+    // saved. The view model decides it once (isEmergencyKitUpToDate) and asks
+    // for a kit by the same verdict (SecretKeyUiState.kitNotYetSavedAfterRotation),
+    // so the card and the reminder cannot disagree. An older kit holds an SK
+    // that a rotate replaced, and cannot restore the backups made since.
+    val kitUpToDate = upToDateKitSavedAtMs != null
 
     // Unified status card. Three sub-states keyed on the SK + kit pair:
     //   A.1 - kit current  -> title "Secret Key Protection Enabled"
@@ -474,8 +476,8 @@ private fun EnabledStateContent(
                 }
                 KeyValueRow(
                     "Emergency Kit:",
-                    if (kitUpToDate) {
-                        "Exported ${formatGenerationDate(lastKitDownloadAtMs!!)}"
+                    if (upToDateKitSavedAtMs != null) {
+                        "Exported ${formatGenerationDate(upToDateKitSavedAtMs)}"
                     } else {
                         "Not yet exported"
                     },

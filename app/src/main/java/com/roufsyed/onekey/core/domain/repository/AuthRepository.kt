@@ -20,6 +20,9 @@ interface AuthRepository {
      *    and persists the active wrapped blob.
      *  - Flips `SP_SECRET_KEY_ENABLED` to true so subsequent unlocks derive
      *    the verifier as `Argon2id(MP || SK, salt, params)`.
+     *  - Stores the time [secretKey] takes effect and leaves no Emergency Kit
+     *    time stored, in the same save: Settings > Secret Key shows the time
+     *    as the generation date and counts a kit saved at or after it.
      *  - Installs [secretKey] into the in-memory holder so the unlocked
      *    session can render the Emergency Kit, write V5 backups, etc.
      *  - Sets the vault key on [com.roufsyed.onekey.core.security.VaultKeyHolder] just
@@ -76,6 +79,8 @@ interface AuthRepository {
      *    blob into [SP_SECRET_KEY_WRAPPED].
      *  - Flips `SP_SECRET_KEY_ENABLED=true` so subsequent unlocks derive
      *    the verifier with the SK mixed in.
+     *  - Leaves no generation time and no Emergency Kit time stored: the SK
+     *    was made before the backup, at a time this device does not know.
      *  - Installs [secretKey] into [com.roufsyed.onekey.core.security.SecretKeyHolder]
      *    so the unlocked session can write fresh V5 exports.
      *  - Calls [setupMasterPassword] internally to set the vault key, salt,

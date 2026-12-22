@@ -218,10 +218,11 @@ class SettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     /**
-     * Wall-clock ms epoch when this SK was last generated (Enable or
-     * Rotate). `null` when the feature has never been enabled on this
-     * install. The Security row's "Generated <date>" suffix consults this
-     * directly so it stays in sync with [isSecretKeyOn].
+     * Wall-clock ms epoch when this SK took effect (the sign-up, Enable or
+     * Rotate). `null` when none is stored, as for a vault whose SK came from
+     * a restore or from a sign-up that did not store the time yet. The
+     * Security row's "Generated <date>" suffix consults this directly so it
+     * stays in sync with [isSecretKeyOn].
      */
     val secretKeyGeneratedAt: StateFlow<Long?> = authPrefs.watchLongOrNull(SP_SK_GENERATED_AT)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)

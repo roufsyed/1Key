@@ -167,20 +167,27 @@ internal const val SP_SK_PENDING_ALIAS_VERSION = "sk_pending_alias_version"
 internal const val SP_SK_OPTED_OUT = "sk_opted_out"
 
 /**
- * SharedPreferences key for the wall-clock timestamp (ms epoch) of the
- * fresh-SK generation event. Lets the Secret Key screen render "Generated
- * <date>" so a user knows roughly when this SK was minted.
+ * SharedPreferences key for the wall-clock timestamp (ms epoch) at which
+ * the SK in use took effect. The sign-up with an SK and Settings' Enable
+ * and Rotate store it; a restore with an SK, Disable and "Delete vault"
+ * remove it. Lets the Secret Key screen render "Generated <date>" so a
+ * user knows roughly when this SK was minted, and the screen counts an
+ * Emergency Kit saved at or after it as holding this SK
+ * (isEmergencyKitUpToDate, which also covers a vault without it).
  *
- * The flag is wall-clock, not monotonic. A device-time backjump would
- * surface as a "Generated in the future" subtitle; that is cosmetic only -
- * the SK itself is unaffected by clock skew.
+ * The timestamp is wall-clock, not monotonic. A device-time backjump would
+ * surface as a "Generated in the future" subtitle, and a kit saved before
+ * the clock passes this time again does not count as holding this SK. The
+ * SK itself is unaffected by clock skew.
  */
 internal const val SP_SK_GENERATED_AT = "sk_generated_at"
 
 /**
  * SharedPreferences key for the wall-clock timestamp of the most recent
- * successful Emergency Kit save (PDF written to a user-chosen URI). The
- * post-rotate banner reads this against [SP_SK_GENERATED_AT] to decide
- * whether the user has saved a fresh kit since the last rotate.
+ * successful Emergency Kit save on this device (PDF written to a
+ * user-chosen URI). Enable, Rotate, Disable, both set-ups with an SK and
+ * "Delete vault" remove it. The Secret Key screen decides from it, from
+ * [SP_SK_GENERATED_AT] and from [SP_SK_ACTIVE_ALIAS_VERSION] whether the
+ * kit saved last holds the SK in use (isEmergencyKitUpToDate).
  */
 internal const val SP_SK_LAST_KIT_DOWNLOAD_AT = "sk_last_kit_download_at"
