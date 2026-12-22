@@ -33,12 +33,15 @@ import com.roufsyed.onekey.feature.secretkey.scan.bytesToCanonicalSk
 import com.roufsyed.onekey.feature.secretkey.scan.formatCanonicalSkForPrint
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.KeyStore
@@ -184,6 +187,21 @@ sealed class SecretKeySettingsEvent {
  * biometric budget. The two counters share the lockout policy (vault
  * locks on the third strike) but the budgets are independent.
  *
+ * # A lock during a change
+ *
+ * A lock can close the Secret Key screen while an enable, disable or rotate
+ * runs (unless "Pick up where you left off" is on, the screens are dropped
+ * when the Lock screen comes up), and that cancels this view model's scope.
+ * The use cases still finish a change that has started and return its
+ * result. So each success path saves the change's metadata before anything
+ * that can suspend, and the Secret Key screen that opens next shows what the
+ * change left, including the reminder to save a kit for a new Secret Key.
+ * Everything after that save is for the screen, so a success path whose
+ * scope was cancelled stops right after it: an enable or a rotate zeroes the
+ * new Secret Key it got back without making a printed form of it, and none
+ * refreshes [state] or sends an event. A failure that comes back to a
+ * cancelled scope is not handled ([handleTransitionError]).
+ *
  * # Memory hygiene
  *
  * All three use cases zero the master-password CharArray in their finally
@@ -193,10 +211,10 @@ sealed class SecretKeySettingsEvent {
  * against a future use-case refactor that drops its own finally.
  *
  * The fresh SK ByteArray returned by Enable / Rotate is consumed inline by
- * [bytesToCanonicalSk] and zeroed before the function returns. The
- * canonical printed-form String emitted to the screen does NOT contain
- * the raw bytes; it carries the Crockford base32 encoding which is what
- * the user sees on the PDF.
+ * [bytesToCanonicalSk], or not at all when the scope was cancelled, and
+ * zeroed before the function returns. The canonical printed-form String
+ * emitted to the screen does NOT contain the raw bytes; it carries the
+ * Crockford base32 encoding which is what the user sees on the PDF.
  */
 @HiltViewModel
 class SecretKeySettingsViewModel @Inject constructor(
@@ -265,8 +283,9 @@ class SecretKeySettingsViewModel @Inject constructor(
      * [KitSecretKeyPreview.Loading]. [refreshCanonicalKitPrintedForm] sets it from what the
      * holder holds then. The save prompt calls that in a LaunchedEffect each time it enters
      * composition, and the onboarding kit page follows the vault with
-     * [followVaultForKitPreview]. A successful enable or rotate sets the new Secret Key. A
-     * successful disable sets Loading again, and so does the end of the onboarding kit page.
+     * [followVaultForKitPreview]. A successful enable or rotate sets the new Secret Key, and a
+     * successful disable sets Loading again, unless this view model was cleared before the change
+     * ended. The end of the onboarding kit page sets Loading as well.
      */
     val kitSecretKeyPreview: StateFlow<KitSecretKeyPreview> = _kitSecretKeyPreview.asStateFlow()
 
@@ -476,6 +495,8 @@ class SecretKeySettingsViewModel @Inject constructor(
      * On success records the generation timestamp, refreshes [state], and
      * emits [SecretKeySettingsEvent.EnableSucceeded] so the screen can
      * navigate to [com.roufsyed.onekey.feature.settings.presentation.screen.EmergencyKitSavePromptScreen].
+     * The timestamp is recorded also when a lock closed the screen meanwhile
+     * (see "A lock during a change" in the class KDoc).
      *
      * @param password caller-owned CharArray. The VM zeros it in finally.
      */
@@ -486,6 +507,9 @@ class SecretKeySettingsViewModel @Inject constructor(
                 _isBusy.value = true
                 when (val result = enableUseCase(password)) {
                     is AppResult.Success -> {
+                        // Nothing from here to the metadata save suspends, so
+                        // the save runs also when a lock cancelled this scope
+                        // meanwhile.
                         authAttemptsStore.resetSecretKey()
                         // Stamp the generation timestamp. The post-success
                         // SP commit in the migrator does not write this -
@@ -499,6 +523,12 @@ class SecretKeySettingsViewModel @Inject constructor(
                                 .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
                                 .remove(SP_SK_OPTED_OUT),
                         )
+                        // The rest is for the screen. When this scope was
+                        // cancelled meanwhile, the screen is gone: stop here.
+                        if (!isActive) {
+                            result.data.fill(0)
+                            return@launch
+                        }
                         _kitSecretKeyPreview.value = KitSecretKeyPreview.Loaded(
                             formatCanonicalSkForPrint(bytesToCanonicalSk(result.data)),
                         )
@@ -522,7 +552,9 @@ class SecretKeySettingsViewModel @Inject constructor(
     /**
      * Runs [SecretKeyDisableUseCase] with the user-supplied master password.
      * On success clears the generation / kit-download timestamps, marks
-     * the opted-out flag, and refreshes [state].
+     * the opted-out flag, and refreshes [state]. The timestamps and the flag
+     * are saved also when a lock closed the screen meanwhile (see "A lock
+     * during a change" in the class KDoc).
      */
     fun disable(password: CharArray) {
         if (_isBusy.value) return
@@ -531,6 +563,9 @@ class SecretKeySettingsViewModel @Inject constructor(
                 _isBusy.value = true
                 when (val result = disableUseCase(password)) {
                     is AppResult.Success -> {
+                        // Nothing from here to the metadata save suspends, so
+                        // the save runs also when a lock cancelled this scope
+                        // meanwhile.
                         authAttemptsStore.resetSecretKey()
                         val saved = saveSecretKeyMetadata(
                             AuthChanges()
@@ -538,6 +573,9 @@ class SecretKeySettingsViewModel @Inject constructor(
                                 .remove(SP_SK_LAST_KIT_DOWNLOAD_AT)
                                 .putBoolean(SP_SK_OPTED_OUT, true),
                         )
+                        // The rest is for the screen. When this scope was
+                        // cancelled meanwhile, the screen is gone: stop here.
+                        if (!isActive) return@launch
                         _kitSecretKeyPreview.value = KitSecretKeyPreview.Loading
                         refreshState(if (saved) null else UnsavedMetadata(generatedAtMs = null, optedOut = true))
                         _event.emit(SecretKeySettingsEvent.DisableSucceeded)
@@ -557,7 +595,9 @@ class SecretKeySettingsViewModel @Inject constructor(
      * Runs [SecretKeyRotateUseCase] with the user-supplied master password.
      * On success the new generation timestamp is written and the
      * kit-download timestamp is cleared, so [SecretKeyUiState.kitNotYetSavedAfterRotation]
-     * flips true until the user saves a fresh kit.
+     * flips true until the user saves a fresh kit. Both are saved also when
+     * a lock closed the screen meanwhile (see "A lock during a change" in the
+     * class KDoc).
      */
     fun rotate(password: CharArray) {
         if (_isBusy.value) return
@@ -566,6 +606,9 @@ class SecretKeySettingsViewModel @Inject constructor(
                 _isBusy.value = true
                 when (val result = rotateUseCase(password)) {
                     is AppResult.Success -> {
+                        // Nothing from here to the metadata save suspends, so
+                        // the save runs also when a lock cancelled this scope
+                        // meanwhile.
                         authAttemptsStore.resetSecretKey()
                         val generatedAt = System.currentTimeMillis()
                         val saved = saveSecretKeyMetadata(
@@ -573,6 +616,12 @@ class SecretKeySettingsViewModel @Inject constructor(
                                 .putLong(SP_SK_GENERATED_AT, generatedAt)
                                 .remove(SP_SK_LAST_KIT_DOWNLOAD_AT),
                         )
+                        // The rest is for the screen. When this scope was
+                        // cancelled meanwhile, the screen is gone: stop here.
+                        if (!isActive) {
+                            result.data.fill(0)
+                            return@launch
+                        }
                         _kitSecretKeyPreview.value = KitSecretKeyPreview.Loaded(
                             formatCanonicalSkForPrint(bytesToCanonicalSk(result.data)),
                         )
@@ -601,8 +650,13 @@ class SecretKeySettingsViewModel @Inject constructor(
      * Any other error message is treated as a generic transition failure
      * and emitted via [SecretKeySettingsEvent.Error] so the screen can
      * snackbar it without consuming the lockout budget.
+     *
+     * A failure that comes back after a lock closed the screen and cancelled
+     * this view model's scope is left unhandled: nothing is counted and
+     * nothing is shown.
      */
     private suspend fun handleTransitionError(error: AppResult.Error) {
+        currentCoroutineContext().ensureActive()
         val message = error.message.orEmpty()
         val isWrongPassword = message.contains("Incorrect master password", ignoreCase = true)
         if (!isWrongPassword) {

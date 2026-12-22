@@ -18,8 +18,8 @@ import javax.inject.Singleton
  *    master-password unlock (`unlockWithPassword`) and, best effort, the PIN
  *    and biometric unlocks (`loadSecretKeyIntoHolderIfEnabled`).
  *    `SecretKeyEnableUseCase` and `SecretKeyRotateUseCase` call it with the
- *    new SK once Secret Key is turned on or rotated. The holder keeps a
- *    defensive copy.
+ *    new SK once Secret Key is turned on or rotated, while the vault is
+ *    open. The holder keeps a defensive copy.
  *  - While the vault is unlocked, the app reads the SK through
  *    [withBytesOrNull], which returns null when no SK is held; [withBytes]
  *    throws instead. The lambda receives the raw 16 bytes; the holder makes
@@ -183,8 +183,9 @@ class SecretKeyHolder internal constructor(
      * `lock()`, `resetVault()` and `clearAll()`. `SecretKeyDisableUseCase`
      * calls it once Secret Key is turned off, without locking the vault: the
      * old SK no longer matches the active verifier, so nothing may use it.
-     * Those callers decide when; this class only owns the zero-and-drop
-     * behaviour itself.
+     * An enable or a rotate calls it when the vault was locked while it put
+     * the new SK in (`holdNewSecretKeyWhileUnlocked`). Those callers decide
+     * when; this class only owns the zero-and-drop behaviour itself.
      *
      * It waits while a reader copies the held SK, never for a reader's
      * block, so a lock stays quick while an export or a kit render runs.

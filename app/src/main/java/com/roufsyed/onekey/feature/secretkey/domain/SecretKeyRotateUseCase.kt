@@ -5,6 +5,11 @@ import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.SecretKeyTransition
+import com.roufsyed.onekey.core.security.VaultKeyHolder
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 import javax.inject.Inject
 
@@ -25,25 +30,35 @@ import javax.inject.Inject
  * Identical contract to [SecretKeyEnableUseCase]:
  *  - Caller's [masterPassword] zeroed in finally.
  *  - Local SK working copy zeroed in finally.
- *  - Holder receives an independent defensive copy of the new SK.
+ *  - While the vault is open, the holder receives an independent defensive
+ *    copy of the new SK ([holdNewSecretKeyWhileUnlocked]).
  *  - Returned ByteArray is a separate defensive copy the caller owns and
  *    MUST zero after rendering the kit.
  *
- * The OLD SK in the holder is zeroed by [SecretKeyHolder.setBytes] (which
- * fills the prior buffer in place before publishing the new one). So even
- * a successful rotate leaves no copy of the previous SK in the holder's
- * heap residency.
+ * The OLD SK in the holder is zeroed in place either way: by
+ * [SecretKeyHolder.setBytes] as the new SK takes its place, or, when a lock
+ * came first, by that lock's [SecretKeyHolder.clear]. So a successful rotate
+ * leaves no copy of the previous SK in the holder.
  */
 class SecretKeyRotateUseCase @Inject constructor(
     private val migrator: KdfMigrator,
     private val holder: SecretKeyHolder,
     private val wrapper: SecretKeyKeystoreWrapper,
+    private val vaultKeyHolder: VaultKeyHolder,
 ) {
 
     /**
      * Generates a fresh SK, runs the Rotate transition, and on success
-     * installs the new SK into the holder. Returns a defensive copy of the
-     * fresh SK so the caller can render a new Emergency Kit.
+     * installs the new SK into the holder while the vault is open. Returns
+     * a defensive copy of the fresh SK so the caller can render a new
+     * Emergency Kit.
+     *
+     * A caller cancelled before the change starts stops it with nothing
+     * changed. Once started, the change runs to its end even when the caller
+     * is cancelled meanwhile, as when a lock closes the Secret Key screen,
+     * and its result still reaches the caller: the migrator's final save
+     * commits all the same, so the steps that follow a success, here and in
+     * the caller, must not be lost.
      *
      * @param masterPassword caller-owned CharArray. Zeroed in finally
      *                       regardless of success or failure.
@@ -59,15 +74,27 @@ class SecretKeyRotateUseCase @Inject constructor(
             SecureRandom().nextBytes(it)
         }
         return try {
-            when (val migrateResult = migrator.runSecretKeyTransition(
-                masterPassword = masterPassword,
-                transition = SecretKeyTransition.Rotate(newSk = skRaw),
-            )) {
+            // A caller cancelled before the change starts stops it here.
+            currentCoroutineContext().ensureActive()
+            // As in SecretKeyEnableUseCase: from here the change runs to its
+            // end whatever happens to the caller. NonCancellable keeps a
+            // cancellation of the caller from stopping it while it waits for
+            // the migrator's thread and the auth lock, and from throwing its
+            // result away on the way back. Nothing below suspends.
+            val migrateResult = withContext(NonCancellable) {
+                migrator.runSecretKeyTransition(
+                    masterPassword = masterPassword,
+                    transition = SecretKeyTransition.Rotate(newSk = skRaw),
+                )
+            }
+            when (migrateResult) {
                 is AppResult.Success -> {
-                    // setBytes zeros the old held buffer in place before
-                    // publishing the new reference, so the OLD SK never
-                    // outlives the rotate by even one allocation cycle.
-                    holder.setBytes(skRaw)
+                    // While the vault is open, setBytes zeroes the old SK
+                    // held in the holder as the new one takes its place.
+                    // Copies made earlier outside the holder, such as a
+                    // reader's own copy while its block runs, are not
+                    // reached by this. After a lock the holder stays empty.
+                    holdNewSecretKeyWhileUnlocked(holder, vaultKeyHolder, skRaw)
                     AppResult.Success(skRaw.copyOf())
                 }
                 is AppResult.Error -> {

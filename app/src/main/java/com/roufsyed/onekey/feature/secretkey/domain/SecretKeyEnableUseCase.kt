@@ -5,14 +5,20 @@ import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.SecretKeyTransition
+import com.roufsyed.onekey.core.security.VaultKeyHolder
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 import javax.inject.Inject
 
 /**
  * Generates a fresh 16-byte Secret Key, stages it via the SK-aware
- * two-phase commit on [KdfMigrator.runSecretKeyTransition], and on success
- * installs the new SK into the in-memory [SecretKeyHolder] so the unlocked
- * session can render the Emergency Kit and write V5 backups.
+ * two-phase commit on [KdfMigrator.runSecretKeyTransition], and on success,
+ * while the vault is open, installs the new SK into the in-memory
+ * [SecretKeyHolder] so the unlocked session can render the Emergency Kit and
+ * write V5 backups.
  *
  * # Why this lives in a use case (and not in the ViewModel)
  *
@@ -33,7 +39,9 @@ import javax.inject.Inject
  *     migrator returns.
  *  2. As the migrator's transient copy inside the wrap step. The wrapper
  *     zeros its own working copy.
- *  3. As the holder's defensive copy, owned by the unlocked session.
+ *  3. As the holder's defensive copy, owned by the unlocked session, when
+ *     the vault is still open as the change ends
+ *     ([holdNewSecretKeyWhileUnlocked]).
  *
  * The caller's [masterPassword] CharArray is zeroed in finally on every
  * branch (success, migrator failure, throw). The use case never stores a
@@ -60,15 +68,23 @@ class SecretKeyEnableUseCase @Inject constructor(
     private val migrator: KdfMigrator,
     private val holder: SecretKeyHolder,
     private val wrapper: SecretKeyKeystoreWrapper,
+    private val vaultKeyHolder: VaultKeyHolder,
 ) {
 
     /**
      * Generates a fresh 128-bit SK from [SecureRandom], hands it to the
      * migrator's two-phase transition, and on success installs the bytes
-     * into the in-memory holder. Returns a defensive copy of the SK so the
-     * caller can render the Emergency Kit; the holder receives its own
-     * independent copy so a subsequent zero on the returned array does not
-     * disturb the live session.
+     * into the in-memory holder while the vault is open. Returns a defensive
+     * copy of the SK so the caller can render the Emergency Kit; the holder
+     * receives its own independent copy so a subsequent zero on the returned
+     * array does not disturb the live session.
+     *
+     * A caller cancelled before the change starts stops it with nothing
+     * changed. Once started, the change runs to its end even when the caller
+     * is cancelled meanwhile, as when a lock closes the Secret Key screen,
+     * and its result still reaches the caller: the migrator's final save
+     * commits all the same, so the steps that follow a success, here and in
+     * the caller, must not be lost.
      *
      * @param masterPassword caller-owned CharArray. Zeroed in finally
      *                       regardless of success or failure.
@@ -86,17 +102,30 @@ class SecretKeyEnableUseCase @Inject constructor(
             SecureRandom().nextBytes(it)
         }
         return try {
-            when (val migrateResult = migrator.runSecretKeyTransition(
-                masterPassword = masterPassword,
-                transition = SecretKeyTransition.Enable(newSk = skRaw),
-            )) {
+            // A caller cancelled before the change starts stops it here.
+            currentCoroutineContext().ensureActive()
+            // From here the change runs to its end, its final save included,
+            // whatever happens to the caller. NonCancellable keeps a
+            // cancellation of the caller from stopping it while it waits for
+            // the migrator's thread and the auth lock, and from throwing its
+            // result away on the way back; the migrator's locked work makes
+            // no check for cancellation itself. Nothing below suspends, so
+            // the steps after it run too.
+            val migrateResult = withContext(NonCancellable) {
+                migrator.runSecretKeyTransition(
+                    masterPassword = masterPassword,
+                    transition = SecretKeyTransition.Enable(newSk = skRaw),
+                )
+            }
+            when (migrateResult) {
                 is AppResult.Success -> {
                     // Install into the holder so the unlocked session can
                     // read the SK via withBytesOrNull for kit rendering /
-                    // V5 backup writes. setBytes copies its argument; the
+                    // V5 backup writes, unless the vault was locked
+                    // meanwhile. setBytes copies its argument; the
                     // returned ByteArray below is a separate defensive
                     // copy the caller owns.
-                    holder.setBytes(skRaw)
+                    holdNewSecretKeyWhileUnlocked(holder, vaultKeyHolder, skRaw)
                     AppResult.Success(skRaw.copyOf())
                 }
                 is AppResult.Error -> {

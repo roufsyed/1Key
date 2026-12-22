@@ -376,12 +376,15 @@ class SecretKeySettingsViewModelFailedSaveTest {
         val file = File(tempFolder.root, "prefs.preferences_pb")
         val dataStore = PreferenceDataStoreFactory.create(scope = appScope, produceFile = { file })
         val migrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        // Never opened, so an enable or a rotate here leaves the Secret Key holder as it was
+        // (holdNewSecretKeyWhileUnlocked). No test here reads the holder after one.
+        val keyHolder = VaultKeyHolder()
         val repo = AuthRepositoryImpl(
             dataStore = dataStore,
             authPrefs = prefs,
             guard = guard,
             crypto = crypto,
-            keyHolder = VaultKeyHolder(),
+            keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = NoSync,
             kdfMigrator = migrator,
@@ -392,9 +395,9 @@ class SecretKeySettingsViewModelFailedSaveTest {
         val appPrefs = AppPreferencesRepositoryImpl(dataStore, appScope)
         return SecretKeySettingsViewModel(
             authRepository = repo,
-            enableUseCase = SecretKeyEnableUseCase(migrator, holder, skWrapper),
+            enableUseCase = SecretKeyEnableUseCase(migrator, holder, skWrapper, keyHolder),
             disableUseCase = SecretKeyDisableUseCase(migrator, holder),
-            rotateUseCase = SecretKeyRotateUseCase(migrator, holder, skWrapper),
+            rotateUseCase = SecretKeyRotateUseCase(migrator, holder, skWrapper, keyHolder),
             wrapper = skWrapper,
             holder = holder,
             pdfGenerator = PlainKitPdfGenerator(),

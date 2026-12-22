@@ -1441,9 +1441,9 @@ class OnboardingScreenTest {
 
         private fun newKitViewModel() = SecretKeySettingsViewModel(
             authRepository = vault,
-            enableUseCase = SecretKeyEnableUseCase(migrator, secretKeyHolder, device.skWrapper),
+            enableUseCase = SecretKeyEnableUseCase(migrator, secretKeyHolder, device.skWrapper, keyHolder),
             disableUseCase = SecretKeyDisableUseCase(migrator, secretKeyHolder),
-            rotateUseCase = SecretKeyRotateUseCase(migrator, secretKeyHolder, device.skWrapper),
+            rotateUseCase = SecretKeyRotateUseCase(migrator, secretKeyHolder, device.skWrapper, keyHolder),
             wrapper = device.skWrapper,
             holder = secretKeyHolder,
             pdfGenerator = PlainKitPdfGenerator(),

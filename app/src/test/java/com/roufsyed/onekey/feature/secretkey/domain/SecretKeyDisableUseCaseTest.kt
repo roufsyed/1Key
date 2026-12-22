@@ -11,8 +11,24 @@ import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.SecretKeyTransition
+import com.roufsyed.onekey.testing.Gate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -20,6 +36,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Behavioural locks for [SecretKeyDisableUseCase].
@@ -34,9 +53,16 @@ import org.robolectric.annotation.Config
  *    untouched and a subsequent `holder.withBytes` continues to serve
  *    the live SK.
  *  - The master-password CharArray is zeroed on every branch.
+ *  - A caller cancelled while the disable runs, as a lock that closes the
+ *    Secret Key screen cancels the view model's scope, still gets the
+ *    result, and the holder is cleared. A caller cancelled before the
+ *    disable starts never reaches the migrator, and the SK stays.
  *
  * Follows the same RecordingMigrator pattern as [SecretKeyEnableUseCaseTest]
- * to bypass the production Argon2id path.
+ * to bypass the production Argon2id path. The tests of a lock call the use
+ * case on a thread of their own, as the view model calls it on the main
+ * thread, and the migrator double answers from Dispatchers.Default, as the
+ * real one does, so its result comes back across dispatchers as in the app.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33], application = Application::class)
@@ -50,6 +76,12 @@ class SecretKeyDisableUseCaseTest {
     private lateinit var holder: SecretKeyHolder
     private lateinit var recordingMigrator: RecordingMigrator
     private lateinit var useCase: SecretKeyDisableUseCase
+
+    /** Stands in for the main thread, where the view model calls the use case. */
+    private val main: ExecutorCoroutineDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+
+    /** Stands in for the view model's scope. */
+    private val caller = CoroutineScope(SupervisorJob() + main)
 
     @Before fun setUp() {
         val context: Context = RuntimeEnvironment.getApplication()
@@ -68,6 +100,11 @@ class SecretKeyDisableUseCaseTest {
             migrator = recordingMigrator,
             holder = holder,
         )
+    }
+
+    @After fun tearDown() {
+        caller.cancel()
+        main.close()
     }
 
     @Test fun happy_path_returns_success_and_clears_holder() = runBlocking {
@@ -145,6 +182,62 @@ class SecretKeyDisableUseCaseTest {
         )
     }
 
+    // -- A lock during the disable -----------------------------------------------
+
+    @Test fun a_caller_cancelled_while_the_disable_runs_still_gets_its_result_and_the_holder_is_cleared() {
+        // A lock that closes the Secret Key screen cancels the view model's scope
+        // while the migrator works, and the migrator saves the disable all the same.
+        // The vault stays open here, so only the disable can empty the holder.
+        holder.setBytes(ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { 0xAB.toByte() })
+        val password = "correct horse battery staple".toCharArray()
+        val results = CopyOnWriteArrayList<AppResult<Unit>>()
+        recordingMigrator.afterTheChange.holdNext()
+        val call = caller.launch { results += useCase(password) }
+        recordingMigrator.afterTheChange.awaitHeld()
+
+        caller.cancel()
+        recordingMigrator.afterTheChange.release()
+        awaitEnd(call)
+
+        assertEquals(
+            "The cancelled caller must still get the result",
+            listOf(AppResult.Success(Unit)),
+            results.toList(),
+        )
+        assertFalse("The old Secret Key must not stay in the holder", holder.isPresent())
+        assertTrue("Master password CharArray must be zeroed", password.all { it == ' ' })
+    }
+
+    @Test fun a_caller_cancelled_before_the_disable_starts_never_reaches_the_migrator() {
+        val sk = ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { 0xAB.toByte() }
+        holder.setBytes(sk)
+        val password = "correct horse battery staple".toCharArray()
+        val results = CopyOnWriteArrayList<AppResult<Unit>>()
+
+        val call = caller.launch {
+            // As when a lock closed the screen before the disable started.
+            coroutineContext.job.cancel()
+            results += useCase(password)
+        }
+        awaitEnd(call)
+
+        assertTrue("Nothing may come back to the cancelled caller", results.isEmpty())
+        assertNull("The migrator must not be called", recordingMigrator.capturedTransition)
+        holder.withBytes { held ->
+            assertArrayEquals("The Secret Key must stay in the holder", sk, held)
+        }
+        assertTrue("Master password CharArray must be zeroed", password.all { it == ' ' })
+    }
+
+    /** Waits until [call] has ended. The bound only keeps a broken test from hanging. */
+    private fun awaitEnd(call: Job) = runBlocking { withTimeout(30.seconds) { call.join() } }
+
+    /**
+     * Records the transition the use case passes and answers with [responseFactory], on
+     * Dispatchers.Default, as the real migrator does. [afterTheChange] can hold it there once
+     * it has its answer: the point where the real migrator has saved the change and its
+     * result is on its way back to the caller.
+     */
     private class RecordingMigrator(
         authPrefs: SharedPreferences,
         crypto: CryptoManager,
@@ -152,16 +245,17 @@ class SecretKeyDisableUseCaseTest {
         wrapper: SecretKeyKeystoreWrapper,
         guard: AuthStoreGuard,
     ) : KdfMigrator(authPrefs, crypto, detector, wrapper, guard) {
-        var responseFactory: () -> AppResult<Unit> = { AppResult.Success(Unit) }
-        var capturedTransition: SecretKeyTransition? = null
+        @Volatile var responseFactory: () -> AppResult<Unit> = { AppResult.Success(Unit) }
+        @Volatile var capturedTransition: SecretKeyTransition? = null
+        val afterTheChange = Gate("the migrator double, after its answer")
 
         override suspend fun runSecretKeyTransition(
             masterPassword: CharArray,
             transition: SecretKeyTransition,
-        ): AppResult<Unit> {
+        ): AppResult<Unit> = withContext(Dispatchers.Default) {
             capturedTransition = transition
             masterPassword.fill(' ')
-            return responseFactory()
+            responseFactory().also { afterTheChange.pass() }
         }
     }
 }

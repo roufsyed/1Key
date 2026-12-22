@@ -11,10 +11,25 @@ import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.SecretKeyTransition
+import com.roufsyed.onekey.core.security.VaultKeyHolder
+import com.roufsyed.onekey.testing.Gate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -22,6 +37,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import javax.crypto.spec.SecretKeySpec
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Behavioural locks for [SecretKeyEnableUseCase].
@@ -46,6 +65,17 @@ import org.robolectric.annotation.Config
  *    master-password CharArray is still zeroed.
  *  - The freshly-generated SK is non-zero (sanity check on SecureRandom
  *    usage; pinning that the local working copy reaches the migrator).
+ *  - A caller cancelled while the change runs, as a lock that closes the
+ *    Secret Key screen cancels the view model's scope, still gets the
+ *    result, and the vault, still open, gets the new SK in its holder. A
+ *    caller cancelled before the change starts never reaches the migrator.
+ *  - A change that ends after the vault was locked keeps the new SK out of
+ *    the holder; the caller still gets it.
+ *
+ * The tests of a lock call the use case on a thread of their own, as the
+ * view model calls it on the main thread, and the migrator double answers
+ * from Dispatchers.Default, as the real one does, so its result comes back
+ * across dispatchers as in the app.
  *
  * # Why Robolectric?
  *
@@ -66,8 +96,15 @@ class SecretKeyEnableUseCaseTest {
     private lateinit var wrapper: SecretKeyKeystoreWrapper
     private lateinit var detector: DeviceCapacityDetector
     private lateinit var holder: SecretKeyHolder
+    private lateinit var vaultKeyHolder: VaultKeyHolder
     private lateinit var recordingMigrator: RecordingMigrator
     private lateinit var useCase: SecretKeyEnableUseCase
+
+    /** Stands in for the main thread, where the view model calls the use case. */
+    private val main: ExecutorCoroutineDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+
+    /** Stands in for the view model's scope. */
+    private val caller = CoroutineScope(SupervisorJob() + main)
 
     @Before fun setUp() {
         val context: Context = RuntimeEnvironment.getApplication()
@@ -81,12 +118,20 @@ class SecretKeyEnableUseCaseTest {
         wrapper = SecretKeyKeystoreWrapper(authPrefs, guard)
         detector = DeviceCapacityDetector(context)
         holder = SecretKeyHolder()
+        // The Secret Key screen runs while the vault is open.
+        vaultKeyHolder = VaultKeyHolder().apply { setKey(SecretKeySpec(ByteArray(32) { 1 }, "AES")) }
         recordingMigrator = RecordingMigrator(authPrefs, crypto, detector, wrapper, guard)
         useCase = SecretKeyEnableUseCase(
             migrator = recordingMigrator,
             holder = holder,
             wrapper = wrapper,
+            vaultKeyHolder = vaultKeyHolder,
         )
+    }
+
+    @After fun tearDown() {
+        caller.cancel()
+        main.close()
     }
 
     @Test fun happy_path_returns_success_and_installs_sk_into_holder() = runBlocking {
@@ -227,6 +272,85 @@ class SecretKeyEnableUseCaseTest {
         )
     }
 
+    // -- A lock during the change ------------------------------------------------
+
+    @Test fun a_caller_cancelled_while_the_change_runs_still_gets_its_result_and_the_open_vault_the_new_sk() {
+        // A lock that closes the Secret Key screen cancels the view model's scope
+        // while the migrator works, and the migrator saves the change all the same.
+        val password = "correct horse battery staple".toCharArray()
+        val results = CopyOnWriteArrayList<AppResult<ByteArray>>()
+        val call = callHeldAfterTheChange(password, results)
+
+        caller.cancel()
+        recordingMigrator.afterTheChange.release()
+        awaitEnd(call)
+
+        assertEquals("The cancelled caller must still get the result", 1, results.size)
+        val returned = (results.single() as AppResult.Success).data
+        holder.withBytes { sk ->
+            assertArrayEquals("The open vault must hold the new Secret Key", returned, sk)
+        }
+        assertTrue("Master password CharArray must be zeroed", password.all { it == ' ' })
+    }
+
+    @Test fun a_change_that_ends_after_a_lock_keeps_the_new_sk_out_of_the_holder() {
+        val password = "correct horse battery staple".toCharArray()
+        val results = CopyOnWriteArrayList<AppResult<ByteArray>>()
+        val call = callHeldAfterTheChange(password, results)
+
+        lockTheVault()
+        recordingMigrator.afterTheChange.release()
+        awaitEnd(call)
+
+        val returned = (results.single() as AppResult.Success).data
+        assertEquals(
+            "The change stands, and the caller still gets the new Secret Key",
+            SecretKeyHolder.SECRET_KEY_RAW_LENGTH,
+            returned.size,
+        )
+        assertFalse("The locked vault must hold no Secret Key", holder.isPresent())
+        assertTrue("Master password CharArray must be zeroed", password.all { it == ' ' })
+    }
+
+    @Test fun a_caller_cancelled_before_the_change_starts_never_reaches_the_migrator() {
+        val password = "correct horse battery staple".toCharArray()
+        val results = CopyOnWriteArrayList<AppResult<ByteArray>>()
+
+        val call = caller.launch {
+            // As when a lock closed the screen before the change started.
+            coroutineContext.job.cancel()
+            results += useCase(password)
+        }
+        awaitEnd(call)
+
+        assertTrue("Nothing may come back to the cancelled caller", results.isEmpty())
+        assertNull("The migrator must not be called", recordingMigrator.capturedTransition)
+        assertFalse("No Secret Key may be held", holder.isPresent())
+        assertTrue("Master password CharArray must be zeroed", password.all { it == ' ' })
+    }
+
+    /**
+     * Calls the use case in a coroutine of [caller], as the view model does, and returns that
+     * coroutine once the migrator double holds the change after its answer. What the call
+     * returns is added to [results], also when the coroutine was cancelled meanwhile: nothing
+     * suspends between the two.
+     */
+    private fun callHeldAfterTheChange(password: CharArray, results: MutableList<AppResult<ByteArray>>): Job {
+        recordingMigrator.afterTheChange.holdNext()
+        val call = caller.launch { results += useCase(password) }
+        recordingMigrator.afterTheChange.awaitHeld()
+        return call
+    }
+
+    /** What AuthRepositoryImpl.lock() does: it clears the Secret Key holder, then locks the vault. */
+    private fun lockTheVault() {
+        holder.clear()
+        vaultKeyHolder.lock()
+    }
+
+    /** Waits until [call] has ended. The bound only keeps a broken test from hanging. */
+    private fun awaitEnd(call: Job) = runBlocking { withTimeout(30.seconds) { call.join() } }
+
     /**
      * Recording subclass of [KdfMigrator] that captures the transition
      * passed to [runSecretKeyTransition] and returns a caller-controlled
@@ -239,6 +363,11 @@ class SecretKeyEnableUseCaseTest {
      * case's defensive copy ([holder.setBytes] copies, the return value
      * is a separate copy) ensures the test can compare bytes after the
      * use case returns.
+     *
+     * It answers on Dispatchers.Default, as the real migrator does, and
+     * [afterTheChange] can hold it there once it has its answer: the point
+     * where the real migrator has saved the change and its result is on its
+     * way back to the caller.
      */
     private class RecordingMigrator(
         authPrefs: SharedPreferences,
@@ -247,13 +376,14 @@ class SecretKeyEnableUseCaseTest {
         wrapper: SecretKeyKeystoreWrapper,
         guard: AuthStoreGuard,
     ) : KdfMigrator(authPrefs, crypto, detector, wrapper, guard) {
-        var responseFactory: () -> AppResult<Unit> = { AppResult.Success(Unit) }
-        var capturedTransition: SecretKeyTransition? = null
+        @Volatile var responseFactory: () -> AppResult<Unit> = { AppResult.Success(Unit) }
+        @Volatile var capturedTransition: SecretKeyTransition? = null
+        val afterTheChange = Gate("the migrator double, after its answer")
 
         override suspend fun runSecretKeyTransition(
             masterPassword: CharArray,
             transition: SecretKeyTransition,
-        ): AppResult<Unit> {
+        ): AppResult<Unit> = withContext(Dispatchers.Default) {
             // Snapshot the transition + bytes BEFORE the use case's finally
             // can zero the SK working copy. The Enable / Rotate sealed
             // variants copy their byte payload in the data-class equality
@@ -269,7 +399,7 @@ class SecretKeyEnableUseCaseTest {
             // the use case's finally pass is the only one that visibly
             // zeros the array (idempotent re-zero is fine).
             masterPassword.fill(' ')
-            return responseFactory()
+            responseFactory().also { afterTheChange.pass() }
         }
     }
 }
