@@ -267,8 +267,12 @@ class AuthViewModelSecretKeySignUpTest {
         )[AuthViewModel::class.java]
     }
 
-    /** Reaches the Secret Key step and returns the Secret Key that it shows, as bytes. */
+    /**
+     * Reaches the Secret Key step, as the password step does it: hands over the master password,
+     * then has the Secret Key made. Returns the Secret Key that the step shows, as bytes.
+     */
     private fun secretKeyShownBy(vm: AuthViewModel): ByteArray {
+        vm.keepPendingMasterPassword(PASSWORD.toCharArray())
         vm.ensurePendingSecretKey()
         val shown = checkNotNull(vm.pendingSecretKeyCanonical.value) { "The step shows no Secret Key" }
         return canonicalSkToBytes(shown)
@@ -282,7 +286,7 @@ class AuthViewModelSecretKeySignUpTest {
         val scope = vm.viewModelScope.coroutineContext.job
         val before = scope.children.toSet()
         hold.holdNext()
-        vm.setupWithSecretKey(PASSWORD.toCharArray())
+        assertTrue("A set-up started", vm.setupWithSecretKey())
         hold.awaitHeld()
         return (scope.children.toSet() - before).single()
     }

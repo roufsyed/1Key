@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
 import com.roufsyed.onekey.core.domain.model.Credential
@@ -51,6 +52,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -83,7 +85,7 @@ import kotlin.coroutines.ContinuationInterceptor
  *    with the freshly-generated SK).
  *  - Onboarding opt-out: skip + second-confirm path ->
  *    setupMasterPasswordOptingOutOfSecretKey is invoked, the pending SK
- *    bytes are dropped before the MP-only setup runs.
+ *    bytes are dropped once the MP-only setup has worked.
  *  - Restore SK-required: a V5 SecretKeyRequired parse result surfaces
  *    [AuthUiState.SecretKeyRequiredForRestore] BEFORE any Argon2id /
  *    setup work. We assert the AuthRepository's setup methods are NOT
@@ -163,7 +165,8 @@ class AuthViewModelSecretKeyTest {
             vm.pendingSecretKeyCanonical.value,
         )
 
-        vm.setupWithSecretKey("StrongPassword1!".toCharArray())
+        vm.keepPendingMasterPassword("StrongPassword1!".toCharArray())
+        vm.setupWithSecretKey()
         waitFor { vm.state.value is AuthUiState.SetupComplete }
 
         assertEquals(
@@ -223,8 +226,14 @@ class AuthViewModelSecretKeyTest {
         vm.ensurePendingSecretKey()
         waitFor { vm.pendingSecretKeyCanonical.value != null }
 
-        vm.setupSkippingSecretKey("StrongPassword1!".toCharArray())
-        waitFor { vm.state.value is AuthUiState.SetupComplete }
+        val scope = vm.viewModelScope.coroutineContext.job
+        val before = scope.children.toSet()
+        vm.keepPendingMasterPassword("StrongPassword1!".toCharArray())
+        vm.setupSkippingSecretKey()
+        // With the unconfined Main of this test, the view model's code after the set-up runs on
+        // the thread that ended it, so SetupComplete can show a moment before the pending Secret
+        // Key is dropped. Wait for the set-up's coroutine to end instead, if it has not already.
+        withTimeout(5_000L) { (scope.children.toSet() - before).forEach { it.join() } }
 
         assertEquals(
             "Skip path MUST call setupMasterPasswordOptingOutOfSecretKey",
@@ -245,10 +254,10 @@ class AuthViewModelSecretKeyTest {
 
     @Test
     fun setupSkippingSecretKey_works_even_without_prior_ensurePendingSecretKey() = runBlocking {
-        // A user who back-presses the SK ceremony then immediately re-taps
-        // Skip without lingering on the page should not see a no-op.
+        // Skip needs only the kept master password, not a pending Secret Key.
         val vm = buildVm()
-        vm.setupSkippingSecretKey("StrongPassword1!".toCharArray())
+        vm.keepPendingMasterPassword("StrongPassword1!".toCharArray())
+        vm.setupSkippingSecretKey()
         waitFor { vm.state.value is AuthUiState.SetupComplete }
         assertEquals(1, auth.setupOptOutCalls)
         assertEquals(AuthUiState.SetupComplete, vm.state.value)

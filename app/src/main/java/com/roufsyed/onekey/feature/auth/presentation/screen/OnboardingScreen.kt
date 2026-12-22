@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +75,28 @@ private const val READY_STEP = TOTAL_STEPS
  */
 private const val KIT_SAVE_STEP = 100
 
+/**
+ * Saves the step of the sign-up with the activity. Step 3, the Secret Key step, needs the master
+ * password that step 2 hands to [viewModel], which keeps it in memory only. A new activity with
+ * the same view model, after a rotation or a switch to dark mode, finds it there. After Android
+ * closed the app, or only its activity, it is gone with the view model, so step 3 comes back as
+ * step 2, where the user types it again: step 3 does not show, not for one frame, and makes no
+ * Secret Key.
+ */
+private fun secretKeyStepSaver(viewModel: AuthViewModel) = Saver<Int, Int>(
+    save = { it },
+    restore = { saved -> if (saved == 3 && !viewModel.hasPendingMasterPassword) 2 else saved },
+)
+
+/**
+ * Saves whether the dialog of step 3 is open. It comes back closed when step 3 does not (see
+ * [secretKeyStepSaver]).
+ */
+private fun skipDialogSaver(viewModel: AuthViewModel) = Saver<Boolean, Boolean>(
+    save = { it },
+    restore = { saved -> saved && viewModel.hasPendingMasterPassword },
+)
+
 @OptIn(ExperimentalAnimationApi::class)
 @Composable
 fun OnboardingScreen(
@@ -104,10 +127,14 @@ fun OnboardingScreen(
     val focusManager = LocalFocusManager.current
     // rememberSaveable so a rotation doesn't dump the user back to the welcome page
     // mid-flow. Plain `remember` only survives recomposition, not activity recreation.
-    var step by rememberSaveable { mutableStateOf(0) }
+    // Step 3 and its dialog come back only with the master password that step 2 handed
+    // to the view model, which keeps it in memory only (see secretKeyStepSaver).
+    var step by rememberSaveable(stateSaver = secretKeyStepSaver(viewModel)) { mutableStateOf(0) }
     var showRestoreDialog by rememberSaveable { mutableStateOf(false) }
     var pendingRestoreUri by rememberSaveable { mutableStateOf<Uri?>(null) }
-    var showSkipSecretKeyDialog by rememberSaveable { mutableStateOf(false) }
+    var showSkipSecretKeyDialog by rememberSaveable(stateSaver = skipDialogSaver(viewModel)) {
+        mutableStateOf(false)
+    }
 
     // Blocker B5 gate: did the user enable Secret Key this run (vs Skip),
     // and have they acknowledged saving the Emergency Kit yet?
@@ -131,10 +158,28 @@ fun OnboardingScreen(
 
     // Sets the flag before the start: once the set-up runs, the vault can be
     // there, or the app closed, at any moment. An earlier set-up that failed
-    // leaves nothing behind in it.
-    fun startSetup(withNewSecretKey: Boolean, start: () -> Unit) {
+    // leaves nothing behind in it. [start] returns whether it started. The view
+    // model refuses a set-up of step 3 while one runs, and a start it refused
+    // leaves the flag as it was, so the set-up that runs keeps its own. The
+    // restores pass true: the one without a Secret Key always starts, and the
+    // one with a Secret Key comes only after it, with the same flag.
+    fun startSetup(withNewSecretKey: Boolean, start: () -> Boolean) {
+        val before = skEnabledThisFlow
         skEnabledThisFlow = withNewSecretKey
-        start()
+        if (!start()) skEnabledThisFlow = before
+    }
+
+    // Back from step 3: the kept MP and the pending SK go, so a returning user
+    // has to retype the MP, and the SK gets regenerated on next reach of step 3.
+    // Step 3's two buttons do the same when the VM keeps no MP, so that they
+    // never do nothing. That happens after a restore that the password page
+    // started while it slid out to step 3: the restore drops the MP, and when
+    // it fails, step 3 is what shows.
+    fun backToThePasswordStep() {
+        viewModel.clearPendingMasterPassword()
+        viewModel.clearPendingSecretKey()
+        viewModel.clearError()
+        step = 2
     }
 
     // A back stack restored after Android closed the app can still hold the
@@ -165,13 +210,6 @@ fun OnboardingScreen(
     val confirmPasswordState = rememberSecurePasswordFieldState()
     var privacyAccepted by rememberSaveable { mutableStateOf(false) }
 
-    // Latched master password for the SK ceremony commit. The master password
-    // field on step 2 is `remember` (not rememberSaveable) so a rotation
-    // mid-ceremony cannot recover the typed bytes; we snapshot the value
-    // before navigating step 2 -> step 3 and pass the snapshot to the SK
-    // setup methods. The snapshot is zeroed inside the VM's setup methods.
-    var pendingMasterPassword: CharArray? by remember { mutableStateOf(null) }
-
     val restoreLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -195,9 +233,6 @@ fun OnboardingScreen(
             // Dismiss any restore-related dialogs so the "vault ready" page is visible underneath.
             showRestoreDialog = false
             pendingRestoreUri = null
-            // Drop the latched MP - the setup commit has zeroed it already,
-            // but null'ing the reference releases the array for GC.
-            pendingMasterPassword = null
         }
         // SK-required pivot: keep the restore dialog state aware of the pivot
         // so the dialog dismisses itself once the SK scanner takes over.
@@ -241,18 +276,24 @@ fun OnboardingScreen(
                     privacyAccepted = privacyAccepted,
                     onPrivacyAcceptedChange = { privacyAccepted = it },
                     onBack = {
+                        // A tap while this page slides out to step 3 lands here
+                        // too, and then the MP that it handed over and the SK
+                        // made for it are no longer needed. Otherwise the VM
+                        // keeps neither.
+                        viewModel.clearPendingMasterPassword()
+                        viewModel.clearPendingSecretKey()
                         step = 1
                         // Clear so a stale error doesn't reappear if the user comes back to step 2.
                         viewModel.clearError()
                     },
                     onSubmit = {
-                        // Snapshot the master password before navigating to
-                        // the SK ceremony. confirmPasswordState is cleared
-                        // immediately - we never display the password again
-                        // after this point.
+                        // Hand the master password to the VM before navigating
+                        // to the SK ceremony: the VM keeps it, in memory only,
+                        // for the set-up that step 3 starts. confirmPasswordState
+                        // is cleared immediately - we never display the password
+                        // again after this point.
                         confirmPasswordState.clear()
-                        pendingMasterPassword?.fill(' ')
-                        pendingMasterPassword = passwordState.consume()
+                        viewModel.keepPendingMasterPassword(passwordState.consume())
                         viewModel.ensurePendingSecretKey()
                         step = 3
                     },
@@ -265,22 +306,13 @@ fun OnboardingScreen(
                 3 -> SecretKeyCeremonyPage(
                     viewModel = viewModel,
                     state = state,
-                    onBack = {
-                        // Back drops the latched MP and the pending SK so a
-                        // returning user has to retype the MP and the SK
-                        // gets regenerated on next reach of this step.
-                        pendingMasterPassword?.fill(' ')
-                        pendingMasterPassword = null
-                        viewModel.clearPendingSecretKey()
-                        viewModel.clearError()
-                        step = 2
-                    },
+                    onBack = { backToThePasswordStep() },
                     onSaveAndContinue = {
-                        val pwd = pendingMasterPassword ?: return@SecretKeyCeremonyPage
-                        // Hand ownership of the snapshot to the VM; null out
-                        // our local reference so a re-tap cannot resubmit.
-                        pendingMasterPassword = null
-                        startSetup(withNewSecretKey = true) { viewModel.setupWithSecretKey(pwd) }
+                        if (viewModel.hasPendingMasterPassword) {
+                            startSetup(withNewSecretKey = true) { viewModel.setupWithSecretKey() }
+                        } else {
+                            backToThePasswordStep()
+                        }
                     },
                     onSkip = { showSkipSecretKeyDialog = true },
                 )
@@ -310,6 +342,7 @@ fun OnboardingScreen(
                 pendingRestoreUri?.let {
                     startSetup(withNewSecretKey = false) {
                         viewModel.restoreFromEncryptedBackup(it, charArray, context)
+                        true
                     }
                 }
             },
@@ -326,9 +359,11 @@ fun OnboardingScreen(
         SecretKeySkipOnboardingDialog(
             onConfirm = {
                 showSkipSecretKeyDialog = false
-                val pwd = pendingMasterPassword ?: return@SecretKeySkipOnboardingDialog
-                pendingMasterPassword = null
-                startSetup(withNewSecretKey = false) { viewModel.setupSkippingSecretKey(pwd) }
+                if (viewModel.hasPendingMasterPassword) {
+                    startSetup(withNewSecretKey = false) { viewModel.setupSkippingSecretKey() }
+                } else {
+                    backToThePasswordStep()
+                }
             },
             onDismiss = {
                 showSkipSecretKeyDialog = false
@@ -347,6 +382,7 @@ fun OnboardingScreen(
             onSubmit = { canonicalSk ->
                 startSetup(withNewSecretKey = false) {
                     viewModel.restoreFromEncryptedBackupWithSecretKey(canonicalSk, context)
+                    true
                 }
             },
             onScanQr = onScanEmergencyKitQr,
@@ -968,18 +1004,22 @@ private fun PrivacyPoint(text: String) {
  * `ensurePendingSecretKey`; we render the canonical printed form here and
  * give the user two paths:
  *
- *  - Save & Continue: hands the latched master password back to the VM,
- *    which calls AuthRepository.setupMasterPasswordWithSecretKey. The
+ *  - Save & Continue: the VM calls
+ *    AuthRepository.setupMasterPasswordWithSecretKey with the master
+ *    password that it keeps from step 2. The
  *    subsequent SetupComplete state navigates to the Vault Ready page.
  *    The Emergency Kit save prompt is owned by SettingsSecretKeyScreen
  *    flow; the onboarding ceremony does NOT render the save prompt
  *    inline (the user reaches it via Settings if they wish).
  *  - Skip Secret Key (advanced): opens SecretKeySkipOnboardingDialog
- *    for the destructive second-confirm. On confirm the VM zeroes the
- *    pending SK and runs the MP-only setup with the opted-out flag set.
+ *    for the destructive second-confirm. On confirm the VM runs the
+ *    MP-only setup with the opted-out flag set, with the master password
+ *    that it keeps from step 2, and zeroes the pending SK once that setup
+ *    has worked.
  *
  * Both buttons are disabled while the underlying AuthUiState is Loading
- * (the master-password commit / verifier derive is running).
+ * (the master-password commit / verifier derive is running). When the VM
+ * keeps no master password, the parent sends both back to step 2.
  */
 @Composable
 private fun SecretKeyCeremonyPage(

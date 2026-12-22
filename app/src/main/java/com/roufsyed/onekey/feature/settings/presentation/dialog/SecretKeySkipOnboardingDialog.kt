@@ -53,10 +53,12 @@ import com.roufsyed.onekey.core.presentation.lockaware.LockAwareDialog
  * # Caller contract
  *
  * - [onConfirm] fires only when the user ticks "I understand the risks" AND
- *   presses Skip Secret Key. The parent (OnboardingScreen) then:
- *     * Drops the generated SK from the holder (no setBytes call).
- *     * Calls AuthViewModel.setupSkippingSecretKey, which writes
- *       `sk_opted_out=true` and derives the verifier without an SK.
+ *   presses Skip Secret Key. The parent (OnboardingScreen) then calls
+ *   AuthViewModel.setupSkippingSecretKey, which writes `sk_opted_out=true`
+ *   and derives the verifier without an SK. The generated SK never reaches
+ *   the Keystore; the view model drops it only once that set-up has worked,
+ *   so a Skip that failed can be tried again. When the view model keeps no
+ *   typed master password, the parent goes back to the password step instead.
  * - [onDismiss] returns the user to the ceremony step unchanged - the SK
  *   stays loaded and the kit-save flow can still be completed.
  *

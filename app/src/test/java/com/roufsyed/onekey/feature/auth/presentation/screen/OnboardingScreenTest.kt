@@ -7,13 +7,19 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
+import android.os.Parcelable
 import android.os.PowerManager
+import android.util.SparseArray
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -24,10 +30,12 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavBackStackEntry
@@ -100,6 +108,8 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -114,8 +124,13 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.ObjectOutputStream
 import java.io.OutputStream
+import java.io.Serializable
+import java.lang.reflect.Modifier
 import java.security.KeyStoreException
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -127,6 +142,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * the page back as it was, with the Secret Key. LockScreenRedirectTest covers the orders in which a
  * lock and the end of a sign-up can come. Also the scanner that a restore's Secret Key dialog opens,
  * before there is a vault.
+ *
+ * It also covers the Secret Key step before them, whose two buttons need the master password that
+ * the view model keeps from the password step: after a rotation, after Android closed the app, after
+ * a set-up that failed, and when they are tapped twice.
  *
  * The screen, its view models, the repository, both auto-locks and [LockScreenRedirect] are the real
  * ones, in a NavHost whose Lock, Vault and scanner screens are plain texts. The doubles of
@@ -164,6 +183,9 @@ class OnboardingScreenTest {
 
     /** Every text that was on screen in any frame since the test last cleared it. */
     private val seen = mutableSetOf<String>()
+
+    /** Each set-up of the Secret Key step since the test began or started over, in order. */
+    private val setUps = CopyOnWriteArrayList<SetUp>()
 
     @Before fun setUp() {
         Dispatchers.setMain(main)
@@ -360,13 +382,50 @@ class OnboardingScreenTest {
         leave()
         restart(wholeApp = false)
         learnWhetherAVaultExists()
-        assertTrue("There is no vault yet, got ${texts()}", SECRET_KEY_STEP in texts())
+        // There is no vault yet, and the master password went with the activity's view model.
+        assertTrue("There is no vault yet, got ${texts()}", PASSWORD_STEP in texts())
+        device.crypto.derivationGate.release()
+        await("the vault", meanwhile = {}) { app.isOpen() }
+        pass(1_000)
+
+        assertFalse("${texts()}", PASSWORD_STEP in texts())
+        assertFalse("The Secret Key step", SECRET_KEY_STEP in seen)
+        assertKitPage(saved = false, confirmed = false)
+        // The closed activity's view model zeroed its password while the set-up waited to read it.
+        assertTheVaultOpensWith(PASSWORD)
+    }
+
+    /**
+     * The user of the new activity can type the master password again, and so reach the Secret Key
+     * step with a Secret Key of its own, before the old activity's set-up has made the vault.
+     */
+    @Test fun a_sign_up_that_comes_back_drops_a_password_typed_again_once_its_vault_is_made() {
+        show()
+        goToTheSecretKeyStep()
+        val first = secretKeyOnTheStep()
+        device.crypto.derivationGate.holdNext()
+        click(SAVE_AND_CONTINUE)
+        device.crypto.derivationGate.awaitHeld()
+
+        leave()
+        restart(wholeApp = false)
+        learnWhetherAVaultExists()
+        enterPassword()
+        click(CREATE_VAULT)
+        val second = secretKeyOnTheStep()
+        assertNotEquals("The new activity's Secret Key", first, second)
+        val typedAgain = checkNotNull(pendingMasterPasswordOf(signUp()))
         device.crypto.derivationGate.release()
         await("the vault", meanwhile = {}) { app.isOpen() }
         pass(1_000)
 
         assertFalse("${texts()}", SECRET_KEY_STEP in texts())
         assertKitPage(saved = false, confirmed = false)
+        assertEquals("The Secret Key saved", first, printedSecretKey())
+        assertTrue("The password typed again is zeroed", typedAgain.isZeroed())
+        assertNull("and dropped", pendingMasterPasswordOf(signUp()))
+        assertEquals("Set-ups", listOf(PASSWORD), setUps.map { it.typed })
+        assertTheVaultOpensWith(PASSWORD)
     }
 
     @Test fun after_a_restart_a_sign_up_with_no_kit_left_to_confirm_hands_over_to_the_vault() {
@@ -655,6 +714,312 @@ class OnboardingScreenTest {
         }
     }
 
+    // ── the Secret Key step ──────────────────────────────────────────────────
+
+    /** A rotation, or a switch to dark mode, makes a new activity, which takes over the view model. */
+    @Test fun after_a_rotation_on_the_Secret_Key_step_both_buttons_work_with_the_password_and_the_Secret_Key_shown() {
+        for (button in listOf(SAVE_AND_CONTINUE, SKIP)) {
+            startOver()
+            show()
+            goToTheSecretKeyStep()
+            val shown = secretKeyOnTheStep()
+
+            activity.rotate()
+            assertEquals("$button: the Secret Key after the rotation", shown, secretKeyOnTheStep())
+            press(button)
+
+            assertGoesOnAfter(button, shown)
+            assertEquals("$button: set-ups", listOf(PASSWORD), setUps.map { it.typed })
+            assertTheVaultOpensWith(PASSWORD)
+        }
+    }
+
+    @Test fun the_dialog_of_the_Secret_Key_step_stays_open_over_a_rotation_and_works() {
+        show()
+        goToTheSecretKeyStep()
+        click(SKIP)
+
+        activity.rotate()
+
+        assertTrue("${texts()}", SKIP_QUESTION in texts())
+        click(UNDERSTAND)
+        click(SKIP_CONFIRM)
+        awaitText(READY_PAGE)
+        assertEquals("Set-ups", listOf(PASSWORD), setUps.map { it.typed })
+    }
+
+    /** The password step stays as it was: it keeps nothing over a rotation, and the user types again. */
+    @Test fun a_rotation_on_the_password_step_empties_its_fields_as_before() {
+        show()
+        goToThePasswordStep()
+        enterPassword()
+        click(PRIVACY)
+        assertTrue("Before the rotation", isEnabled(CREATE_VAULT))
+
+        activity.rotate()
+
+        assertFalse("After the rotation", isEnabled(CREATE_VAULT))
+        assertNull("Kept", pendingMasterPasswordOf(signUp()))
+        enterPassword()
+        click(CREATE_VAULT)
+        click(SAVE_AND_CONTINUE)
+        awaitText(KIT_PAGE)
+        assertEquals("Set-ups", listOf(PASSWORD), setUps.map { it.typed })
+    }
+
+    /** Android closed the app, or only the activity, as "Don't keep activities" does. */
+    @Test fun after_Android_closed_the_app_on_the_Secret_Key_step_the_password_step_shows_at_once() {
+        for (wholeApp in listOf(true, false)) for (dialogOpen in listOf(false, true)) {
+            val case = "Whole app: $wholeApp, dialog open: $dialogOpen"
+            startOver()
+            show()
+            goToTheSecretKeyStep()
+            if (dialogOpen) click(SKIP)
+            val kept = checkNotNull(pendingMasterPasswordOf(signUp()))
+
+            leave()
+            restart(wholeApp)
+            learnWhetherAVaultExists()
+
+            assertTrue("$case: the view model that kept the password zeroed it", kept.isZeroed())
+            assertTrue("$case, got ${texts()}", PASSWORD_STEP in texts())
+            val shownSince = seen intersect setOf(SECRET_KEY_STEP, SKIP_QUESTION)
+            assertEquals("$case: shown since", emptySet<String>(), shownSince)
+            assertNull("$case: a Secret Key made", signUp().pendingSecretKeyCanonical.value)
+            assertNull("$case: a Secret Key made", pendingSecretKeyOf(signUp()))
+
+            // The privacy box is ticked still: it is part of the saved state.
+            enterPassword()
+            click(CREATE_VAULT)
+            val shown = secretKeyOnTheStep()
+            click(SAVE_AND_CONTINUE)
+            assertGoesOnAfter(SAVE_AND_CONTINUE, shown)
+            assertEquals("$case: set-ups", listOf(PASSWORD), setUps.map { it.typed })
+        }
+    }
+
+    /** The check of what Android keeps, in [restart], finds a master password that is in it. */
+    @Test fun the_check_of_what_Android_keeps_finds_a_master_password_that_is_in_it() {
+        // The type arguments keep Kotlin from making each of them a Unit, which these lambdas return.
+        val ways = mapOf<String, @Composable () -> Unit>(
+            "rememberSaveable, a String" to { rememberSaveable<String> { PASSWORD } },
+            "rememberSaveable, a CharArray" to { rememberSaveable<CharArray> { PASSWORD.toCharArray() } },
+            "rememberSaveable, a state of a String" to {
+                rememberSaveable<MutableState<String>> { mutableStateOf(PASSWORD) }
+            },
+            "rememberSaveable, a state of a CharArray" to {
+                rememberSaveable<MutableState<CharArray>> { mutableStateOf(PASSWORD.toCharArray()) }
+            },
+            "SavedStateHandle, a String" to { viewModel<Keeper> { Keeper(createSavedStateHandle(), PASSWORD) } },
+            "SavedStateHandle, a CharArray" to {
+                viewModel<Keeper> { Keeper(createSavedStateHandle(), PASSWORD.toCharArray()) }
+            },
+        )
+        for ((way, keep) in ways) {
+            val scratch = ComposedActivity(main) {
+                NavHost(rememberNavController(), startDestination = ONBOARDING) {
+                    composable(ONBOARDING) {
+                        keep()
+                        Text(ONBOARDING)
+                    }
+                }
+            }
+            scratch.leave()
+            assertTrue(way, holds(scratch.saveAndClose(), PASSWORD))
+        }
+    }
+
+    @Test fun after_a_set_up_that_failed_both_buttons_try_again_with_the_same_password_and_Secret_Key() {
+        for (first in listOf(SAVE_AND_CONTINUE, SKIP)) for (next in listOf(SAVE_AND_CONTINUE, SKIP)) {
+            val case = "$first, then $next"
+            startOver()
+            show()
+            goToTheSecretKeyStep()
+            val shown = secretKeyOnTheStep()
+            device.failNextDerivation()
+
+            press(first)
+            awaitText(DERIVATION_ERROR)
+
+            assertTrue("$case, got ${texts()}", SECRET_KEY_STEP in texts())
+            assertEquals("$case: the Secret Key shown", shown, secretKeyOnTheStep())
+            assertTrue("$case: the copy of the try that failed is zeroed", setUps.single().password.isZeroed())
+
+            press(next)
+
+            assertGoesOnAfter(next, shown)
+            assertEquals("$case: set-ups", listOf(PASSWORD, PASSWORD), setUps.map { it.typed })
+            assertTrue("$case: the copies are zeroed", setUps.all { it.password.isZeroed() })
+            assertTheVaultOpensWith(PASSWORD)
+        }
+    }
+
+    @Test fun two_quick_taps_start_one_set_up() {
+        val tapsTwice = mapOf<String, () -> Unit>(
+            SAVE_AND_CONTINUE to {
+                val saveAndContinue = button(SAVE_AND_CONTINUE)
+                saveAndContinue.tap()
+                saveAndContinue.tap()
+            },
+            SKIP to {
+                click(SKIP)
+                click(UNDERSTAND)
+                val skip = button(SKIP_CONFIRM)
+                skip.tap()
+                skip.tap()
+            },
+        )
+        for ((button, tapTwice) in tapsTwice) {
+            startOver()
+            show()
+            goToTheSecretKeyStep()
+            val shown = secretKeyOnTheStep()
+
+            tapTwice()
+
+            assertGoesOnAfter(button, shown)
+            assertEquals("$button, twice: set-ups", listOf(PASSWORD), setUps.map { it.typed })
+        }
+    }
+
+    /**
+     * Both buttons can be tapped before the first tap disables them. The dialog of Skip then opens over
+     * the set-up that runs.
+     */
+    @Test fun a_Skip_confirmed_while_Save_and_Continue_runs_starts_nothing_and_the_kit_page_follows() {
+        show()
+        goToTheSecretKeyStep()
+        val skip = button(SKIP)
+        device.crypto.derivationGate.holdNext()
+        button(SAVE_AND_CONTINUE).tap()
+        skip.tap()
+        device.crypto.derivationGate.awaitHeld()
+        pass(1_000)
+        assertTrue("${texts()}", SKIP_QUESTION in texts())
+
+        click(UNDERSTAND)
+        click(SKIP_CONFIRM)
+        device.crypto.derivationGate.release()
+
+        await("the end of the set-up") { KIT_PAGE in texts() || READY_PAGE in texts() }
+        pass(1_000)
+        assertKitPage(saved = false, confirmed = false)
+        assertEquals("Set-ups", listOf(PASSWORD), setUps.map { it.typed })
+    }
+
+    @Test fun Back_on_the_Secret_Key_step_zeroes_the_password_and_the_set_up_saves_the_one_typed_next() {
+        show()
+        goToTheSecretKeyStep()
+        val first = checkNotNull(pendingMasterPasswordOf(signUp()))
+        assertEquals("Kept", PASSWORD, String(first))
+
+        click("Back")
+
+        assertTrue("Zeroed", first.isZeroed())
+        assertNull("Dropped", pendingMasterPasswordOf(signUp()))
+        // Nor does a restore that fails in between leave one for the sign-up that follows.
+        backup = { EncryptedParseResult.Failure(IllegalArgumentException(), "Wrong password") }
+        restore()
+        awaitText("Wrong password")
+        click("Cancel")
+        assertNull("After the restore", pendingMasterPasswordOf(signUp()))
+
+        enterPassword(OTHER_PASSWORD)
+        click(CREATE_VAULT)
+        click(SAVE_AND_CONTINUE)
+        awaitText(KIT_PAGE)
+        assertEquals("Set-ups", listOf(OTHER_PASSWORD), setUps.map { it.typed })
+        assertTheVaultOpensWith(OTHER_PASSWORD)
+    }
+
+    /**
+     * The password page still takes taps while it slides out to the Secret Key step, so a restore
+     * can begin as the step comes in. The restore drops the master password, so once it failed both
+     * buttons of the step lead back to the password step.
+     */
+    @Test fun after_a_restore_begun_as_the_Secret_Key_step_came_in_failed_both_buttons_lead_to_the_password_step() {
+        for (button in listOf(SAVE_AND_CONTINUE, SKIP)) {
+            startOver()
+            backup = { EncryptedParseResult.Failure(IllegalArgumentException(), "Wrong password") }
+            show()
+            goToThePasswordStep()
+            enterPassword()
+            click(PRIVACY)
+            // Both taps come before the next frame.
+            val restoreFromBackup = button(RESTORE_FROM_BACKUP)
+            button(CREATE_VAULT).tap()
+            val kept = checkNotNull(pendingMasterPasswordOf(signUp()))
+            restoreFromBackup.tap()
+            val picker = checkNotNull(shadowOf(activity.activity).nextStartedActivityForResult) { "No file picker" }
+            activity.activity.answer(picker.requestCode, BACKUP_FILE)
+            pass(1_000)
+            type("Backup password", PASSWORD)
+            click(RESTORE)
+            awaitText("Wrong password")
+            assertTrue("$button: the restore zeroed the master password", kept.isZeroed())
+            click("Cancel")
+            assertTrue("$button, got ${texts()}", SECRET_KEY_STEP in texts())
+
+            press(button)
+
+            assertTrue("$button, got ${texts()}", PASSWORD_STEP in texts())
+            assertNull("$button: a Secret Key", pendingSecretKeyOf(signUp()))
+            enterPassword()
+            click(CREATE_VAULT)
+            val shown = secretKeyOnTheStep()
+            click(SAVE_AND_CONTINUE)
+            assertGoesOnAfter(SAVE_AND_CONTINUE, shown)
+            assertEquals("$button: set-ups", listOf(PASSWORD), setUps.map { it.typed })
+        }
+    }
+
+    /** The password page still takes taps while it slides out to the Secret Key step, Back among them. */
+    @Test fun Back_on_the_password_page_as_the_Secret_Key_step_comes_in_zeroes_the_password() {
+        show()
+        goToThePasswordStep()
+        enterPassword()
+        click(PRIVACY)
+        // Both taps come before the next frame.
+        val back = button("Back")
+        button(CREATE_VAULT).tap()
+        val kept = checkNotNull(pendingMasterPasswordOf(signUp()))
+        back.tap()
+        pass(1_000)
+
+        assertTrue("${texts()}", PRIVACY_STEP in texts())
+        assertTrue("Zeroed", kept.isZeroed())
+        assertNull("Dropped", pendingMasterPasswordOf(signUp()))
+        assertNull("The Secret Key", pendingSecretKeyOf(signUp()))
+    }
+
+    @Test fun a_sign_up_after_Delete_vault_saves_the_password_typed_for_it() {
+        show()
+        goToTheSecretKeyStep()
+        val first = checkNotNull(pendingMasterPasswordOf(signUp()))
+        click(SAVE_AND_CONTINUE)
+        awaitText(KIT_PAGE)
+        assertTrue("The password of the set-up that worked is zeroed", first.isZeroed())
+        assertNull("and dropped", pendingMasterPasswordOf(signUp()))
+        saveKit()
+        click(CONFIRM)
+        click(FINISH)
+        click(OPEN_VAULT)
+
+        runBlocking { app.vault.resetVault() }
+        nav.navigate(ONBOARDING) { popUpTo(nav.graph.id) { inclusive = true } }
+        pass(1_000)
+        assertNull("Kept by the new sign-up", pendingMasterPasswordOf(signUp()))
+        goToThePasswordStep()
+        enterPassword(OTHER_PASSWORD)
+        click(PRIVACY)
+        click(CREATE_VAULT)
+        click(SAVE_AND_CONTINUE)
+        awaitText(KIT_PAGE)
+
+        assertEquals("Set-ups", listOf(PASSWORD, OTHER_PASSWORD), setUps.map { it.typed })
+        assertTheVaultOpensWith(OTHER_PASSWORD)
+    }
+
     // ── what the user does ───────────────────────────────────────────────────
 
     /** Signs up with a Secret Key, up to the kit page. */
@@ -688,19 +1053,26 @@ class OnboardingScreenTest {
         click(CREATE_VAULT)
     }
 
-    private fun enterPassword() {
-        type("Master Password", PASSWORD)
-        type("Confirm Password", PASSWORD)
+    private fun enterPassword(password: String = PASSWORD) {
+        type("Master Password", password)
+        type("Confirm Password", password)
     }
 
     private fun skipSecretKey() {
-        click("Continue without Secret Key")
-        click("I understand the risks")
-        click("Skip Secret Key")
+        click(SKIP)
+        click(UNDERSTAND)
+        click(SKIP_CONFIRM)
+    }
+
+    /** Uses [button] of the Secret Key step: Save & Continue, or Skip with its dialog. */
+    private fun press(button: String) = when (button) {
+        SAVE_AND_CONTINUE -> click(SAVE_AND_CONTINUE)
+        SKIP -> skipSecretKey()
+        else -> throw IllegalArgumentException("No $button on the Secret Key step")
     }
 
     private fun restore() {
-        val request = openPicker("Restore from encrypted 1Key backup")
+        val request = openPicker(RESTORE_FROM_BACKUP)
         activity.activity.answer(request, BACKUP_FILE)
         pass(1_000)
         type("Backup password", PASSWORD)
@@ -846,10 +1218,12 @@ class OnboardingScreenTest {
 
     /**
      * Android closes the activity in the background, with [wholeApp] or alone, and the user comes
-     * back to it.
+     * back to it. The master password is kept in memory only, never in what Android keeps.
      */
     private fun restart(wholeApp: Boolean = true, beforeContent: (ComponentActivity) -> Unit = {}) {
         val saved = activity.saveAndClose()
+        // Looked for before the new activity reads it, and failed after there is one to close.
+        val keptAPassword = listOf(PASSWORD, OTHER_PASSWORD).any { holds(saved, it) }
         if (wholeApp) {
             device.prefs.restart()
             app = App()
@@ -857,7 +1231,56 @@ class OnboardingScreenTest {
         storedAnswer = CompletableDeferred()
         seen.clear()
         show(saved, beforeContent)
+        assertFalse("A master password in what Android keeps", keptAPassword)
     }
+
+    /**
+     * Whether [text] is anywhere in [value], as a String or a CharArray, however deep: in the
+     * Bundles, lists, maps and arrays that a Bundle holds after a trip through a Parcel, in the value
+     * of a Compose state (what `rememberSaveable { mutableStateOf(..) }` keeps), in the fields of any
+     * other Parcelable (a SavedStateHandle's Bundle sits in one), and in the bytes of any other
+     * Serializable, as UTF-8 or UTF-16. [seen] keeps it from going round in a circle.
+     */
+    @Suppress("DEPRECATION") // Bundle.get: the check has to see every value, whatever its type.
+    private fun holds(
+        value: Any?,
+        text: String,
+        seen: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap()),
+    ): Boolean {
+        if (value == null || !seen.add(value)) return false
+        return when (value) {
+            is CharSequence -> text in value.toString()
+            is CharArray -> text in String(value)
+            is ByteArray -> value.holdsTheBytesOf(text)
+            is State<*> -> holds(value.value, text, seen)
+            is Bundle -> value.keySet().any { holds(value.get(it), text, seen) }
+            is Map<*, *> -> value.entries.any { holds(it.key, text, seen) || holds(it.value, text, seen) }
+            is Iterable<*> -> value.any { holds(it, text, seen) }
+            is Array<*> -> value.any { holds(it, text, seen) }
+            is SparseArray<*> -> (0 until value.size()).any { holds(value.valueAt(it), text, seen) }
+            is Parcelable -> fieldValuesOf(value).any { holds(it, text, seen) }
+            is Serializable -> serialized(value).holdsTheBytesOf(text)
+            else -> false
+        }
+    }
+
+    /** What the fields of [value] hold, those of its superclasses included, static ones left out. */
+    private fun fieldValuesOf(value: Any): List<Any?> =
+        generateSequence<Class<*>>(value.javaClass) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .flatMap { it.declaredFields.asSequence() }
+            .filterNot { Modifier.isStatic(it.modifiers) }
+            .map { field -> field.apply { isAccessible = true }.get(value) }
+            .toList()
+
+    private fun ByteArray.holdsTheBytesOf(text: String): Boolean =
+        listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE).any { charset ->
+            val part = text.toByteArray(charset)
+            (0..size - part.size).any { start -> part.indices.all { this[start + it] == part[it] } }
+        }
+
+    private fun serialized(value: Serializable): ByteArray =
+        ByteArrayOutputStream().also { bytes -> ObjectOutputStream(bytes).use { it.writeObject(value) } }.toByteArray()
 
     /** The sign-up that came back reads whether a vault exists. Until then nothing may show. */
     private fun learnWhetherAVaultExists() {
@@ -877,9 +1300,19 @@ class OnboardingScreenTest {
         backup = { EMPTY_BACKUP }
         storedAnswer = CompletableDeferred(Unit)
         seen.clear()
+        setUps.clear()
         device = Device()
         app = App()
     }
+
+    /**
+     * A set-up of the Secret Key step: the master password array that it handed the repository, and
+     * what that array held then.
+     */
+    private class SetUp(val password: CharArray, val typed: String)
+
+    /** Notes [password] in [setUps] as a set-up hands it to the repository. */
+    private fun handedOver(password: CharArray): CharArray = password.also { setUps += SetUp(it, String(it)) }
 
     private fun signUp(entry: NavBackStackEntry = nav.getBackStackEntry(ONBOARDING)): AuthViewModel =
         ViewModelProvider(entry, app)[AuthViewModel::class.java]
@@ -921,6 +1354,14 @@ class OnboardingScreenTest {
          * and hands out a stream that drops what is written instead.
          */
         fun failNextWrite() = nextWriteFails.set(true)
+
+        /** The next key derivation fails, so the set-up that makes it saves nothing. */
+        fun failNextDerivation() {
+            crypto.onDerivation = {
+                crypto.onDerivation = null
+                throw IllegalStateException(DERIVATION_ERROR)
+            }
+        }
 
         /** The Keystore cannot wrap the next Secret Key. */
         fun failNextWrap() {
@@ -983,6 +1424,12 @@ class OnboardingScreenTest {
 
                 override suspend fun setupWithSecretKeyFromBackup(password: CharArray, secretKey: ByteArray) =
                     vault.setupWithSecretKeyFromBackup(password, secretKey).also { entriesRestored.await() }
+
+                override suspend fun setupMasterPasswordWithSecretKey(password: CharArray, secretKey: ByteArray) =
+                    vault.setupMasterPasswordWithSecretKey(handedOver(password), secretKey)
+
+                override suspend fun setupMasterPasswordOptingOutOfSecretKey(password: CharArray) =
+                    vault.setupMasterPasswordOptingOutOfSecretKey(handedOver(password))
             }
             val importer = object : VaultImporter by unused() {
                 override suspend fun parseEncrypted(path: String, password: CharArray, secretKey: ByteArray?) =
@@ -1042,6 +1489,13 @@ class OnboardingScreenTest {
         }
     }
 
+    /** Keeps [password] where no view model may keep a master password, for the check of [restart]. */
+    private class Keeper(handle: SavedStateHandle, password: Any) : ViewModel() {
+        init {
+            handle[KEPT] = password
+        }
+    }
+
     // ── what is on screen ────────────────────────────────────────────────────
 
     /** Lets [millis] pass and notes in [seen] what every frame shows. */
@@ -1082,7 +1536,7 @@ class OnboardingScreenTest {
 
     private fun click(text: String) {
         assertTrue("$text is enabled", isEnabled(text))
-        button(text).config[SemanticsActions.OnClick].action!!()
+        button(text).tap()
         pass(1_000)
     }
 
@@ -1094,6 +1548,11 @@ class OnboardingScreenTest {
         } ?: throw AssertionError("No $description on screen, with ${texts()}")
         assertFalse("$description is enabled", SemanticsProperties.Disabled in button.config)
         button.config[SemanticsActions.OnClick].action!!()
+    }
+
+    /** Taps the button, with no frame after it: a tap that came first may have disabled it, unseen yet. */
+    private fun SemanticsNode.tap() {
+        config[SemanticsActions.OnClick].action!!()
     }
 
     /** Types [text] into the field whose label starts with [label]. */
@@ -1109,6 +1568,48 @@ class OnboardingScreenTest {
 
     /** The Secret Key of the vault, as the kit prints it. */
     private fun printedSecretKey(): String = formatCanonicalSkForPrint(bytesToCanonicalSk(device.skWrapper.unwrap()!!))
+
+    /** The Secret Key that the Secret Key step shows, as the kit prints it. */
+    private fun secretKeyOnTheStep(): String {
+        val shown = checkNotNull(signUp().pendingSecretKeyCanonical.value) { "No Secret Key, with ${texts()}" }
+        assertTrue("The step shows $shown, got ${texts()}", shown in texts())
+        return shown
+    }
+
+    /**
+     * The sign-up goes on to the page after [button] of the Secret Key step: the kit page with the
+     * Secret Key [shown] on the step, or the ready page of a vault without a Secret Key.
+     */
+    private fun assertGoesOnAfter(button: String, shown: String) {
+        if (button == SAVE_AND_CONTINUE) {
+            awaitText(KIT_PAGE)
+            assertKitPage(saved = false, confirmed = false)
+            assertEquals("The Secret Key saved", shown, printedSecretKey())
+        } else {
+            awaitText(READY_PAGE)
+            assertNull("A Secret Key saved", device.skWrapper.unwrap())
+        }
+    }
+
+    /** The vault locks, and [password] opens it again. */
+    private fun assertTheVaultOpensWith(password: String) {
+        lock()
+        val result = runBlocking { app.vault.unlockWithPassword(password.toCharArray()) }
+        assertTrue("$result", result is AppResult.Success)
+    }
+
+    /** The master password that [vm] keeps for the Secret Key step: the private array, read by reflection. */
+    private fun pendingMasterPasswordOf(vm: AuthViewModel): CharArray? =
+        privateFieldOf(vm, "pendingMasterPassword") as CharArray?
+
+    /** The Secret Key that [vm] made for the Secret Key step: the private array, read by reflection. */
+    private fun pendingSecretKeyOf(vm: AuthViewModel): ByteArray? =
+        privateFieldOf(vm, "pendingSecretKey") as ByteArray?
+
+    private fun privateFieldOf(vm: AuthViewModel, name: String): Any? =
+        AuthViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.get(vm)
+
+    private fun CharArray.isZeroed() = all { it == ' ' }
 
     /** The kit page with the vault's Secret Key, ready to save. */
     private fun assertKitPage(saved: Boolean, confirmed: Boolean) {
@@ -1128,6 +1629,9 @@ class OnboardingScreenTest {
         val SCANNER = Screen.SecretKeyImportScanner.route
 
         const val PASSWORD = "correct horse battery"
+        const val OTHER_PASSWORD = "another master password"
+        const val KEPT = "kept"
+        const val DERIVATION_ERROR = "No key derivation in this test"
         const val WRAP_ERROR = "No key for the Secret Key in this test"
         const val WRITE_ERROR = "No space for the kit in this test"
         val KIT_PLACE: Uri = Uri.parse("content://files.test/kit.pdf")
@@ -1137,13 +1641,20 @@ class OnboardingScreenTest {
 
         // The steps
         const val GET_STARTED = "Get Started"
+        const val PRIVACY_STEP = "Your privacy matters"
         const val PRIVACY = "I've read and agree to the Privacy Policy"
+        const val PASSWORD_STEP = "Create your master password"
+        const val RESTORE_FROM_BACKUP = "Restore from encrypted 1Key backup"
         const val CREATE_VAULT = "Create Vault"
         const val RESTORE = "Restore"
         const val SECRET_KEY_DIALOG = "Secret Key required"
         const val SCAN = "Scan QR from Emergency Kit"
         const val SECRET_KEY_STEP = "Your Secret Key"
         const val SAVE_AND_CONTINUE = "Save & Continue"
+        const val SKIP = "Continue without Secret Key"
+        const val SKIP_QUESTION = "Are you sure?"
+        const val UNDERSTAND = "I understand the risks"
+        const val SKIP_CONFIRM = "Skip Secret Key"
 
         // The last two pages
         const val KIT_PAGE = "Save your Emergency Kit"

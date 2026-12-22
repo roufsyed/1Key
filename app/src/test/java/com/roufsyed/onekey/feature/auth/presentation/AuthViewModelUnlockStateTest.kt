@@ -215,7 +215,8 @@ class AuthViewModelUnlockStateTest {
         main.scheduler.runCurrent()
         assertEquals("Already complete before the sign-up", false, vm.setupWasAlreadyComplete.value)
 
-        vm.setupSkippingSecretKey(password())
+        vm.keepPendingMasterPassword(password())
+        vm.setupSkippingSecretKey()
         assertNext(Loading, SetupComplete)
         assertTrue("Set up", vault.setUp.value)
         vault.open.value = false
@@ -276,7 +277,8 @@ class AuthViewModelUnlockStateTest {
         }
         withViewModel(vaultThenError) { vm ->
             main.scheduler.runCurrent()
-            vm.setupSkippingSecretKey(password())
+            vm.keepPendingMasterPassword(password())
+            vm.setupSkippingSecretKey()
             assertNext(Loading)
             assertError("Import failed")
             assertEquals("With the error", false, vm.setupWasAlreadyComplete.value)

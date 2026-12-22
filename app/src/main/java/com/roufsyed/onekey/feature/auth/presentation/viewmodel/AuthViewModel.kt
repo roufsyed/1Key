@@ -25,7 +25,9 @@ import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
 import com.roufsyed.onekey.feature.secretkey.scan.canonicalSkToBytes
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -209,11 +211,16 @@ class AuthViewModel @Inject constructor(
 
     /**
      * Takes up the finished sign-up of a vault that this view model did not make (see
-     * [setupWasAlreadyComplete]): [state] becomes SetupComplete, as at the end of a set-up here.
+     * [setupWasAlreadyComplete]): [state] becomes SetupComplete, as at the end of a set-up here,
+     * and a master password typed here since is no longer needed (see [pendingMasterPassword]).
      * Without such a vault, nothing happens.
      */
     fun resumeFinishedSetup() {
-        if (setupWasAlreadyComplete.value == true) _state.compareAndSet(AuthUiState.Idle, AuthUiState.SetupComplete)
+        if (setupWasAlreadyComplete.value == true &&
+            _state.compareAndSet(AuthUiState.Idle, AuthUiState.SetupComplete)
+        ) {
+            clearPendingMasterPassword()
+        }
     }
 
     val isUnlocked: StateFlow<Boolean> = authRepository.isUnlocked()
@@ -315,14 +322,64 @@ class AuthViewModel @Inject constructor(
     }
 
     /**
-     * Completes onboarding with the SK feature enabled. The [password] is
-     * consumed. The repository gets a copy of the [pendingSecretKey] that
-     * only this set-up uses: Back ([clearPendingSecretKey]) and the screen
-     * closing ([onCleared]) zero the pending SK, also while the set-up runs
-     * on, and the set-up still saves the SK that the step showed. That copy
-     * is zeroed once the set-up has ended, however it ends. The pending SK
-     * itself is consumed only on success; a call made after that finds no
-     * pending SK and fails, until [ensurePendingSecretKey] makes a new one.
+     * The master password typed on the sign-up's password step, for the set-up that the Secret
+     * Key step starts: [setupWithSecretKey] ("Save & Continue") or [setupSkippingSecretKey]. It is
+     * kept here, in memory only, and never saved. So a new activity with this view model, after
+     * a rotation or a switch to dark mode, still finds it, and a set-up that failed can be tried
+     * again without typing it again. After Android closed the app, or only its activity, the view
+     * model that comes next has none, and the sign-up shows the password step again.
+     *
+     * This view model owns the array. Each set-up hands the repository a copy of its own, which
+     * is zeroed once that set-up has ended, so the password stays whole for another try. The
+     * password itself is zeroed and dropped as soon as it is no longer needed: after a set-up
+     * that worked, on Back from the Secret Key step and from the password step
+     * ([clearPendingMasterPassword]), when a new one takes its place, when a restore from a
+     * backup starts instead, when a sign-up that is finished already is taken up
+     * ([resumeFinishedSetup]), and when this view model is cleared. Like [pendingSecretKey], it
+     * is read and written on the main thread only.
+     */
+    private var pendingMasterPassword: CharArray? = null
+
+    /** Whether a master password is kept for the Secret Key step (see [pendingMasterPassword]). */
+    val hasPendingMasterPassword: Boolean get() = pendingMasterPassword != null
+
+    /**
+     * Keeps [password], typed on the password step, for the Secret Key step (see
+     * [pendingMasterPassword]). This view model owns the array from now on. A password that was
+     * kept before is zeroed.
+     */
+    fun keepPendingMasterPassword(password: CharArray) {
+        pendingMasterPassword?.fill(' ')
+        pendingMasterPassword = password
+    }
+
+    /**
+     * Zeroes and drops the kept master password, as Back to the password step does.
+     * Idempotent. A set-up that runs keeps its own copy.
+     */
+    fun clearPendingMasterPassword() {
+        pendingMasterPassword?.fill(' ')
+        pendingMasterPassword = null
+    }
+
+    /**
+     * The last set-up that the Secret Key step started. While it is active, neither
+     * [setupWithSecretKey] nor [setupSkippingSecretKey] starts another.
+     */
+    private var setupJob: Job? = null
+
+    /**
+     * Completes onboarding with the SK feature enabled, with the master password that
+     * [keepPendingMasterPassword] handed over. Returns whether it started the set-up. It starts
+     * none while another set-up of the Secret Key step runs, so two quick taps start one, nor
+     * without a kept master password.
+     *
+     * The repository gets copies of the kept password and of the [pendingSecretKey] that only
+     * this set-up uses: Back ([clearPendingMasterPassword], [clearPendingSecretKey]) and the
+     * screen closing ([onCleared]) zero the kept ones, also while the set-up runs on, and the
+     * set-up still saves the SK that the step showed. Both copies are zeroed once the set-up has
+     * ended, however it ends. The kept password and the pending SK themselves are dropped only
+     * on success; a call made after that finds no password and starts nothing.
      *
      * On success:
      *  - The vault is set up under the SK-aware verifier
@@ -333,35 +390,44 @@ class AuthViewModel @Inject constructor(
      *    Emergency Kit save prompt can render the printed form.
      *  - [AuthUiState.SetupComplete] is emitted; the onboarding screen
      *    navigates to the kit save flow.
-     *  - The pending SK is dropped, as [clearPendingSecretKey] drops it.
+     *  - The pending SK and the kept password are dropped, as Back drops
+     *    them.
      *
      * Failure modes:
      *  - No pending SK (programmer error: caller forgot
      *    [ensurePendingSecretKey]) - surfaces as
-     *    [AuthUiState.Error] with a generic message.
+     *    [AuthUiState.Error] with a generic message, and starts nothing.
      *  - Argon2id / Keystore / SP write failure - same as
-     *    [setupMasterPasswordWithSecretKey]. The pending SK is kept, so
-     *    the step still shows the SK that another try saves.
+     *    [setupMasterPasswordWithSecretKey]. The pending SK and the kept
+     *    password stay, so the step still shows the SK that another try
+     *    saves, with the same password. After an SP write failure, though,
+     *    the auth store's guard refuses every save until 1Key restarts
+     *    (AuthStoreGuard.latched), so another try fails too.
      */
-    fun setupWithSecretKey(password: CharArray) {
-        viewModelScope.launch {
-            // This set-up's own copy, made on the main thread before the first
-            // suspension. clearPendingSecretKey and onCleared zero and drop the
-            // pending SK on the main thread, in one step, so the copy is never
-            // of a zeroed SK, and zeroing the pending SK later leaves it whole.
-            val sk = pendingSecretKey?.copyOf()
-            if (sk == null) {
-                password.fill(' ')
-                _state.value = AuthUiState.Error(
-                    "Internal error: no Secret Key was generated. Please go back and try again.",
-                )
-                return@launch
-            }
+    fun setupWithSecretKey(): Boolean {
+        if (setupJob?.isActive == true) return false
+        val keptPassword = pendingMasterPassword ?: return false
+        val keptSk = pendingSecretKey ?: run {
+            _state.value = AuthUiState.Error(
+                "Internal error: no Secret Key was generated. Please go back and try again.",
+            )
+            return false
+        }
+        // This set-up's own copies, made on the main thread. Back and onCleared
+        // zero and drop the kept password and the pending SK on the main thread,
+        // each in one step, so a copy is never of a zeroed one, and zeroing them
+        // later leaves the copies whole.
+        val password = keptPassword.copyOf()
+        val sk = keptSk.copyOf()
+        // UNDISPATCHED: the coroutine runs at once, up to its first suspension,
+        // also in a scope that is cancelled already, so the try below is entered
+        // before this returns and its finally zeroes the copies on every path.
+        setupJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             _state.value = AuthUiState.Loading
             try {
                 // Argon2id verifier + vault key wrap (~600-1600ms) - off Main
                 // so the Loading spinner paints. The repo zeros the password
-                // array only once its save has succeeded; the finally below
+                // copy only once its save has succeeded; the finally below
                 // zeros it on every path.
                 val result = withContext(Dispatchers.Default) {
                     if (password.size < 8) {
@@ -383,37 +449,41 @@ class AuthViewModel @Inject constructor(
                 }
                 if (result is AppResult.Success) {
                     // The holder has its own copy of the SK now: drop the
-                    // pending SK, as Back does.
+                    // pending SK and the password, as Back does.
                     clearPendingSecretKey()
+                    clearPendingMasterPassword()
                 }
             } finally {
                 // withContext returns or throws only once its block has
                 // ended, also when this coroutine was cancelled, so the
-                // repository no longer reads the copy.
+                // repository no longer reads the copies.
                 sk.fill(0)
                 password.fill(' ')
             }
         }
+        return true
     }
 
     /**
-     * Completes onboarding WITHOUT the SK feature. Records the user's explicit
+     * Completes onboarding WITHOUT the SK feature, with the master password that
+     * [keepPendingMasterPassword] handed over. Records the user's explicit
      * opt-out (`sk_opted_out=true`) so the Settings screen surfaces the
-     * "you opted out" tile.
+     * "you opted out" tile. Returns whether it started the set-up, which it
+     * does as [setupWithSecretKey] does: one set-up at a time, only with a
+     * kept master password, and on a copy of it.
      *
      * Called from the OnboardingScreen after the user confirms the
-     * [SecretKeySkipOnboardingDialog]. The pending SK is zeroed and
-     * dropped before the underlying MP-only setup runs.
+     * [SecretKeySkipOnboardingDialog]. The pending SK never reaches the
+     * Keystore on this path. It is zeroed and dropped with the kept password
+     * once the MP-only setup has worked; after a failure both stay, so the
+     * step still shows the SK that "Save & Continue" would save.
      */
-    fun setupSkippingSecretKey(password: CharArray) {
-        viewModelScope.launch {
-            // Drop the generated SK BEFORE running setup. The opt-out flag
-            // is the only persistent state; the bytes themselves never
-            // reach the Keystore.
-            pendingSecretKey?.fill(0)
-            pendingSecretKey = null
-            _pendingSecretKeyCanonical.value = null
-
+    fun setupSkippingSecretKey(): Boolean {
+        if (setupJob?.isActive == true) return false
+        // This set-up's own copy, made on the main thread, as in setupWithSecretKey.
+        val password = pendingMasterPassword?.copyOf() ?: return false
+        // UNDISPATCHED, as in setupWithSecretKey, so the finally zeroes the copy.
+        setupJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             _state.value = AuthUiState.Loading
             try {
                 val result = withContext(Dispatchers.Default) {
@@ -430,10 +500,19 @@ class AuthViewModel @Inject constructor(
                     is AppResult.Success -> AuthUiState.SetupComplete
                     is AppResult.Error -> AuthUiState.Error(result.message ?: "Setup failed")
                 }
+                if (result is AppResult.Success) {
+                    // The opt-out flag is the only persistent state: the SK
+                    // bytes never reached the Keystore. Drop them and the
+                    // password, as Back does.
+                    clearPendingSecretKey()
+                    clearPendingMasterPassword()
+                }
             } finally {
+                // As in setupWithSecretKey: the repository no longer reads the copy.
                 password.fill(' ')
             }
         }
+        return true
     }
 
     fun unlockWithPassword(password: CharArray) {
@@ -772,9 +851,12 @@ class AuthViewModel @Inject constructor(
      * master password, and imports the credentials - all in one step for onboarding.
      *
      * The [password] CharArray is zeroed inside [setupFromBackup] (by AuthRepository) and again
-     * in the finally block as a safety net.
+     * in the finally block as a safety net. The restore takes the place of a sign-up with a
+     * typed master password, so a kept one is zeroed and dropped at once (see
+     * [pendingMasterPassword]).
      */
     fun restoreFromEncryptedBackup(uri: Uri, password: CharArray, context: Context) {
+        clearPendingMasterPassword()
         viewModelScope.launch {
             _state.value = AuthUiState.Loading
             val tmpFile = File(context.cacheDir, "restore.1key")
@@ -1048,6 +1130,7 @@ class AuthViewModel @Inject constructor(
         super.onCleared()
         pendingSecretKey?.fill(0)
         pendingSecretKey = null
+        clearPendingMasterPassword()
         val current = _state.value
         if (current is AuthUiState.SecretKeyRequiredForRestore) {
             current.pendingPassword.fill(' ')
