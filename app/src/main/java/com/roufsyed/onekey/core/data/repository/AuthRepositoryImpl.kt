@@ -14,6 +14,7 @@ import com.roufsyed.onekey.core.security.AuthChanges
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.EncryptedData
+import com.roufsyed.onekey.core.security.HeldKeyComparison
 import com.roufsyed.onekey.core.security.KDF_LEGACY_ARGON2ID
 import com.roufsyed.onekey.core.security.KDF_LEGACY_PBKDF2
 import com.roufsyed.onekey.core.security.KDF_V3_CUSTOM
@@ -595,15 +596,23 @@ class AuthRepositoryImpl @Inject constructor(
     /**
      * Opens the vault with the master password. Under the auth lock, in this order: the
      * password check, which reads the Secret Key once when the vault has one; the open of
-     * the stored vault key; the upgrades of an older vault, whose failure never fails the
-     * unlock; then the vault opens, the Secret Key holder first and [VaultKeyHolder.setKey]
-     * last; and, unless the guard is latched, the copies for the sync. The sync starts
-     * once the lock is given back ([startSync]).
+     * the stored vault key, and when the vault is open already its comparison with the key
+     * held ([requireSameKeyIfOpen]); the upgrades of an older vault, whose failure never
+     * fails the unlock; then the vault opens, the Secret Key holder first and
+     * [VaultKeyHolder.setKey] last; and, unless the guard is latched, the copies for the
+     * sync. The sync starts once the lock is given back ([startSync]).
      *
-     * So the unlock either fails with nothing opened, or opens the vault and succeeds:
-     * once the vault is open, nothing can turn the result into an error, the start of the
-     * sync included. Only a throw can still reach the caller then: an Error, or the
-     * CancellationException that a caller cancelled meanwhile gets in place of the result.
+     * So an unlock of a locked vault either fails with nothing opened, or opens the vault
+     * and succeeds: once the vault is open, nothing can turn the result into an error, the
+     * start of the sync included. Only a throw can still reach the caller then: an Error, or
+     * the CancellationException that a caller cancelled meanwhile gets in place of the result.
+     *
+     * When the vault is open already, as when Settings and Backup check the master password,
+     * it keeps the key it holds and is not opened again ([requireSameKeyIfOpen]); the rest
+     * runs as for a locked vault, and the Secret Key goes into its holder only while the vault
+     * stays open ([putInSecretKeyHolder]). When the stored vault key opens to another key,
+     * the unlock fails with [AuthFailure.StoredCopyMismatch] before it saves, deletes or puts
+     * anything in a holder, and starts no sync.
      *
      * Zeroes [password] on every path once the lock is held, and every copy it makes: the
      * Secret Key it read, and the copies for the sync unless the sync engine took them. A
@@ -633,6 +642,10 @@ class AuthRepositoryImpl @Inject constructor(
                         checkMasterPassword(password, kdfVersion, verifier, secretKey)
 
                         val vaultKey = unwrapStoredKey()
+                        // When the vault is open already, it keeps the key it holds. A stored
+                        // vault key that opened to another key stops the unlock here, before
+                        // anything is saved, deleted or put in a holder.
+                        val alreadyOpen = requireSameKeyIfOpen(vaultKey)
 
                         // The upgrades of an older vault. Each is refused while the guard is
                         // latched and throws when its save fails, and neither may fail the
@@ -658,9 +671,9 @@ class AuthRepositoryImpl @Inject constructor(
                         // wrong length, and setKey cannot throw: the unlock either fails
                         // with nothing opened or opens both. The rest of the session reads
                         // the Secret Key from the holder for V5 backups and the Emergency
-                        // Kit.
-                        if (secretKey != null) secretKeyHolder.setBytes(secretKey)
-                        keyHolder.setKey(vaultKey)
+                        // Kit. A vault that was open already keeps its key.
+                        if (secretKey != null) putInSecretKeyHolder(secretKey, alreadyOpen)
+                        if (!alreadyOpen) keyHolder.setKey(vaultKey)
 
                         // What a sync needs is taken here, while the lock is held: a copy of
                         // the password and a copy of the Secret Key read above. The sync
@@ -755,44 +768,102 @@ class AuthRepositoryImpl @Inject constructor(
 
     /**
      * Opens the vault after the biometric prompt that the caller showed has passed. Under the
-     * auth lock, in this order: the open of the stored vault key; the Secret Key goes into its
-     * holder, best effort ([loadSecretKeyIntoHolderIfEnabled]); and last the vault opens
-     * ([VaultKeyHolder.setKey]).
+     * auth lock, in this order: the open of the stored vault key, and when the vault is open
+     * already its comparison with the key held ([requireSameKeyIfOpen]); the Secret Key goes
+     * into its holder, best effort ([loadSecretKeyIntoHolderIfEnabled]); and last the vault
+     * opens ([VaultKeyHolder.setKey]). A vault that was open already keeps the key it holds
+     * and is not opened again.
      *
-     * So the unlock either fails with nothing opened, or opens the vault and succeeds: once
-     * the vault is open, nothing can turn the result into an error. Only an Error can still
-     * reach the caller then, as a throw.
+     * So an unlock of a locked vault either fails with nothing opened, or opens the vault and
+     * succeeds: once the vault is open, nothing can turn the result into an error. Only an
+     * Error can still reach the caller then, as a throw.
      */
     override suspend fun unlockWithBiometric(): AppResult<Unit> = runCatchingResult {
         migrationComplete.await()
         guard.mutex.withLock {
             refuseWhileFailedClosed()
             val vaultKey = unwrapStoredKey()
-            loadSecretKeyIntoHolderIfEnabled()
-            keyHolder.setKey(vaultKey)
+            val alreadyOpen = requireSameKeyIfOpen(vaultKey)
+            loadSecretKeyIntoHolderIfEnabled(alreadyOpen)
+            if (!alreadyOpen) keyHolder.setKey(vaultKey)
         }
     }
 
     /**
-     * Puts the Secret Key in its holder, when Secret Key is enabled on this device, right
-     * before a PIN or biometric unlock opens the vault. The rest of the session reads it from
-     * there, as the Emergency Kit and the encrypted backup export do. It comes before the
-     * open, as in the master-password unlock: a lock that follows the open at once, such as
-     * the auto-lock of a vault that opens in the background, then clears it with the vault
-     * key.
+     * Whether the vault is open already, and when it is, a check that the key it holds has the
+     * bytes of [vaultKey], the key that the stored vault key has just opened to. An unlock can
+     * run while the vault is open: Settings and Backup check the master password that way, and
+     * the Lock screen and the autofill screens can ask for an unlock while another screen has
+     * opened the vault. Such an unlock keeps the key that is open, which code that reads the
+     * vault may be using, and never replaces it, not even with the same bytes. A stored vault
+     * key that opened to another key can then never take the place of the key that the open
+     * vault reads and saves its entries with.
+     *
+     * The keys are compared in a time that depends on their lengths only, and their bytes are
+     * not handed out ([VaultKeyHolder.compareWithHeldKey]).
+     *
+     * @return true when the vault is open with the bytes of [vaultKey], false when no key is
+     *   held.
+     * @throws AuthFailure.StoredCopyMismatch when the vault is open with another key. Each
+     *   unlock asks right after the stored vault key opened and before it saves, deletes or
+     *   puts anything in a holder, so an unlock that this stops changes nothing, and the vault
+     *   stays open with the key it holds.
+     */
+    private fun requireSameKeyIfOpen(vaultKey: javax.crypto.SecretKey): Boolean =
+        when (keyHolder.compareWithHeldKey(vaultKey)) {
+            HeldKeyComparison.NO_KEY_HELD -> false
+            HeldKeyComparison.SAME -> true
+            HeldKeyComparison.DIFFERENT -> throw AuthFailure.StoredCopyMismatch()
+        }
+
+    /**
+     * Puts [secretKey], which an unlock has read, in its holder. When the unlock is about to
+     * open the vault ([vaultAlreadyOpen] false), the holder gets it right before
+     * [VaultKeyHolder.setKey], and a key of the wrong length throws before anything is open.
+     *
+     * When the vault was open already, the unlock does not open it again, so a lock since the
+     * comparison with the key held ([requireSameKeyIfOpen]) stays in force, and the Secret Key
+     * must not end up in the holder of the vault it locked: the holder gets it only while the
+     * vault is open. [lock], which does not wait for the auth lock, clears the Secret Key
+     * holder first and then marks the vault locked ([VaultKeyHolder.isUnlocked] turns false).
+     * If a lock marked the vault locked before the first check, nothing goes in; if it marks
+     * it locked between the two checks, the second check finds that and clears the holder; if
+     * it clears the holder after [SecretKeyHolder.setBytes], that clear zeroes this Secret
+     * Key. Only a lock on another thread whose clear comes before setBytes and whose mark
+     * comes after the second check would leave the Secret Key held. A Secret Key enable or
+     * rotate makes the same two checks (holdNewSecretKeyWhileUnlocked).
+     */
+    private fun putInSecretKeyHolder(secretKey: ByteArray, vaultAlreadyOpen: Boolean) {
+        if (!vaultAlreadyOpen) {
+            secretKeyHolder.setBytes(secretKey)
+            return
+        }
+        if (!keyHolder.isUnlocked.value) return
+        secretKeyHolder.setBytes(secretKey)
+        if (!keyHolder.isUnlocked.value) secretKeyHolder.clear()
+    }
+
+    /**
+     * Puts the Secret Key in its holder, when Secret Key is enabled on this device, for a PIN or
+     * biometric unlock: right before the unlock opens the vault, or, when it found the vault
+     * open already ([vaultAlreadyOpen]), only while the vault stays open
+     * ([putInSecretKeyHolder]). The rest of the session reads it from there, as the Emergency
+     * Kit and the encrypted backup export do. It comes before the open, as in the
+     * master-password unlock: a lock that follows the open at once, such as the auto-lock of a
+     * vault that opens in the background, then clears it with the vault key.
      *
      * Best effort: every step that can fail the unlock has passed by now, so a Secret Key
      * that cannot be read, or that the holder refuses, does not fail the unlock. The holder
-     * then does not get it, the vault opens all the same, and the failure is logged by its
-     * class name only; an Error still propagates. When Secret Key is enabled but the wrapper
-     * holds no key, the holder does not get one either, and nothing is logged, as before. The
-     * bytes read are zeroed on every path; the holder keeps a copy of its own.
+     * then does not get it, the vault opens, or stays open, all the same, and the failure is
+     * logged by its class name only; an Error still propagates. When Secret Key is enabled but
+     * the wrapper holds no key, the holder does not get one either, and nothing is logged, as
+     * before. The bytes read are zeroed on every path; the holder keeps a copy of its own.
      */
-    private fun loadSecretKeyIntoHolderIfEnabled() {
+    private fun loadSecretKeyIntoHolderIfEnabled(vaultAlreadyOpen: Boolean) {
         var secretKey: ByteArray? = null
         try {
             secretKey = unwrapSecretKeyIfEnabled() ?: return
-            secretKeyHolder.setBytes(secretKey)
+            putInSecretKeyHolder(secretKey, vaultAlreadyOpen)
         } catch (e: Exception) {
             Log.w(TAG, "Secret Key not loaded: ${e.javaClass.simpleName}")
         } finally {
@@ -902,14 +973,18 @@ class AuthRepositoryImpl @Inject constructor(
 
     /**
      * Opens the vault with the PIN. Under the auth lock, in this order: the PIN check; the
-     * open of the stored vault key; the upgrade of an older PIN check, whose failure never
-     * fails the unlock; the Secret Key goes into its holder, best effort
+     * open of the stored vault key, and when the vault is open already its comparison with
+     * the key held ([requireSameKeyIfOpen]); the upgrade of an older PIN check, whose failure
+     * never fails the unlock; the Secret Key goes into its holder, best effort
      * ([loadSecretKeyIntoHolderIfEnabled]); and last the vault opens ([VaultKeyHolder.setKey]).
+     * A vault that was open already keeps the key it holds and is not opened again. The
+     * comparison comes before the upgrade, so a stored vault key that opens to another key
+     * saves nothing.
      *
-     * So the unlock either fails with nothing opened, or opens the vault and succeeds: once
-     * the vault is open, nothing can turn the result into an error. Only a throw can still
-     * reach the caller then: an Error, or the CancellationException that a caller cancelled
-     * meanwhile gets in place of the result.
+     * So an unlock of a locked vault either fails with nothing opened, or opens the vault and
+     * succeeds: once the vault is open, nothing can turn the result into an error. Only a
+     * throw can still reach the caller then: an Error, or the CancellationException that a
+     * caller cancelled meanwhile gets in place of the result.
      *
      * Zeroes [pin] on every path once the lock is held, and the copy of it that it makes. A
      * call cancelled before it holds the lock does nothing, and [pin] stays the caller's.
@@ -940,6 +1015,10 @@ class AuthRepositoryImpl @Inject constructor(
                     verifyPinInternal(pinCopy)
 
                     val vaultKey = unwrapStoredKey()
+                    // When the vault is open already, it keeps the key it holds. A stored
+                    // vault key that opened to another key stops the unlock here, before the
+                    // upgrade below can save anything.
+                    val alreadyOpen = requireSameKeyIfOpen(vaultKey)
 
                     // The upgrade of an older PIN check. It is refused while the guard is
                     // latched and throws when its save fails, and it may not fail the unlock.
@@ -952,9 +1031,10 @@ class AuthRepositoryImpl @Inject constructor(
                     }
 
                     // The vault opens only now, after every step that can fail the unlock,
-                    // and after the best-effort load of the Secret Key into its holder.
-                    loadSecretKeyIntoHolderIfEnabled()
-                    keyHolder.setKey(vaultKey)
+                    // and after the best-effort load of the Secret Key into its holder. A
+                    // vault that was open already keeps its key.
+                    loadSecretKeyIntoHolderIfEnabled(alreadyOpen)
+                    if (!alreadyOpen) keyHolder.setKey(vaultKey)
                 } finally {
                     pinCopy?.fill(' ')
                     pin.fill(' ')

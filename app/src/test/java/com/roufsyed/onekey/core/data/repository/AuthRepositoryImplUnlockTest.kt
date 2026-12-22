@@ -7,10 +7,12 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.security.AuthChanges
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.KDF_LEGACY_ARGON2ID
 import com.roufsyed.onekey.core.security.KDF_LEGACY_PBKDF2
+import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V1
 import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V2
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.KdfPreset
@@ -42,6 +44,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -53,10 +56,15 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
 import java.io.File
+import java.util.concurrent.Callable
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * A master-password unlock opens the vault only after every step that can fail has run: the
@@ -78,6 +86,18 @@ import javax.crypto.SecretKey
  * fail the unlock (owner decision D7-A). Only after that does the vault open, as in the
  * master-password unlock. A PIN unlock zeroes the typed PIN and its own copy of it on every
  * path.
+ *
+ * An unlock can also run while the vault is open: Settings and Backup check the master password
+ * that way, and the Lock screen and the autofill screens can ask for an unlock while another
+ * screen has opened the vault. Such an unlock keeps the key that the vault holds, the very same
+ * key object, and the key holder keeps its copy of that key's bytes. The rest of the unlock runs
+ * as on a locked vault; the Secret Key goes into its holder only while the vault stays open. A
+ * stored vault key that opens to another key than the one held fails the unlock with
+ * StoredCopyMismatch, and the unlock changes nothing: no save, no Keystore key made or deleted,
+ * no holder touched, no sync, and the vault stays open with the key it holds (rule R10 of the
+ * password-locked key plan). The unlock compares the keys after the password or PIN check: a
+ * lock that comes after the comparison stays, while one that comes during the check leaves no
+ * key to compare, and the unlock then opens the vault again, as it opens a locked vault.
  *
  * Runs the real repository on [SimulatedDiskPrefs], whose saves can be made to fail.
  * [TestCrypto] stands in for the Keystore keys and Argon2id, [InMemorySkWrapper] for the
@@ -104,6 +124,12 @@ class AuthRepositoryImplUnlockTest {
     private lateinit var sync: KeepingSync
     private lateinit var repo: AuthRepositoryImpl
 
+    /**
+     * Runs in each read of the Secret Key holder between its read of the Secret Key held and its
+     * copy, while the reader holds the holder's monitor (see [PausedReader]).
+     */
+    @Volatile private var betweenReadAndCopy: () -> Unit = {}
+
     private val password = "correct horse battery"
     private val newPassword = "staple battery horse"
     private val wrongPassword = "not the password"
@@ -111,13 +137,36 @@ class AuthRepositoryImplUnlockTest {
     private val pin = "123456"
     private val wrongPin = "000000"
     private val wrongPinText = "Incorrect PIN. Please try again."
+    private val storedCopyMismatchText =
+        "1Key found a problem with a stored copy of your vault key. " +
+            "Nothing was changed, and your vault stays open."
     private val secretKey = ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it * 7 + 3).toByte() }
+    private val otherSecretKey = ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it * 11 + 5).toByte() }
 
     /** The two unlocks that open the vault without the master password. */
     private enum class Unlock(val label: String) {
         PIN("PIN unlock"),
         BIOMETRIC("biometric unlock"),
     }
+
+    /** The three unlocks: with the master password, the PIN or biometrics. */
+    private enum class AnyUnlock(val label: String) {
+        PASSWORD("password unlock"),
+        PIN("PIN unlock"),
+        BIOMETRIC("biometric unlock"),
+    }
+
+    /** What an unlock must leave as it was when the stored vault key opens to another key than the one held. */
+    private class DeviceState(
+        val memory: Map<String, Any?>,
+        val disk: Map<String, Any>,
+        val saves: Int,
+        val keysCreated: List<String>,
+        val logs: Int,
+        val secretKeyAliasCalls: Int,
+        val heldKeyBytes: ByteArray?,
+        val heldSecretKey: ByteArray?,
+    )
 
     @Before fun setUp() {
         context = RuntimeEnvironment.getApplication()
@@ -723,6 +772,300 @@ class AuthRepositoryImplUnlockTest {
         assertTrue("And the copy that the PIN check read", read.single().isZeroed())
     }
 
+    // -- An unlock while the vault is open (R10) ---------------------------------
+
+    @Test fun reauth_neverReplacesHeldKey() = runBlocking {
+        for (unlock in AnyUnlock.entries) {
+            val what = "a ${unlock.label} while the vault is open"
+            newDevice()
+            val vaultKey = lockedVaultWithAPin()
+            assertTrue("$what: the first unlock", repo.unlockWithPassword(password.toCharArray()) is AppResult.Success)
+            val heldKey = keyHolder.requireKey()
+            val heldBytes = checkNotNull(heldKeyBytes()) { "$what: the key holder keeps no copy of the key's bytes" }
+            val heldBytesBefore = heldBytes.copyOf()
+
+            val result = unlock.attempt()
+
+            assertTrue("$what: expected success, got $result", result is AppResult.Success)
+            assertTrue("$what: the vault must stay open", keyHolder.isUnlocked())
+            assertSame("$what: with the very key object it held", heldKey, keyHolder.requireKey())
+            assertSame("$what: the key holder must keep its copy of that key's bytes", heldBytes, heldKeyBytes())
+            assertArrayEquals("$what: and that copy must not be zeroed", heldBytesBefore, heldBytes)
+            assertArrayEquals("$what: the vault's own key", vaultKey, heldBytes)
+        }
+    }
+
+    @Test fun a_password_unlock_while_the_vault_is_open_with_another_key_fails_and_changes_nothing() = runBlocking {
+        class Case(
+            val what: String,
+            val withASecretKey: Boolean,
+            /** Makes the locked vault; returns the key that its stored vault key opens to. */
+            val lockedVault: suspend () -> ByteArray,
+        )
+        val cases = listOf(
+            // Both upgrades of an older vault are due: the PBKDF2 password check, and the legacy
+            // Keystore key, for which the upgrade makes a new Keystore key and deletes the old one.
+            Case("an older password-only vault", withASecretKey = false) {
+                lockedPasswordOnlyVault(onTheLegacyKey = true, withAPbkdf2Check = true)
+            },
+            // The Keystore upgrade is due, and the password check reads the Secret Key, which
+            // must then not go into its holder.
+            Case("an older vault with a Secret Key", withASecretKey = true) {
+                lockedVaultWithASecretKey(onTheLegacyKey = true)
+            },
+        )
+        for (case in cases) {
+            newDevice()
+            val heldKey = openWithAnotherKey(case.lockedVault())
+            val before = deviceState()
+            val typed = password.toCharArray()
+
+            val result = repo.unlockWithPassword(typed)
+
+            assertStoppedByTheMismatch(case.what, result, heldKey, before)
+            assertTrue("${case.what}: the typed password must be zeroed", typed.isZeroed())
+            assertEquals(
+                "${case.what}: reads of the Secret Key",
+                if (case.withASecretKey) 1 else 0,
+                skWrapper.unwrapped.size,
+            )
+            assertTrue("${case.what}: the Secret Key it read must be zeroed", skWrapper.unwrapped.all { it.isZeroed() })
+        }
+    }
+
+    @Test fun a_pin_unlock_while_the_vault_is_open_with_another_key_fails_and_changes_nothing() = runBlocking {
+        // With the PIN check of older versions, whose upgrade the unlock would otherwise save.
+        val heldKey = openWithAnotherKey(lockedVaultWithAPin(withAPbkdf2Pin = true))
+        val before = deviceState()
+        val typed = pin.toCharArray()
+
+        val result = repo.unlockWithPin(typed)
+
+        assertStoppedByTheMismatch("PIN unlock", result, heldKey, before)
+        assertTrue("The typed PIN must be zeroed", typed.isZeroed())
+        assertTrue("It must not read the Secret Key", skWrapper.unwrapped.isEmpty())
+    }
+
+    @Test fun a_biometric_unlock_while_the_vault_is_open_with_another_key_fails_and_changes_nothing() = runBlocking {
+        val heldKey = openWithAnotherKey(lockedVaultWithASecretKey())
+        val before = deviceState()
+
+        val result = repo.unlockWithBiometric()
+
+        assertStoppedByTheMismatch("biometric unlock", result, heldKey, before)
+        assertTrue("It must not read the Secret Key", skWrapper.unwrapped.isEmpty())
+    }
+
+    @Test fun a_password_unlock_while_the_vault_is_open_still_upgrades_fills_the_secret_key_holder_and_syncs() =
+        runBlocking {
+            class Case(
+                val what: String,
+                val withASecretKey: Boolean,
+                /** Makes the locked vault; returns its vault key. */
+                val lockedVault: suspend () -> ByteArray,
+            )
+            val cases = listOf(
+                // Both upgrades of an older vault are due: the PBKDF2 password check, and the legacy
+                // Keystore key.
+                Case("an older password-only vault", withASecretKey = false) {
+                    lockedPasswordOnlyVault(onTheLegacyKey = true, withAPbkdf2Check = true)
+                },
+                // The Keystore upgrade is due. The encrypted export checks the master password before
+                // it runs, and needs that check to fill the Secret Key holder.
+                Case("an older vault with a Secret Key", withASecretKey = true) {
+                    lockedVaultWithASecretKey(onTheLegacyKey = true)
+                },
+            )
+            for (case in cases) {
+                val what = "${case.what}: a password unlock while the vault is open"
+                newDevice()
+                val vaultKey = case.lockedVault()
+                // A biometric unlock opens the vault without any upgrade, and its read of the Secret
+                // Key fails, so the vault is open with an empty Secret Key holder (owner decision
+                // D7-A).
+                openWithAnEmptySecretKeyHolder()
+                val heldKey = keyHolder.requireKey()
+                val typed = password.toCharArray()
+
+                val result = repo.unlockWithPassword(typed)
+
+                assertOpened(what, result, vaultKey, case.withASecretKey)
+                assertSame("$what: the vault must keep the key object it held", heldKey, keyHolder.requireKey())
+                if (!case.withASecretKey) {
+                    // KDF_LEGACY_ARGON2ID is the code the upgrade saves for an Argon2id check.
+                    assertEquals(
+                        "$what: the password check upgrade must still be saved",
+                        KDF_LEGACY_ARGON2ID,
+                        prefs.onDisk()[SP_KDF_VERSION],
+                    )
+                }
+                assertEquals(
+                    "$what: the Keystore upgrade must still be saved",
+                    true,
+                    prefs.onDisk()[SP_KEYSTORE_UPGRADED],
+                )
+                assertEquals(
+                    "$what: with the upgraded Keystore key that it made",
+                    listOf(KEYSTORE_ALIAS_V1, KEYSTORE_ALIAS_V2),
+                    crypto.keysCreated,
+                )
+                val handed = sync.handed.single()
+                assertEquals("$what: the sync must get the password", password, String(handed.password))
+                if (case.withASecretKey) {
+                    assertArrayEquals("$what: and the Secret Key", secretKey, handed.secretKey)
+                    assertTrue("$what: the Secret Key it read must be zeroed", skWrapper.unwrapped.single().isZeroed())
+                } else {
+                    assertNull("$what: and no Secret Key", handed.secretKey)
+                }
+                assertTrue("$what: the typed password must be zeroed", typed.isZeroed())
+            }
+        }
+
+    @Test fun a_pin_or_biometric_unlock_while_the_vault_is_open_fills_the_secret_key_holder() = runBlocking {
+        for (unlock in Unlock.entries) {
+            val what = "a ${unlock.label} while the vault is open"
+            newDevice()
+            // With the PIN check of older versions, which only a PIN unlock upgrades.
+            val vaultKey = lockedVaultWithAPin(withAPbkdf2Pin = true)
+            openWithAnEmptySecretKeyHolder()
+            val heldKey = keyHolder.requireKey()
+
+            val result = unlock.attempt()
+
+            assertOpened(what, result, vaultKey, withASecretKey = true)
+            assertSame("$what: the vault must keep the key object it held", heldKey, keyHolder.requireKey())
+            assertEquals(
+                "$what: the PIN check, which a PIN unlock still upgrades",
+                if (unlock == Unlock.PIN) KDF_LEGACY_ARGON2ID else KDF_LEGACY_PBKDF2,
+                prefs.onDisk()[SP_PIN_KDF_VERSION],
+            )
+            assertTrue("$what: the Secret Key it read must be zeroed", skWrapper.unwrapped.single().isZeroed())
+        }
+    }
+
+    @Test fun a_lock_after_the_comparison_of_an_unlock_while_the_vault_is_open_stays_and_leaves_no_secret_key_held() =
+        runBlocking {
+            for (unlock in AnyUnlock.entries) {
+                val what = "a ${unlock.label} while the vault is open"
+                newDevice()
+                if (unlock == AnyUnlock.PASSWORD) {
+                    // On the legacy Keystore key, the password unlock makes the Keystore upgrade
+                    // after it compared the stored vault key with the key held and before it fills
+                    // the Secret Key holder. The lock comes as the upgrade makes its Keystore key.
+                    lockedVaultWithASecretKey(onTheLegacyKey = true)
+                    assertTrue("$what: the first unlock", repo.unlockWithBiometric() is AppResult.Success)
+                    crypto.onKeyGenerated = { lockDuringTheUnlock() }
+                } else {
+                    // A PIN or biometric unlock reads the Secret Key after that comparison: the
+                    // lock comes during that read.
+                    lockedVaultWithAPin()
+                    assertTrue("$what: the first unlock", repo.unlockWithBiometric() is AppResult.Success)
+                    skWrapper.onUnwrap = { lockDuringTheUnlock() }
+                }
+                assertTrue("$what: sanity, the first unlock filled the holder", skHolder.isPresent())
+
+                val result = unlock.attempt()
+
+                assertTrue("$what: expected success, got $result", result is AppResult.Success)
+                assertFalse("$what: the lock must stay: the vault is not opened again", keyHolder.isUnlocked())
+                assertFalse("$what: and no Secret Key may be held", skHolder.isPresent())
+            }
+        }
+
+    @Test fun a_lock_before_the_comparison_of_an_unlock_while_the_vault_is_open_leaves_the_vault_open_again() =
+        runBlocking {
+            // The comparison comes after the password or PIN check. A lock while the check derives
+            // its key leaves no key held at the comparison, so the unlock runs as on a locked vault
+            // and opens it again, with the key of its stored copy. A biometric unlock has no step
+            // before the comparison that a lock could fall in.
+            for (unlock in listOf(AnyUnlock.PASSWORD, AnyUnlock.PIN)) {
+                val what = "a ${unlock.label} while the vault is open"
+                newDevice()
+                val vaultKey = lockedVaultWithAPin()
+                assertTrue("$what: the first unlock", repo.unlockWithBiometric() is AppResult.Success)
+                val heldKey = keyHolder.requireKey()
+                crypto.onDerivation = { lockDuringTheUnlock() }
+
+                val result = unlock.attempt()
+
+                assertOpened(what, result, vaultKey, withASecretKey = true)
+                assertNotSame("$what: with a new key object, from its stored copy", heldKey, keyHolder.requireKey())
+            }
+        }
+
+    @Test fun the_put_of_an_unlock_while_the_vault_is_open_clears_the_holder_when_a_lock_comes_during_it() {
+        // The second of the two checks of the put (AuthRepositoryImpl.putInSecretKeyHolder). A
+        // biometric unlock runs on the thread that calls it, so the test sees that thread wait for
+        // the paused reader inside SecretKeyHolder.setBytes, after the first check found the vault
+        // open. Then the vault is marked locked. A real lock clears the Secret Key holder first;
+        // that clear is left out here, because it would wait for the paused reader too, and the
+        // put replaces what the holder holds anyway.
+        runBlocking {
+            lockedVaultWithAPin()
+            assertTrue("The first unlock", repo.unlockWithBiometric() is AppResult.Success)
+        }
+        val pausedReader = PausedReader()
+        val result = try {
+            val unlock = FutureTask(Callable { runBlocking { repo.unlockWithBiometric() } })
+            val unlocker = Thread(unlock, "unlocker").apply { start() }
+            assertEquals(
+                "The unlock must find the vault open and wait for the reader to put the Secret Key in",
+                Thread.State.BLOCKED,
+                awaitBlockedInThePutOrTerminated(unlocker),
+            )
+            keyHolder.lock()
+            pausedReader.resume()
+            unlock.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        } finally {
+            pausedReader.resume()
+        }
+
+        assertTrue("Expected success, got $result", result is AppResult.Success)
+        assertFalse("The lock must stay", keyHolder.isUnlocked())
+        assertFalse("and no Secret Key may be held", skHolder.isPresent())
+    }
+
+    @Test fun the_put_of_an_unlock_while_the_vault_is_open_puts_nothing_in_once_the_vault_is_locked() {
+        // The first of the two checks of the put (AuthRepositoryImpl.putInSecretKeyHolder). The
+        // holder cannot show a Secret Key that was put in and cleared again at once; here a put
+        // would wait for the paused reader, and the test would see that. The vault is marked locked
+        // while the unlock reads the Secret Key, after its comparison and before its put. A real
+        // lock clears the Secret Key holder first; that clear is left out here, because it would
+        // wait for the paused reader, so the holder still holds another Secret Key, which shows
+        // that nothing was put in.
+        runBlocking {
+            lockedVaultWithAPin()
+            assertTrue("The first unlock", repo.unlockWithBiometric() is AppResult.Success)
+        }
+        skHolder.setBytes(otherSecretKey)
+        skWrapper.onUnwrap = { keyHolder.lock() }
+        val pausedReader = PausedReader()
+        val unlock = FutureTask(Callable { runBlocking { repo.unlockWithBiometric() } })
+        val unlockerState = try {
+            val unlocker = Thread(unlock, "unlocker").apply { start() }
+            awaitBlockedInThePutOrTerminated(unlocker)
+        } finally {
+            pausedReader.resume()
+        }
+
+        assertEquals("With the vault locked, nothing may be put in the holder", Thread.State.TERMINATED, unlockerState)
+        val result = unlock.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        assertTrue("Expected success, got $result", result is AppResult.Success)
+        assertFalse("The lock must stay", keyHolder.isUnlocked())
+        skHolder.withBytes { assertArrayEquals("The holder must be left as it was", otherSecretKey, it) }
+    }
+
+    @Test fun an_unlock_of_a_locked_vault_still_opens_it_with_the_key_of_its_stored_copy() = runBlocking {
+        for (unlock in AnyUnlock.entries) {
+            newDevice()
+            val vaultKey = lockedVaultWithAPin()
+
+            val result = unlock.attempt()
+
+            assertOpened("a ${unlock.label} of a locked vault", result, vaultKey, withASecretKey = true)
+        }
+    }
+
     // -- Helpers -----------------------------------------------------------------
 
     /**
@@ -845,6 +1188,161 @@ class AuthRepositoryImplUnlockTest {
         Unlock.BIOMETRIC -> repo.unlockWithBiometric()
     }
 
+    private suspend fun AnyUnlock.attempt(): AppResult<Unit> = when (this) {
+        AnyUnlock.PASSWORD -> repo.unlockWithPassword(password.toCharArray())
+        AnyUnlock.PIN -> repo.unlockWithPin(pin.toCharArray())
+        AnyUnlock.BIOMETRIC -> repo.unlockWithBiometric()
+    }
+
+    /**
+     * Opens the locked vault with another key than the one its stored vault key opens to,
+     * [storedVaultKey], as a stored copy that went wrong would leave it, and puts another Secret
+     * Key than the vault's in the Secret Key holder. Returns the key that the vault then holds.
+     */
+    private fun openWithAnotherKey(storedVaultKey: ByteArray): SecretKey {
+        val other = SecretKeySpec(ByteArray(storedVaultKey.size) { (storedVaultKey[it] + 1).toByte() }, "AES")
+        keyHolder.setKey(other)
+        skHolder.setBytes(otherSecretKey)
+        return other
+    }
+
+    /**
+     * Opens the locked vault with a biometric unlock, which makes no upgrade and whose read of the
+     * Secret Key fails, so the Secret Key holder stays empty. What the doubles saw is then forgotten.
+     */
+    private suspend fun openWithAnEmptySecretKeyHolder() {
+        skWrapper.onUnwrap = { throw IllegalStateException("Keystore unavailable") }
+        assertTrue("The opening unlock", repo.unlockWithBiometric() is AppResult.Success)
+        skWrapper.onUnwrap = null
+        assertTrue("The vault must be open", keyHolder.isUnlocked())
+        assertFalse("with no Secret Key held", skHolder.isPresent())
+        skWrapper.unwrapped.clear()
+        sync.handed.clear()
+    }
+
+    /**
+     * Locks the vault from inside a double, on the thread of the unlock that called the double,
+     * while that unlock holds the auth lock. lock() does not wait for the auth lock, as when an
+     * auto-lock fires during an unlock.
+     */
+    private fun lockDuringTheUnlock() {
+        runBlocking { assertTrue("The lock", repo.lock() is AppResult.Success) }
+    }
+
+    /**
+     * A reader of the Secret Key holder, paused on a thread of its own between its read of the
+     * Secret Key held and its copy: it holds the holder's monitor until [resume], so a put into
+     * the holder waits for it there, and the test sees that wait as the putting thread being
+     * BLOCKED. Only this one reader pauses. The holder must hold a Secret Key, or the reader would
+     * find none to copy.
+     */
+    private inner class PausedReader {
+        private val paused = CountDownLatch(1)
+        private val resumed = CountDownLatch(1)
+
+        init {
+            check(skHolder.isPresent()) { "The Secret Key holder holds no Secret Key for the reader" }
+            betweenReadAndCopy = {
+                betweenReadAndCopy = {}
+                paused.countDown()
+                assertTrue("The reader was never resumed", resumed.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+            }
+            Thread({ skHolder.withBytesOrNull { it.copyOf() } }, "reader").start()
+            assertTrue("The reader never reached its copy", paused.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+        }
+
+        fun resume() = resumed.countDown()
+    }
+
+    /**
+     * Waits until [thread] is blocked in SecretKeyHolder.setBytes, waiting for the holder's
+     * monitor, or has finished, and returns which. How long either takes does not matter: a thread
+     * that waits to enter a synchronized block stays BLOCKED until the monitor is free, and the
+     * paused reader holds it. A finished thread is joined first, so what it did is seen by the
+     * caller.
+     */
+    private fun awaitBlockedInThePutOrTerminated(thread: Thread): Thread.State {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS)
+        while (true) {
+            if (thread.state == Thread.State.TERMINATED) {
+                thread.join()
+                return Thread.State.TERMINATED
+            }
+            val inThePut = thread.stackTrace.any {
+                it.className == SecretKeyHolder::class.java.name && it.methodName == "setBytes"
+            }
+            if (thread.state == Thread.State.BLOCKED && inThePut) return Thread.State.BLOCKED
+            check(System.nanoTime() < deadline) { "${thread.name} neither waited in the put nor finished" }
+            Thread.sleep(1)
+        }
+    }
+
+    /**
+     * The key holder's own copy of the bytes of the key it holds, which setKey zeroes before it
+     * puts a new key in. Private to the holder, so read by reflection, as
+     * VaultKeyHolderLockOrderTest does.
+     */
+    private fun heldKeyBytes(): ByteArray? =
+        VaultKeyHolder::class.java.getDeclaredField("_keyBytes")
+            .apply { isAccessible = true }
+            .get(keyHolder) as ByteArray?
+
+    private fun deviceState() = DeviceState(
+        memory = prefs.all,
+        disk = prefs.onDisk(),
+        saves = prefs.commitCount,
+        keysCreated = crypto.keysCreated,
+        logs = repositoryLogs().size,
+        secretKeyAliasCalls = skWrapper.keystoreCalls.size,
+        heldKeyBytes = heldKeyBytes()?.copyOf(),
+        heldSecretKey = skHolder.withBytesOrNull { it.copyOf() },
+    )
+
+    /**
+     * The unlock failed with StoredCopyMismatch and changed nothing since [before]: the vault is
+     * still open with [heldKey], and the key holder keeps its copy of that key's bytes; the auth
+     * store holds what it held, in memory and on disk, and no save was made; no Keystore key was
+     * created or deleted; the Secret Key holder holds what it held; and no sync was asked for.
+     * Robolectric has no AndroidKeyStore, so a vault Keystore key delete fails there and the
+     * repository logs it: that the repository logged nothing shows that none was tried
+     * (AuthRepositoryImplKeystoreKeyTest checks that such a delete does show in the log).
+     */
+    private fun assertStoppedByTheMismatch(
+        what: String,
+        result: AppResult<Unit>,
+        heldKey: SecretKey,
+        before: DeviceState,
+    ) {
+        assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+        val error = result as AppResult.Error
+        assertTrue("$what: the failure, got ${error.exception}", error.exception is AuthFailure.StoredCopyMismatch)
+        assertEquals("$what: the text", storedCopyMismatchText, error.message)
+        assertTrue("$what: the vault must stay open", keyHolder.isUnlocked())
+        assertSame("$what: with the key object it held", heldKey, keyHolder.requireKey())
+        assertArrayEquals("$what: whose bytes the key holder keeps", before.heldKeyBytes, heldKeyBytes())
+        assertEquals("$what: nothing may be saved", before.saves, prefs.commitCount)
+        assertEquals("$what: the auth store must stay as it was in memory", before.memory, prefs.all)
+        assertEquals("$what: and on disk", before.disk, prefs.onDisk())
+        assertFalse("$what: the guard must not latch", guard.latched)
+        assertEquals("$what: no Keystore key may be created", before.keysCreated, crypto.keysCreated)
+        assertEquals(
+            "$what: no Secret Key alias may be deleted",
+            before.secretKeyAliasCalls,
+            skWrapper.keystoreCalls.size,
+        )
+        assertEquals(
+            "$what: nothing may be logged, so no vault Keystore key was deleted",
+            emptyList<Pair<String, Throwable?>>(),
+            repositoryLogs().drop(before.logs),
+        )
+        assertArrayEquals(
+            "$what: the Secret Key holder must keep what it held",
+            before.heldSecretKey,
+            skHolder.withBytesOrNull { it.copyOf() },
+        )
+        assertTrue("$what: no sync may be asked for", sync.handed.isEmpty())
+    }
+
     /**
      * The unlock succeeded, and the vault is open to [vaultKey]. With [withASecretKey] the
      * holder holds the vault's Secret Key; without, it holds no Secret Key.
@@ -907,7 +1405,7 @@ class AuthRepositoryImplUnlockTest {
         guard = AuthStoreGuard(prefs)
         skWrapper = InMemorySkWrapper(prefs, guard)
         keyHolder = VaultKeyHolder()
-        skHolder = SecretKeyHolder()
+        skHolder = SecretKeyHolder(betweenReadAndCopy = { betweenReadAndCopy() })
         sync = KeepingSync()
         val appScope = newScope()
         repo = AuthRepositoryImpl(
@@ -927,4 +1425,9 @@ class AuthRepositoryImplUnlockTest {
     }
 
     private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scopes += it }
+
+    private companion object {
+        /** How long a step that must happen may take before the test fails rather than hangs. */
+        const val TIMEOUT_SECONDS = 10L
+    }
 }

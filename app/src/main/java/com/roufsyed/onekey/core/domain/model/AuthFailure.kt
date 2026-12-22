@@ -29,6 +29,16 @@ sealed class AuthFailure(message: String) : IllegalStateException(message) {
     )
 
     /**
+     * An unlock ran while the vault was open, and the stored vault key opened to another key
+     * than the one the open vault holds. The vault stays open with the key it holds, and the
+     * unlock saved, deleted and replaced nothing.
+     */
+    class StoredCopyMismatch : AuthFailure(
+        "1Key found a problem with a stored copy of your vault key. " +
+            "Nothing was changed, and your vault stays open.",
+    )
+
+    /**
      * Secret Key is on, but no Secret Key is loaded in memory, so 1Key cannot use it.
      * An encrypted backup is then refused rather than written without it.
      */

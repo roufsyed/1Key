@@ -184,8 +184,11 @@ class SecretKeyHolder internal constructor(
      * calls it once Secret Key is turned off, without locking the vault: the
      * old SK no longer matches the active verifier, so nothing may use it.
      * An enable or a rotate calls it when the vault was locked while it put
-     * the new SK in (`holdNewSecretKeyWhileUnlocked`). Those callers decide
-     * when; this class only owns the zero-and-drop behaviour itself.
+     * the new SK in (`holdNewSecretKeyWhileUnlocked`), and an unlock that
+     * found the vault open already calls it when the vault was locked while
+     * it put the SK it read in (the auth repository's `putInSecretKeyHolder`).
+     * Those callers decide when; this class only owns the zero-and-drop
+     * behaviour itself.
      *
      * It waits while a reader copies the held SK, never for a reader's
      * block, so a lock stays quick while an export or a kit render runs.

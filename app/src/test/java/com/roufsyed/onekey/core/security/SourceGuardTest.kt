@@ -18,7 +18,9 @@ import java.io.File
  * could take the Lock screen away (see [aScreenAsksWhetherItIsOnTopBeforeItPops]), for the
  * parts of the Lock screen's rules that it has to put in place (see
  * [theNavigationGraphPutsTheLockScreenRulesInPlace]), and for the ways to the Secret Key scanner
- * (see [theSecretKeyScannerOpensOnlyThroughOpenSecretKeyScanner]).
+ * (see [theSecretKeyScannerOpensOnlyThroughOpenSecretKeyScanner]). And it scans the vault key
+ * holder for how it compares a key with the key it holds, whose timing no test can measure (see
+ * [theHeldKeyComparisonNeverStopsAtTheFirstDifference]).
  * A plain JVM test: unit tests run in the app module's directory, and from the project
  * directory the sources are under app/. Comments are left out of the scan, so a comment
  * that names a call is not taken for the call.
@@ -155,7 +157,71 @@ class SourceGuardTest {
         assertTrue("openSecretKeyScanner goes to the scanner", TO_THE_SCANNER.containsMatchIn(opener))
     }
 
+    /**
+     * VaultKeyHolder compares a stored copy of the vault key with the key it holds in a time that
+     * depends on their lengths only, so the time does not tell how many of the first bytes match.
+     * No test can measure that time, so this pins how the comparison is written: compareWithHeldKey
+     * goes through constantTimeEquals and reads no byte of a key itself, constantTimeEquals's one
+     * loop collects each difference with `or` and has no way out before its last index, and neither
+     * of the two calls a library comparison, most of which stop at the first difference. A rewrite
+     * that these rules do not recognise could still stop early, so the rules complement a review of
+     * that code; they do not replace it. VaultKeyHolderCompareTest checks what the comparison
+     * answers.
+     */
+    @Test fun theHeldKeyComparisonNeverStopsAtTheFirstDifference() {
+        val code = codeOf(VAULT_KEY_HOLDER)
+        val compare = functionBody(code, "compareWithHeldKey")
+        val equals = functionBody(code, "constantTimeEquals")
+        val problems = mutableListOf<String>()
+        if (!CALLS_CONSTANT_TIME_EQUALS.containsMatchIn(compare)) {
+            problems += "compareWithHeldKey does not call constantTimeEquals"
+        }
+        // A byte read outside constantTimeEquals, such as a first byte compared before it runs,
+        // could end the comparison early.
+        if (READS_ONE_BYTE.containsMatchIn(compare)) {
+            problems += "compareWithHeldKey reads a byte of a key itself"
+        }
+        for ((name, body) in listOf("compareWithHeldKey" to compare, "constantTimeEquals" to equals)) {
+            for ((rule, what) in EARLY_EXIT_COMPARISONS) {
+                if (rule.containsMatchIn(body)) problems += "$name: $what"
+            }
+        }
+        val loops = FOR_LOOP.findAll(equals).toList()
+        if (loops.size == 1) {
+            val loop = blockFrom(equals, loops.single().range.last)
+            if (LOOP_EXIT.containsMatchIn(loop)) {
+                problems += "the loop of constantTimeEquals can end before its last index"
+            }
+            if (!COLLECTS_WITH_OR.containsMatchIn(loop)) {
+                problems += "the loop of constantTimeEquals does not collect the differences with or"
+            }
+        } else {
+            problems += "constantTimeEquals has ${loops.size} for loops, not 1"
+        }
+        assertEquals("How VaultKeyHolder compares a key with the key it holds", emptyList<String>(), problems)
+    }
+
     private class Source(val path: String, val code: String)
+
+    /** The body of the function [name] in [code], with the braces that open and close it. */
+    private fun functionBody(code: String, name: String): String {
+        val start = Regex("""\bfun\s+$name\s*\(""").find(code) ?: error("fun $name not found")
+        return blockFrom(code, start.range.last)
+    }
+
+    /** The block that the first opening brace at or after [from] in [code] opens, with its braces. */
+    private fun blockFrom(code: String, from: Int): String {
+        val open = code.indexOf('{', from)
+        check(open >= 0) { "No block after index $from" }
+        var depth = 0
+        for (i in open until code.length) {
+            when (code[i]) {
+                '{' -> depth++
+                '}' -> if (--depth == 0) return code.substring(open, i + 1)
+            }
+        }
+        error("The block that opens at index $open is not closed")
+    }
 
     private fun codeOf(path: String): String =
         appSources().firstOrNull { it.path == path }?.code ?: error("$path not found")
@@ -326,5 +392,33 @@ class SourceGuardTest {
 
         /** A navigation to the Secret Key scanner. */
         val TO_THE_SCANNER = Regex("""\bnavigate\s*\(\s*(?:route\s*=\s*)?Screen\s*\.\s*SecretKeyImportScanner\b""")
+
+        const val VAULT_KEY_HOLDER = "main/java/com/roufsyed/onekey/core/security/VaultKeyHolder.kt"
+
+        val CALLS_CONSTANT_TIME_EQUALS = Regex("""\bconstantTimeEquals\s*\(""")
+
+        /** A read of one element of an array, as in `bytes[0]` or `bytes.get(0)`. */
+        val READS_ONE_BYTE = Regex("""\[|\.\s*get\s*\(""")
+
+        /**
+         * Comparisons that the two functions must not make: each can stop at the first difference,
+         * or, for MessageDigest.isEqual, was not checked on every API level that 1Key runs on.
+         */
+        val EARLY_EXIT_COMPARISONS = listOf(
+            Regex("""\bcontent(?:Deep)?Equals\b""") to "an array comparison (contentEquals)",
+            Regex("""\bArrays\s*\.\s*equals\b|\bmismatch\s*\(""") to "java.util.Arrays.equals or mismatch",
+            Regex("""\bisEqual\b""") to "MessageDigest.isEqual, whose timing on API 26 to 29 was not checked",
+            Regex("""\.\s*equals\s*\(""") to "an equals() call",
+            Regex("""\.\s*(?:all|any|none|first|firstOrNull|find|indexOfFirst|takeWhile|zip)\s*[({]""") to
+                "a collection function that can stop early",
+        )
+
+        val FOR_LOOP = Regex("""\bfor\s*\(""")
+
+        /** A way out of a loop before its last index. */
+        val LOOP_EXIT = Regex("""\b(?:return|break|throw)\b""")
+
+        /** A value that collects each difference, as in `difference = difference or (...)`. */
+        val COLLECTS_WITH_OR = Regex("""\b(\w+)\s*=\s*\1\s+or\b""")
     }
 }

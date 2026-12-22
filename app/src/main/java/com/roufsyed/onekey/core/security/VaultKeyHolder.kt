@@ -38,6 +38,18 @@ fun interface VaultLockHook {
     fun onLockBeforeKeyZero()
 }
 
+/** How a key compares with the key that [VaultKeyHolder] holds: see [VaultKeyHolder.compareWithHeldKey]. */
+enum class HeldKeyComparison {
+    /** No key is held: the vault is locked. */
+    NO_KEY_HELD,
+
+    /** The key has the same bytes as the key held. */
+    SAME,
+
+    /** The key has other bytes than the key held, or the bytes of one of the two cannot be read. */
+    DIFFERENT,
+}
+
 /**
  * Holds the in-memory vault key after unlock. Never persisted to disk.
  *
@@ -50,7 +62,13 @@ fun interface VaultLockHook {
 @Singleton
 class VaultKeyHolder @Inject constructor() {
 
-    private var _key: SecretKey? = null
+    /**
+     * The key held: put in by [setKey], dropped by [lock]. `@Volatile`: [lock] runs on
+     * whichever thread calls it, without the auth repository's lock, and an unlock on another
+     * thread decides by [compareWithHeldKey] whether the vault is open, so it must see a key
+     * that a lock has dropped as gone.
+     */
+    @Volatile private var _key: SecretKey? = null
     private var _keyBytes: ByteArray? = null
     private val _isUnlocked = MutableStateFlow(false)
     val isUnlocked: StateFlow<Boolean> = _isUnlocked.asStateFlow()
@@ -110,6 +128,43 @@ class VaultKeyHolder @Inject constructor() {
 
     fun requireKey(): SecretKey = _key ?: throw VaultLockedException()
 
+    /**
+     * Compares [key] with the key held now, without handing out the bytes of either: the
+     * result says only whether a key is held and, if so, whether [key] has the same bytes.
+     * An unlock that runs while the vault is open uses it to keep the key that is open.
+     *
+     * The bytes are compared by [constantTimeEquals], in a time that depends on their
+     * lengths only, so the time a comparison takes does not tell how many of the first
+     * bytes match. Each key's bytes are read through a copy of its own, and this zeroes both
+     * copies before it returns or throws. Only a [SecretKeySpec] is read: it hands out a copy
+     * of its bytes, which [setKey] relies on too. A key of another kind, held or given, counts
+     * as [HeldKeyComparison.DIFFERENT], because it cannot be shown to be the key held.
+     *
+     * The held key is read once. In the app, the auth repository makes every [setKey] call
+     * under its auth lock, and calls this under that lock too, so no key can be put in
+     * meanwhile. Only a [lock] on another thread can take the key away. The key is volatile,
+     * so when this reads it after such a lock dropped it, it reports
+     * [HeldKeyComparison.NO_KEY_HELD]; otherwise it compares the key it read, whose own bytes
+     * [lock] does not zero (it zeroes only this holder's copy of them).
+     */
+    fun compareWithHeldKey(key: SecretKey): HeldKeyComparison {
+        val held = _key ?: return HeldKeyComparison.NO_KEY_HELD
+        var heldBytes: ByteArray? = null
+        var keyBytes: ByteArray? = null
+        try {
+            heldBytes = (held as? SecretKeySpec)?.encoded
+            keyBytes = (key as? SecretKeySpec)?.encoded
+            return if (heldBytes != null && keyBytes != null && constantTimeEquals(heldBytes, keyBytes)) {
+                HeldKeyComparison.SAME
+            } else {
+                HeldKeyComparison.DIFFERENT
+            }
+        } finally {
+            heldBytes?.fill(0)
+            keyBytes?.fill(0)
+        }
+    }
+
     fun lock() {
         // STEP 1 - Synchronous snapshot hook on the lock() caller's thread.
         // Runs BEFORE the flag flip and BEFORE key bytes are zeroed. Used by
@@ -148,4 +203,22 @@ class VaultKeyHolder @Inject constructor() {
     }
 
     fun isUnlocked(): Boolean = _key != null
+}
+
+/**
+ * Whether [a] and [b] hold the same bytes, in a time that depends on their lengths only. The
+ * loop runs over every index of the longer array and never ends early: it collects each
+ * difference into one value, which is read only once the loop is done. A local loop rather
+ * than MessageDigest.isEqual: Android's sources of isEqual for API 30 to 35 never stop at the
+ * first byte that differs, but those for API 26 to 29, which 1Key runs on too, were not
+ * checked.
+ */
+private fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
+    var difference = a.size xor b.size
+    for (i in 0 until maxOf(a.size, b.size)) {
+        val x = if (i < a.size) a[i].toInt() else 0
+        val y = if (i < b.size) b[i].toInt() else 0
+        difference = difference or (x xor y)
+    }
+    return difference == 0
 }
