@@ -140,6 +140,7 @@ class VaultImporterImpl @Inject constructor(
         val now = System.currentTimeMillis()
         val failed = mutableListOf<FailedEntry>()
         val credentials = mutableListOf<Credential>()
+        var unreadablePasskeys = 0
 
         val type = object : TypeToken<List<Map<String, Any>>>() {}.type
         val list: List<Map<String, Any>> = gson.fromJson(content, type)
@@ -191,6 +192,12 @@ class VaultImporterImpl @Inject constructor(
                 // layers are idempotent, so double-normalisation is a no-op.
                 val rawNotes = normalized["notes"] as? String ?: ""
                 val credentialId = (normalized["id"] as? String) ?: UUID.randomUUID().toString()
+                // Passkeys from an encrypted 1Key backup (plan section 9.2). A
+                // malformed passkey is dropped on its own; the credential and
+                // its other passkeys still import. The dropped ones are counted
+                // only once the credential is added: an entry that cannot be
+                // read counts in `failed`, its passkeys with it.
+                val passkeys = parsePasskeys(normalized["passkeys"], credentialId, now)
                 credentials.add(
                     Credential(
                         id = credentialId,
@@ -229,24 +236,27 @@ class VaultImporterImpl @Inject constructor(
                         // name from a newer palette, or garbage all resolve to the
                         // neutral default - never a per-row failure.
                         cardTheme = CardTheme.fromNameOrDefault(normalized["card_theme"] as? String),
-                        // Passkeys from an encrypted 1Key backup (plan section 9.2). A
-                        // malformed passkey is dropped on its own; the credential and
-                        // its other passkeys still import.
-                        passkeys = parsePasskeys(normalized["passkeys"], credentialId, now),
+                        passkeys = passkeys.read,
                     )
                 )
+                unreadablePasskeys += passkeys.unreadable
             }.onFailure { e ->
                 failed.add(FailedEntry(rowIndex = index + 1, reason = e.message ?: "Unknown error"))
             }
         }
 
-        return ParsedImport(credentials, failed)
+        return ParsedImport(credentials, failed, unreadablePasskeys)
     }
 
+    /** The passkeys of one entry that the importer read, and how many more of them it could not read. */
+    private class EntryPasskeys(val read: List<Passkey>, val unreadable: Int)
+
     @Suppress("UNCHECKED_CAST")
-    private fun parsePasskeys(raw: Any?, credentialId: String, now: Long): List<Passkey> {
-        val list = raw as? List<*> ?: return emptyList()
-        return list.filterIsInstance<Map<String, Any>>().mapNotNull { pk ->
+    private fun parsePasskeys(raw: Any?, credentialId: String, now: Long): EntryPasskeys {
+        // No `passkeys` key: an entry without passkeys. A value that is not an array holds no
+        // passkey that could be counted, so it counts as none.
+        val list = raw as? List<*> ?: return EntryPasskeys(read = emptyList(), unreadable = 0)
+        val read = list.filterIsInstance<Map<String, Any>>().mapNotNull { pk ->
             runCatching {
                 val rpId = (pk["rp_id"] as? String)?.trim()?.lowercase().orEmpty()
                 require(rpId.isNotEmpty()) { "rp_id missing" }
@@ -282,6 +292,8 @@ class VaultImporterImpl @Inject constructor(
                 )
             }.getOrNull()
         }
+        // Every element of the array that did not become a passkey, one that is not an object too.
+        return EntryPasskeys(read, unreadable = list.size - read.size)
     }
 
     @Suppress("UNCHECKED_CAST")

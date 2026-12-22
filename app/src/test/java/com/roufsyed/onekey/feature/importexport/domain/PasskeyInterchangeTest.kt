@@ -31,7 +31,9 @@ import java.io.File
  *  - a credential without passkeys serialises exactly as before (no `passkeys` key);
  *  - the key is an array of passkey objects with PEM private keys and base64url ids;
  *  - the importer restores every field byte for byte, drops a malformed passkey
- *    without failing the credential, and never turns the array into a custom field.
+ *    without failing the credential, and never turns the array into a custom field;
+ *  - it counts the passkeys that it dropped, those of an entry that it could not
+ *    read left out.
  */
 class PasskeyInterchangeTest {
 
@@ -133,6 +135,40 @@ class PasskeyInterchangeTest {
         assertEquals(PasskeyOrigin.Browser("https://example.com"), pk.origin)   // no binding: browser only
         assertNotNull(pk.backedUpAt)                             // came from a backup
         assertTrue(cred.customFields.isEmpty())
+    }
+
+    @Test fun passkeys_that_cannot_be_read_are_counted_once_and_never_for_an_entry_that_cannot_be_read() = runBlocking {
+        val good = gson.toJson(
+            mapOf(
+                "rp_id" to "example.com", "user_handle" to "AQID", "credential_id" to "BAUG",
+                "private_key_pem" to Es256.toPem(Es256.privateKeyPkcs8(keyPair)),
+            ),
+        )
+        val json = """[
+            {"id":"a","title":"With two that cannot be read","passkeys":[$good,{"rp_id":"example.com","private_key_pem":"not a key"},"not an object"]},
+            {"id":"b","title":"Notes that cannot be read","notes":"a\u0000b","passkeys":[{"rp_id":"example.com"}]},
+            {"id":"c","title":"Without passkeys"},
+            {"id":"d","title":"With an empty array","passkeys":[]},
+            {"id":"e","title":"With passkeys that are not an array, none of them counted","passkeys":{"rp_id":"example.com"}}
+        ]"""
+        val file = tmp.newFile("unreadable.json").also { it.writeText(json) }
+
+        val parsed = (importer.parse(file.path) as AppResult.Success).data
+
+        assertEquals(listOf("a", "c", "d", "e"), parsed.credentials.map { it.id })
+        assertEquals("the entry that cannot be read", listOf(2), parsed.failed.map { it.rowIndex })
+        assertEquals("the passkey that was read", 1, parsed.passkeyCount)
+        assertEquals("the passkeys that could not be read", 2, parsed.unreadablePasskeys)
+    }
+
+    @Test fun a_file_whose_passkeys_are_all_read_counts_none_that_could_not_be() = runBlocking {
+        val bytes = exporter.serializeForSync(listOf(credential(listOf(passkey()))), ExportFormat.JSON)
+        val file = tmp.newFile("whole.json").also { it.writeBytes(bytes) }
+
+        val parsed = (importer.parse(file.path) as AppResult.Success).data
+
+        assertEquals(1, parsed.passkeyCount)
+        assertEquals(0, parsed.unreadablePasskeys)
     }
 
     @Test fun importer_accepts_every_supported_key_type_and_rejects_others() = runBlocking {

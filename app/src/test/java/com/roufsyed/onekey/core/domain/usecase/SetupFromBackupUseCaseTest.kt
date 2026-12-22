@@ -127,18 +127,117 @@ class SetupFromBackupUseCaseTest {
 
         assertEquals(
             AppResult.Success(
-                ImportResult(imported = 1, skipped = emptyList(), failed = listOf(unreadable), importedPasskeys = 2),
+                ImportResult(
+                    imported = 1,
+                    skipped = emptyList(),
+                    failed = listOf(unreadable),
+                    importedPasskeys = 2,
+                    unsavedPasskeys = 1,
+                ),
             ),
             result,
         )
     }
 
-    private fun loginWithPasskeys(vararg webauthnIds: Byte) = Credential(
-        id = "login", title = "Example", username = "ann", password = "pw", url = "https://example.com", notes = "",
+    // ── What "Your vault is ready" says is missing ───────────────────────────
+
+    @Test
+    fun `a restore that saves every passkey has none that could not be saved`() = runBlocking {
+        val passkeys = FakePasskeyRepository()
+
+        val result = importEntries(ParsedImport(listOf(loginWithPasskeys(1, 2, 3)), emptyList()), passkeys)
+
+        assertEquals("Passkeys added", 3, result.importedPasskeys)
+        assertEquals("Passkeys that could not be saved", 0, result.unsavedPasskeys)
+        assertEquals(3, passkeys.all.size)
+    }
+
+    @Test
+    fun `each passkey that the vault refuses counts once as not saved`() = runBlocking {
+        val result = importEntries(
+            ParsedImport(listOf(loginWithPasskeys(1, 2, 3, 4)), emptyList()),
+            refusing(2, 4),
+        )
+
+        assertEquals("Passkeys added", 2, result.importedPasskeys)
+        assertEquals("Passkeys that could not be saved", 2, result.unsavedPasskeys)
+    }
+
+    /** A backup can hold one passkey twice, for two of its entries; the restore saves both copies. */
+    @Test
+    fun `a passkey with one copy saved is not missing, and copies that all fail count once`() = runBlocking {
+        val twoCopies = ParsedImport(listOf(loginWithPasskeys(1, id = "a"), loginWithPasskeys(1, id = "b")), emptyList())
+        val saved = FakePasskeyRepository()
+        var refusals = 1
+        val firstSaveFails = object : PasskeyRepository by saved {
+            override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                if (refusals-- > 0) AppResult.Error(IllegalStateException("This copy cannot be saved")) else saved.save(passkey)
+        }
+
+        val oneSaved = importEntries(twoCopies, firstSaveFails)
+        assertEquals("The second copy is saved", listOf("b"), saved.all.map { it.credentialId })
+        assertEquals("Passkeys added", 1, oneSaved.importedPasskeys)
+        assertEquals("Passkeys that could not be saved", 0, oneSaved.unsavedPasskeys)
+
+        val noneSaved = importEntries(twoCopies, refusing(1))
+        assertEquals("Passkeys added", 0, noneSaved.importedPasskeys)
+        assertEquals("Passkeys that could not be saved", 1, noneSaved.unsavedPasskeys)
+    }
+
+    @Test
+    fun `the passkeys that the backup could not give are counted apart from those not saved`() = runBlocking {
+        val unreadable = FailedEntry(rowIndex = 3, reason = "Missing title")
+        val parsed = ParsedImport(listOf(loginWithPasskeys(1)), listOf(unreadable), unreadablePasskeys = 2)
+
+        val result = importEntries(parsed, FakePasskeyRepository())
+
+        assertEquals("Entries that could not be read", listOf(unreadable), result.failed)
+        assertEquals("Passkeys that could not be read", 2, result.unreadablePasskeys)
+        assertEquals("Passkeys that could not be saved", 0, result.unsavedPasskeys)
+    }
+
+    @Test
+    fun `a failed login import is the result, with no passkey saved`() = runBlocking {
+        val failure = AppResult.Error(IllegalStateException("The logins cannot be saved"), "The logins cannot be saved")
+        val passkeys = FakePasskeyRepository()
+        val logins = object : CredentialRepository by NoopFakeCreds() {
+            override suspend fun importCredentials(credentials: List<Credential>): AppResult<Int> = failure
+        }
+        val useCase = SetupFromBackupUseCase(CapturingFakeAuth(), ZeroingFakeImporter(), logins, passkeys)
+
+        val result = useCase.importEntries(ParsedImport(listOf(loginWithPasskeys(1, 2)), emptyList(), unreadablePasskeys = 1))
+
+        assertEquals(failure, result)
+        assertTrue("No passkey without its login", passkeys.all.isEmpty())
+    }
+
+    /** Imports [parsed] into a new vault whose passkeys go to [passkeys], and returns what it reports. */
+    private suspend fun importEntries(parsed: ParsedImport, passkeys: PasskeyRepository): ImportResult {
+        val useCase = SetupFromBackupUseCase(CapturingFakeAuth(), ZeroingFakeImporter(), InMemoryCredentialRepository(), passkeys)
+        val result = useCase.importEntries(parsed)
+        assertTrue("$result", result is AppResult.Success)
+        return (result as AppResult.Success).data
+    }
+
+    /** A vault that refuses every passkey with one of [webauthnIds], and saves the others. */
+    private fun refusing(vararg webauthnIds: Byte): PasskeyRepository {
+        val saved = FakePasskeyRepository()
+        return object : PasskeyRepository by saved {
+            override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                if (passkey.webauthnCredentialId.single() in webauthnIds) {
+                    AppResult.Error(IllegalStateException("This passkey cannot be saved"))
+                } else {
+                    saved.save(passkey)
+                }
+        }
+    }
+
+    private fun loginWithPasskeys(vararg webauthnIds: Byte, id: String = "login") = Credential(
+        id = id, title = "Example", username = "ann", password = "pw", url = "https://example.com", notes = "",
         otpParams = null, tags = emptyList(), customFields = emptyList(), createdAt = 1L, updatedAt = 1L,
         passkeys = webauthnIds.map { webauthnId ->
             Passkey(
-                id = "", credentialId = "login", rpId = "example.com", rpName = "Example",
+                id = "", credentialId = id, rpId = "example.com", rpName = "Example",
                 userName = "ann", userDisplayName = "Ann", userHandle = byteArrayOf(1),
                 webauthnCredentialId = byteArrayOf(webauthnId), privateKeyPkcs8 = byteArrayOf(2), prfSecret = null,
                 origin = PasskeyOrigin.Browser("https://example.com"), createdAt = 1L, lastUsedAt = null, backedUpAt = 1L,

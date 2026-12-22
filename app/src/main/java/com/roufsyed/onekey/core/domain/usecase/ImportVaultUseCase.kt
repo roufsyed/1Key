@@ -146,6 +146,7 @@ class ImportVaultUseCase @Inject constructor(
                 skipped = skipped,
                 failed = parsed.failed,
                 passkeyAttachments = passkeyAttachments,
+                unreadablePasskeys = parsed.unreadablePasskeys,
             )
         )
     }
@@ -204,7 +205,7 @@ class ImportVaultUseCase @Inject constructor(
             val importResult = repository.importCredentials(toUpsert)
             if (importResult is AppResult.Error) return importResult
         }
-        val importedPasskeys = savePasskeys(passkeys)
+        val passkeySaves = savePasskeys(passkeys)
 
         return AppResult.Success(
             ImportResult(
@@ -215,7 +216,9 @@ class ImportVaultUseCase @Inject constructor(
                 restoredFromBin = restoredFromBin,
                 skipped = plan.skipped,
                 failed = plan.failed,
-                importedPasskeys = importedPasskeys,
+                importedPasskeys = passkeySaves.saved,
+                unsavedPasskeys = passkeySaves.unsaved,
+                unreadablePasskeys = plan.unreadablePasskeys,
             )
         )
     }
@@ -225,11 +228,13 @@ class ImportVaultUseCase @Inject constructor(
      * the same passkey are the same passkey (immutable key material), so a
      * WebAuthn credential ID already present on this device, or earlier in the
      * same batch, is skipped. Failures are per passkey; the import itself has
-     * already succeeded. Returns how many were written.
+     * already succeeded. Returns how many were written, and how many are missing
+     * because their save failed ([ImportResult.unsavedPasskeys]).
      */
-    private suspend fun savePasskeys(passkeys: List<Passkey>): Int {
-        if (passkeys.isEmpty()) return 0
+    private suspend fun savePasskeys(passkeys: List<Passkey>): PasskeySaves {
+        if (passkeys.isEmpty()) return PasskeySaves(saved = 0, unsaved = 0)
         val knownByRp = HashMap<String, MutableList<ByteArray>>()
+        val failedSaves = mutableListOf<Passkey>()
         var saved = 0
         for (passkey in passkeys) {
             val known = knownByRp.getOrPut(passkey.rpId) {
@@ -240,10 +245,21 @@ class ImportVaultUseCase @Inject constructor(
             if (passkeyRepository.save(passkey.copyWith(id = "")) is AppResult.Success) {
                 known += passkey.webauthnCredentialId
                 saved++
+            } else {
+                failedSaves += passkey
             }
         }
-        return saved
+        // A failed save leaves a passkey missing only when no later copy of it
+        // was written, and copies whose saves all failed are one passkey.
+        val unsaved = failedSaves
+            .filter { failed -> knownByRp.getValue(failed.rpId).none { it.contentEquals(failed.webauthnCredentialId) } }
+            .distinctBy { it.rpId to it.webauthnCredentialId.toList() }
+            .size
+        return PasskeySaves(saved = saved, unsaved = unsaved)
     }
+
+    /** What [savePasskeys] did: the passkeys it wrote, and those it could not ([ImportResult.unsavedPasskeys]). */
+    private data class PasskeySaves(val saved: Int, val unsaved: Int)
 
     /**
      * Convenience: plan + apply with default MERGE for any conflicts. Kept for callers

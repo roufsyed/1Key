@@ -85,24 +85,43 @@ class SetupFromBackupUseCase @Inject constructor(
      * AuthViewModel's restore with a Secret Key, which sets up the vault itself.
      *
      * If the credentials cannot be imported, that error is the result and no passkey is saved.
-     * A passkey that cannot be saved never fails the restore; it is only missing from
-     * [ImportResult.importedPasskeys]. The vault is new, so no de-duplication is needed.
+     * The vault is new, so no de-duplication is needed: no passkey is skipped, and each copy that
+     * is saved counts in [ImportResult.importedPasskeys]. A passkey that cannot be saved never
+     * fails the restore; unless another copy of it was saved, it counts once in
+     * [ImportResult.unsavedPasskeys].
      */
     suspend fun importEntries(parsed: ParsedImport): AppResult<ImportResult> {
         val credentials = parsed.credentials
         var importedPasskeys = 0
+        // Each passkey by its relying party and WebAuthn credential ID, as ImportResult counts
+        // the passkeys that could not be saved.
+        val savedIds = HashSet<Pair<String, List<Byte>>>()
+        val notSavedIds = HashSet<Pair<String, List<Byte>>>()
         if (credentials.isNotEmpty()) {
             val importResult = credentialRepository.importCredentials(credentials)
             if (importResult is AppResult.Error) return importResult
             for (credential in credentials) {
                 for (passkey in credential.passkeys) {
-                    if (passkeyRepository.save(passkey.copyWith(id = "", credentialId = credential.id)) is AppResult.Success) importedPasskeys++
+                    val passkeyId = passkey.rpId to passkey.webauthnCredentialId.toList()
+                    if (passkeyRepository.save(passkey.copyWith(id = "", credentialId = credential.id)) is AppResult.Success) {
+                        importedPasskeys++
+                        savedIds += passkeyId
+                    } else {
+                        notSavedIds += passkeyId
+                    }
                 }
             }
         }
 
         return AppResult.Success(
-            ImportResult(imported = credentials.size, skipped = emptyList(), failed = parsed.failed, importedPasskeys = importedPasskeys),
+            ImportResult(
+                imported = credentials.size,
+                skipped = emptyList(),
+                failed = parsed.failed,
+                importedPasskeys = importedPasskeys,
+                unsavedPasskeys = notSavedIds.count { it !in savedIds },
+                unreadablePasskeys = parsed.unreadablePasskeys,
+            ),
         )
     }
 }

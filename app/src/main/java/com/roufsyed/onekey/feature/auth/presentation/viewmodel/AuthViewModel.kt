@@ -22,6 +22,7 @@ import com.roufsyed.onekey.core.security.PinAttemptTracker
 import com.roufsyed.onekey.core.security.PinAttemptTracker.Companion.lockoutDurationMs
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
+import com.roufsyed.onekey.feature.importexport.domain.ImportResult
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
 import com.roufsyed.onekey.feature.secretkey.scan.canonicalSkToBytes
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -95,6 +96,18 @@ sealed class AuthUiState {
         }
     }
 }
+
+/**
+ * What a restore from a backup could not bring back (see [AuthViewModel.restoreGaps]).
+ *
+ * @property unsavedPasskeys passkeys of the backup that could not be saved
+ *   ([ImportResult.unsavedPasskeys]).
+ * @property unreadablePasskeys passkeys of the backup that could not be read
+ *   ([ImportResult.unreadablePasskeys]).
+ * @property unreadEntries entries of the backup that could not be read ([ImportResult.failed]).
+ */
+@Immutable
+data class RestoreGaps(val unsavedPasskeys: Int, val unreadablePasskeys: Int, val unreadEntries: Int)
 
 sealed class AuthEvent {
     /** Three wrong PINs in a row - LockScreen forces the master-password fallback. */
@@ -846,6 +859,29 @@ class AuthViewModel @Inject constructor(
         const val MAX_CURRENT_PIN_ATTEMPTS = 3
     }
 
+    private val _restoreGaps = MutableStateFlow<RestoreGaps?>(null)
+
+    /**
+     * What the restore from a backup that made this sign-up's vault could not bring back, for the
+     * "Your vault is ready" page. Null until such a restore has worked, so a sign-up that made a
+     * new vault has none. Each restore sets it right before [state] becomes SetupComplete. It is
+     * kept in memory only, in this view model, which a rotation keeps, and a lock too: the sign-up
+     * stays under the Lock screen. After Android closed the app it is gone, and the sign-up that
+     * comes back then hands over to the vault without that page.
+     */
+    val restoreGaps: StateFlow<RestoreGaps?> = _restoreGaps.asStateFlow()
+
+    /**
+     * What [restoreGaps] says after a restore that imported [result]. A passkey that could not be
+     * read counts on its own, not with the passkeys that could not be saved: importing the same
+     * backup again would not read it either.
+     */
+    private fun restoreGapsOf(result: ImportResult) = RestoreGaps(
+        unsavedPasskeys = result.unsavedPasskeys,
+        unreadablePasskeys = result.unreadablePasskeys,
+        unreadEntries = result.failed.size,
+    )
+
     /**
      * Decrypts an encrypted 1Key backup, creates the vault using the backup password as the
      * master password, and imports the credentials - all in one step for onboarding.
@@ -920,6 +956,7 @@ class AuthViewModel @Inject constructor(
                         }) {
                             is AppResult.Success -> {
                                 appPrefs.setLastMasterPasswordTimestamp(System.currentTimeMillis())
+                                _restoreGaps.value = restoreGapsOf(result.data)
                                 _state.value = AuthUiState.SetupComplete
                             }
                             is AppResult.Error ->
@@ -1076,6 +1113,7 @@ class AuthViewModel @Inject constructor(
                                     return@launch
                                 }
                                 appPrefs.setLastMasterPasswordTimestamp(System.currentTimeMillis())
+                                _restoreGaps.value = restoreGapsOf((importResult as AppResult.Success).data)
                                 _state.value = AuthUiState.SetupComplete
                             }
                             is AppResult.Error -> {

@@ -1585,7 +1585,9 @@ private fun SuccessPhaseBody(result: ImportResult) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (result.skipped.isNotEmpty() || result.failed.isNotEmpty()) {
+        if (result.skipped.isNotEmpty() || result.failed.isNotEmpty() ||
+            result.importedPasskeys > 0 || result.unsavedPasskeys > 0 || result.unreadablePasskeys > 0
+        ) {
             Spacer(Modifier.height(4.dp))
             ResultBreakdownCard(result = result)
         }
@@ -1705,6 +1707,42 @@ private fun ResultBreakdownCard(result: ImportResult) {
                             }
                         }
                     },
+                )
+            }
+            if (result.importedPasskeys > 0) {
+                BreakdownRow(
+                    icon = Icons.Default.Key,
+                    tint = MaterialTheme.colorScheme.primary,
+                    label = "Passkeys added",
+                    count = result.importedPasskeys,
+                    expandable = false,
+                    expanded = false,
+                    onToggleExpand = {},
+                    detail = {},
+                )
+            }
+            if (result.unsavedPasskeys > 0) {
+                BreakdownRow(
+                    icon = Icons.Default.ErrorOutline,
+                    tint = MaterialTheme.colorScheme.error,
+                    label = "Passkeys that couldn't be saved",
+                    count = result.unsavedPasskeys,
+                    expandable = false,
+                    expanded = false,
+                    onToggleExpand = {},
+                    detail = {},
+                )
+            }
+            if (result.unreadablePasskeys > 0) {
+                BreakdownRow(
+                    icon = Icons.Default.ErrorOutline,
+                    tint = MaterialTheme.colorScheme.error,
+                    label = "Passkeys that couldn't be read",
+                    count = result.unreadablePasskeys,
+                    expandable = false,
+                    expanded = false,
+                    onToggleExpand = {},
+                    detail = {},
                 )
             }
         }

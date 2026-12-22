@@ -10,6 +10,8 @@ import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.domain.repository.BiometricUnlockGate
+import com.roufsyed.onekey.core.domain.repository.CredentialRepository
+import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
 import com.roufsyed.onekey.core.domain.usecase.PurgeExpiredRecycleBinUseCase
 import com.roufsyed.onekey.core.domain.usecase.RestoreFromRecycleBinUseCase
 import com.roufsyed.onekey.core.domain.usecase.SetupFromBackupUseCase
@@ -89,7 +91,8 @@ internal class FakeUnlockSettings : AppPreferencesRepository by unused() {
 
 /**
  * [attempts] keeps the count of wrong tries. [scope] stands for the app's own scope, and [autoLock]
- * for the app's own auto-lock.
+ * for the app's own auto-lock. [credentials] and [passkeys] take the entries that a restore from a
+ * backup imports.
  */
 internal fun newAuthViewModel(
     vault: AuthRepository,
@@ -98,12 +101,14 @@ internal fun newAuthViewModel(
     scope: CoroutineScope,
     importer: VaultImporter = unused(),
     autoLock: AutoLockManager = AutoLockManager(vault, settings),
+    credentials: CredentialRepository = unused(),
+    passkeys: PasskeyRepository = unused(),
 ) = AuthViewModel(
     authRepository = vault,
     appPrefs = settings,
     setupMasterPassword = SetupMasterPasswordUseCase(vault),
     unlockVault = UnlockVaultUseCase(vault),
-    setupFromBackup = SetupFromBackupUseCase(vault, importer, unused(), unused()),
+    setupFromBackup = SetupFromBackupUseCase(vault, importer, credentials, passkeys),
     lockReasonStore = LockReasonStore(settings, scope),
     autoLockManager = autoLock,
     authAttemptsStore = AuthAttemptsStore(),

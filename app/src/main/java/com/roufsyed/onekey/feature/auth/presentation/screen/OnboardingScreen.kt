@@ -41,6 +41,7 @@ import com.roufsyed.onekey.core.presentation.lockaware.SecurePasswordTextField
 import com.roufsyed.onekey.core.presentation.lockaware.rememberSecurePasswordFieldState
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthViewModel
+import com.roufsyed.onekey.feature.auth.presentation.viewmodel.RestoreGaps
 import com.roufsyed.onekey.feature.secretkey.scan.QrParseResult
 import com.roufsyed.onekey.feature.secretkey.scan.SECRET_KEY_HUMAN_PREFIX
 import com.roufsyed.onekey.feature.secretkey.scan.formatCanonicalSkForPrint
@@ -122,6 +123,7 @@ fun OnboardingScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val setupWasAlreadyComplete by viewModel.setupWasAlreadyComplete.collectAsStateWithLifecycle()
+    val restoreGaps by viewModel.restoreGaps.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -319,7 +321,7 @@ fun OnboardingScreen(
                 KIT_SAVE_STEP -> OnboardingKitSavePage(
                     onFinish = { kitSaveAcknowledgedInOnboarding = true },
                 )
-                READY_STEP -> VaultReadyPage(onContinue = onSetupComplete)
+                READY_STEP -> VaultReadyPage(restoreGaps = restoreGaps, onContinue = onSetupComplete)
                 else -> Unit
             }
         }
@@ -750,8 +752,13 @@ private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
 
 // ── Page 4: Vault ready ───────────────────────────────────────────────────────
 
+/**
+ * The last page of every sign-up. After a restore from a backup that could not bring back
+ * everything, it also says what is missing ([restoreGaps]); otherwise it looks the same for
+ * every sign-up.
+ */
 @Composable
-private fun VaultReadyPage(onContinue: () -> Unit) {
+private fun VaultReadyPage(restoreGaps: RestoreGaps?, onContinue: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -789,6 +796,48 @@ private fun VaultReadyPage(onContinue: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
+        val unsavedPasskeys = restoreGaps?.unsavedPasskeys ?: 0
+        if (unsavedPasskeys > 0) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                if (unsavedPasskeys == 1) {
+                    "1 passkey couldn't be saved. To add it, import the same backup again from Settings > Backup & Import."
+                } else {
+                    "$unsavedPasskeys passkeys couldn't be saved. To add them, import the same backup again from Settings > Backup & Import."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+            )
+        }
+        val unreadablePasskeys = restoreGaps?.unreadablePasskeys ?: 0
+        if (unreadablePasskeys > 0) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                if (unreadablePasskeys == 1) {
+                    "1 passkey in the backup couldn't be read."
+                } else {
+                    "$unreadablePasskeys passkeys in the backup couldn't be read."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+            )
+        }
+        val unreadEntries = restoreGaps?.unreadEntries ?: 0
+        if (unreadEntries > 0) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                if (unreadEntries == 1) {
+                    "1 entry in the backup couldn't be read."
+                } else {
+                    "$unreadEntries entries in the backup couldn't be read."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+            )
+        }
 
         Spacer(Modifier.height(36.dp))
 

@@ -6,6 +6,7 @@ import com.roufsyed.onekey.core.domain.model.CredentialType
 import com.roufsyed.onekey.core.domain.model.Passkey
 import com.roufsyed.onekey.core.domain.model.PasskeyOrigin
 import com.roufsyed.onekey.core.domain.repository.FakePasskeyRepository
+import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
 import com.roufsyed.onekey.feature.importexport.domain.ConflictResolution
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
 import com.roufsyed.onekey.feature.importexport.domain.ImportFieldOptions
@@ -20,7 +21,8 @@ import org.junit.Test
  * Passkeys through [ImportVaultUseCase] (plan section 9.3): they follow their
  * credential's final id, arrive even when the credential row is skipped as a
  * duplicate id, are de-duplicated by WebAuthn credential id, and never raise a
- * conflict on their own.
+ * conflict on their own. The result counts the passkeys added, those that could
+ * not be saved, and those that the importer could not read.
  */
 class ImportVaultUseCasePasskeyTest {
 
@@ -116,6 +118,115 @@ class ImportVaultUseCasePasskeyTest {
         val result = (useCase.saveImport(parsed, options) as AppResult.Success).data
         assertEquals("only the passkey with a new WebAuthn id is written", 1, result.importedPasskeys)
         assertEquals(2, passkeys.all.size)
+    }
+
+    // ── What "Import complete" says about the passkeys ───────────────────────
+
+    /** The device check: the logins are in the vault already, their passkeys are not. */
+    @Test fun passkeys_of_entries_that_are_already_here_are_added() = runBlocking {
+        val repo = InMemoryCredentialRepository(listOf(login("a"), login("b", title = "Other")))
+        val useCase = ImportVaultUseCase(repo, UnusedImporter, FakePasskeyRepository())
+
+        val parsed = ParsedImport(
+            listOf(login("a", passkeys = listOf(passkey("a", 1))), login("b", title = "Other", passkeys = listOf(passkey("b", 2)))),
+            emptyList(),
+        )
+        val result = (useCase.saveImport(parsed, options) as AppResult.Success).data
+
+        assertEquals("credentials imported", 0, result.imported)
+        assertEquals("skipped as already in the vault", 2, result.skipped.size)
+        assertEquals("passkeys added", 2, result.importedPasskeys)
+        assertEquals("passkeys that could not be saved", 0, result.unsavedPasskeys)
+    }
+
+    @Test fun each_passkey_that_the_vault_refuses_counts_once_as_not_saved() = runBlocking {
+        val useCase = ImportVaultUseCase(InMemoryCredentialRepository(), UnusedImporter, refusing(2, 3))
+
+        val parsed = ParsedImport(listOf(login("a", passkeys = listOf(passkey("a", 1), passkey("a", 2), passkey("a", 3)))), emptyList())
+        val result = (useCase.saveImport(parsed, options) as AppResult.Success).data
+
+        assertEquals("passkeys added", 1, result.importedPasskeys)
+        assertEquals("passkeys that could not be saved", 2, result.unsavedPasskeys)
+    }
+
+    @Test fun passkeys_skipped_as_already_in_the_vault_are_not_counted_as_not_saved() = runBlocking {
+        val passkeys = FakePasskeyRepository()
+        // On an entry of this vault: the vault lists only the passkeys of its active entries.
+        passkeys.save(passkey("a", 1).copyWith(id = "already"))
+        // Each passkey that this import would write fails, so a skip counted as a failure shows.
+        val useCase = ImportVaultUseCase(InMemoryCredentialRepository(listOf(login("a"))), UnusedImporter, refusingAllFrom(passkeys))
+
+        val parsed = ParsedImport(
+            listOf(
+                login("a", passkeys = listOf(passkey("a", 1))),
+                login("b", title = "Other", passkeys = listOf(passkey("b", 1))),
+            ),
+            emptyList(),
+        )
+        val result = (useCase.saveImport(parsed, options) as AppResult.Success).data
+
+        assertEquals("passkeys added", 0, result.importedPasskeys)
+        assertEquals("passkeys that could not be saved", 0, result.unsavedPasskeys)
+        assertEquals("the one already here", listOf("already"), passkeys.all.map { it.id })
+    }
+
+    @Test fun a_passkey_with_one_copy_written_is_not_missing_and_copies_that_all_fail_count_once() = runBlocking {
+        val twoCopies = ParsedImport(
+            listOf(
+                login("a", passkeys = listOf(passkey("a", 1))),
+                login("b", title = "Other", passkeys = listOf(passkey("b", 1))),
+            ),
+            emptyList(),
+        )
+        val saved = FakePasskeyRepository()
+        var refusals = 1
+        val firstSaveFails = object : PasskeyRepository by saved {
+            override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                if (refusals-- > 0) AppResult.Error(IllegalStateException("This copy cannot be saved")) else saved.save(passkey)
+        }
+
+        val oneWritten = (ImportVaultUseCase(InMemoryCredentialRepository(), UnusedImporter, firstSaveFails)
+            .saveImport(twoCopies, options) as AppResult.Success).data
+        assertEquals("the second copy is written", listOf("b"), saved.all.map { it.credentialId })
+        assertEquals("passkeys added", 1, oneWritten.importedPasskeys)
+        assertEquals("passkeys that could not be saved", 0, oneWritten.unsavedPasskeys)
+
+        val noneWritten = (ImportVaultUseCase(InMemoryCredentialRepository(), UnusedImporter, refusing(1))
+            .saveImport(twoCopies, options) as AppResult.Success).data
+        assertEquals("passkeys added", 0, noneWritten.importedPasskeys)
+        assertEquals("passkeys that could not be saved", 1, noneWritten.unsavedPasskeys)
+    }
+
+    @Test fun passkeys_the_importer_could_not_read_reach_the_result_apart_from_those_not_saved() = runBlocking {
+        val useCase = ImportVaultUseCase(InMemoryCredentialRepository(), UnusedImporter, FakePasskeyRepository())
+
+        val parsed = ParsedImport(listOf(login("a", passkeys = listOf(passkey("a", 1)))), emptyList(), unreadablePasskeys = 3)
+        val plan = (useCase.planImport(parsed, options) as AppResult.Success).data
+        assertEquals(3, plan.unreadablePasskeys)
+        val result = (useCase.applyPlan(plan, ConflictResolution.MERGE) as AppResult.Success).data
+
+        assertEquals("passkeys that could not be read", 3, result.unreadablePasskeys)
+        assertEquals("passkeys that could not be saved", 0, result.unsavedPasskeys)
+        assertEquals("passkeys added", 1, result.importedPasskeys)
+    }
+
+    /** A vault that refuses every passkey with one of [webauthnIds], and saves the others. */
+    private fun refusing(vararg webauthnIds: Byte): PasskeyRepository {
+        val saved = FakePasskeyRepository()
+        return object : PasskeyRepository by saved {
+            override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                if (passkey.webauthnCredentialId.first() in webauthnIds) {
+                    AppResult.Error(IllegalStateException("This passkey cannot be saved"))
+                } else {
+                    saved.save(passkey)
+                }
+        }
+    }
+
+    /** [passkeys] as they are, with every save refused. */
+    private fun refusingAllFrom(passkeys: FakePasskeyRepository): PasskeyRepository = object : PasskeyRepository by passkeys {
+        override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+            AppResult.Error(IllegalStateException("No passkey can be saved"))
     }
 }
 

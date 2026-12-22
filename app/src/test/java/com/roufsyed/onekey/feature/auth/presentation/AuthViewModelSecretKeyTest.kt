@@ -39,7 +39,9 @@ import com.roufsyed.onekey.core.security.PinAttemptTracker
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthViewModel
+import com.roufsyed.onekey.feature.auth.presentation.viewmodel.RestoreGaps
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
+import com.roufsyed.onekey.feature.importexport.domain.FailedEntry
 import com.roufsyed.onekey.feature.importexport.domain.ParsedImport
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
 import com.roufsyed.onekey.feature.secretkey.scan.bytesToCanonicalSk
@@ -93,8 +95,9 @@ import kotlin.coroutines.ContinuationInterceptor
  *
  * It also checks what a restore does, with and without a Secret Key: it sets
  * up the vault once, with the typed Secret Key when the backup needs one, then
- * imports the logins of the backup and the passkeys of each one. Each of those
- * checks runs on both restores.
+ * imports the logins of the backup and the passkeys of each one, and keeps for
+ * "Your vault is ready" what it could not bring back. Each of those checks runs
+ * on both restores.
  *
  * Robolectric is used because [AuthViewModel.restoreFromEncryptedBackup]
  * touches `Context` (cacheDir file I/O). `application = Application::class`
@@ -674,6 +677,7 @@ class AuthViewModelSecretKeyTest {
             )
 
             assertEquals(AuthUiState.Error(shown), restore(vm, withSecretKey))
+            assertNull("Nothing for a ready page that does not come", vm.restoreGaps.value)
         }
         assertEquals("No passkey without its login", emptyList<Pair<String, Int>>(), savedPasskeys())
         assertEquals("A failed restore is no master password entry", 0L, appPrefs.lastMpTs)
@@ -737,12 +741,82 @@ class AuthViewModelSecretKeyTest {
         assertEquals("The logins, then the four passkeys", List(5) { Dispatchers.Default }, ranOn)
     }
 
+    // -- Restore from backup: what "Your vault is ready" says is missing ------
+
+    @Test
+    fun restore_without_secret_key_keeps_what_it_could_not_bring_back() = runBlocking {
+        checkWhatTheRestoreCouldNotBringBack(withSecretKey = false)
+    }
+
+    @Test
+    fun restore_with_secret_key_keeps_what_it_could_not_bring_back() = runBlocking {
+        checkWhatTheRestoreCouldNotBringBack(withSecretKey = true)
+    }
+
+    private suspend fun checkWhatTheRestoreCouldNotBringBack(withSecretKey: Boolean) {
+        val vm = buildVm(
+            passkeys = object : PasskeyRepository by passkeyRepository {
+                override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                    if (passkey.webauthnId() in listOf(2, 4)) {
+                        AppResult.Error(IllegalStateException("This passkey cannot be saved"))
+                    } else {
+                        passkeyRepository.save(passkey)
+                    }
+            },
+        )
+        val unreadableEntries = listOf(FailedEntry(rowIndex = 5, reason = "Missing title"))
+        assertNull("Before the restore", vm.restoreGaps.value)
+
+        val state = restore(vm, withSecretKey, ParsedImport(backupLogins, unreadableEntries, unreadablePasskeys = 3))
+
+        assertEquals(AuthUiState.SetupComplete, state)
+        assertEquals(
+            "Two passkeys not saved, three passkeys not read, and apart from them one entry not read",
+            RestoreGaps(unsavedPasskeys = 2, unreadablePasskeys = 3, unreadEntries = 1),
+            vm.restoreGaps.value,
+        )
+    }
+
+    @Test
+    fun restore_without_secret_key_that_brings_back_everything_has_nothing_missing() = runBlocking {
+        checkARestoreThatBringsBackEverything(withSecretKey = false)
+    }
+
+    @Test
+    fun restore_with_secret_key_that_brings_back_everything_has_nothing_missing() = runBlocking {
+        checkARestoreThatBringsBackEverything(withSecretKey = true)
+    }
+
+    private suspend fun checkARestoreThatBringsBackEverything(withSecretKey: Boolean) {
+        val vm = buildVm()
+
+        assertEquals(AuthUiState.SetupComplete, restore(vm, withSecretKey))
+        assertEquals(RestoreGaps(unsavedPasskeys = 0, unreadablePasskeys = 0, unreadEntries = 0), vm.restoreGaps.value)
+    }
+
+    @Test
+    fun a_sign_up_that_makes_a_new_vault_has_nothing_of_a_restore() = runBlocking {
+        for (withSecretKey in listOf(true, false)) {
+            val vm = buildVm()
+            vm.ensurePendingSecretKey()
+            vm.keepPendingMasterPassword("StrongPassword1!".toCharArray())
+            if (withSecretKey) vm.setupWithSecretKey() else vm.setupSkippingSecretKey()
+            waitFor { vm.state.value is AuthUiState.SetupComplete }
+
+            assertNull("Secret Key: $withSecretKey", vm.restoreGaps.value)
+        }
+    }
+
     /**
-     * Restores a backup of [backupLogins] with [vm] and returns the state it ends in. With a
-     * Secret Key, the first try ends at the prompt for it, as with a real backup, and the
-     * second one gives [typedSecretKey].
+     * Restores [backup], by default a backup of [backupLogins], with [vm] and returns the state it
+     * ends in. With a Secret Key, the first try ends at the prompt for it, as with a real backup,
+     * and the second one gives [typedSecretKey].
      */
-    private suspend fun restore(vm: AuthViewModel, withSecretKey: Boolean): AuthUiState {
+    private suspend fun restore(
+        vm: AuthViewModel,
+        withSecretKey: Boolean,
+        backup: ParsedImport = ParsedImport(backupLogins, emptyList()),
+    ): AuthUiState {
         val ctx = RuntimeEnvironment.getApplication() as Context
         val file = File(ctx.cacheDir, "fake_backup_import.1key").apply { writeBytes(byteArrayOf(0x01)) }
         val uri = Uri.fromFile(file)
@@ -752,7 +826,7 @@ class AuthViewModelSecretKeyTest {
             waitFor { vm.state.value is AuthUiState.SecretKeyRequiredForRestore }
         }
         val before = vm.state.value
-        importer.nextParseResult = EncryptedParseResult.Success(ParsedImport(backupLogins, emptyList()))
+        importer.nextParseResult = EncryptedParseResult.Success(backup)
         if (withSecretKey) {
             vm.restoreFromEncryptedBackupWithSecretKey(bytesToCanonicalSk(typedSecretKey), ctx)
         } else {

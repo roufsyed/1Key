@@ -46,9 +46,15 @@ import androidx.navigation.compose.rememberNavController
 import com.roufsyed.onekey.core.data.repository.AuthRepositoryImpl
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
+import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.InactivityLockTimeout
+import com.roufsyed.onekey.core.domain.model.Passkey
+import com.roufsyed.onekey.core.domain.model.PasskeyOrigin
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
+import com.roufsyed.onekey.core.domain.repository.FakePasskeyRepository
+import com.roufsyed.onekey.core.domain.repository.PasskeyRepository
+import com.roufsyed.onekey.core.domain.usecase.InMemoryCredentialRepository
 import com.roufsyed.onekey.core.presentation.navigation.LockScreenBackHandler
 import com.roufsyed.onekey.core.presentation.navigation.LockScreenRedirect
 import com.roufsyed.onekey.core.presentation.navigation.Screen
@@ -68,6 +74,7 @@ import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthViewModel
 import com.roufsyed.onekey.feature.importexport.domain.EncryptedParseResult
+import com.roufsyed.onekey.feature.importexport.domain.FailedEntry
 import com.roufsyed.onekey.feature.importexport.domain.ParsedImport
 import com.roufsyed.onekey.feature.importexport.domain.VaultImporter
 import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyDisableUseCase
@@ -141,7 +148,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Both need the open vault, so a lock covers them with the Lock screen, and the unlock has to bring
  * the page back as it was, with the Secret Key. LockScreenRedirectTest covers the orders in which a
  * lock and the end of a sign-up can come. Also the scanner that a restore's Secret Key dialog opens,
- * before there is a vault.
+ * before there is a vault, and what "Your vault is ready" says after a restore that could not bring
+ * back everything.
  *
  * It also covers the Secret Key step before them, whose two buttons need the master password that
  * the view model keeps from the password step: after a rotation, after Android closed the app, after
@@ -175,6 +183,9 @@ class OnboardingScreenTest {
 
     /** Holds back a restore with a Secret Key after it made the vault, until it is complete. */
     private var entriesRestored = CompletableDeferred(Unit)
+
+    /** The WebAuthn ids of the passkeys that the vault refuses to save in a restore. */
+    private var refusedPasskeys = emptySet<Int>()
 
     private lateinit var device: Device
     private lateinit var app: App
@@ -637,6 +648,110 @@ class OnboardingScreenTest {
         awaitText(READY_PAGE)
     }
 
+    // ── a restore that could not bring back everything ───────────────────────
+
+    @Test fun the_ready_page_says_what_a_restore_could_not_bring_back() {
+        class Case(val refused: Set<Int>, val unreadableEntries: Int, val unreadablePasskeys: Int, val notes: List<String>)
+        val cases = listOf(
+            Case(refused = setOf(2), unreadableEntries = 1, unreadablePasskeys = 0, notes = listOf(ONE_PASSKEY_NOT_SAVED, ONE_ENTRY_NOT_READ)),
+            // The entries sentence counts the entries only, and the passkey that could not be read has its own.
+            Case(
+                refused = setOf(1, 3), unreadableEntries = 1, unreadablePasskeys = 1,
+                notes = listOf(TWO_PASSKEYS_NOT_SAVED, ONE_PASSKEY_NOT_READ, ONE_ENTRY_NOT_READ),
+            ),
+            Case(refused = setOf(1, 2), unreadableEntries = 0, unreadablePasskeys = 0, notes = listOf(TWO_PASSKEYS_NOT_SAVED)),
+            Case(refused = emptySet(), unreadableEntries = 0, unreadablePasskeys = 1, notes = listOf(ONE_PASSKEY_NOT_READ)),
+            Case(refused = emptySet(), unreadableEntries = 0, unreadablePasskeys = 2, notes = listOf(TWO_PASSKEYS_NOT_READ)),
+            // A plural with another number than 2, so a text that does not carry the real one shows.
+            Case(refused = setOf(1, 2, 3), unreadableEntries = 3, unreadablePasskeys = 0, notes = listOf(THREE_PASSKEYS_NOT_SAVED, THREE_ENTRIES_NOT_READ)),
+            // All three, each with its own number.
+            Case(
+                refused = setOf(3), unreadableEntries = 2, unreadablePasskeys = 3,
+                notes = listOf(ONE_PASSKEY_NOT_SAVED, THREE_PASSKEYS_NOT_READ, TWO_ENTRIES_NOT_READ),
+            ),
+        )
+        for (case in cases) for (withSecretKey in listOf(false, true)) {
+            startOver()
+            refusedPasskeys = case.refused
+            restoreUpToTheReadyPage(backupOf(case.unreadableEntries, case.unreadablePasskeys), withSecretKey)
+
+            assertRestoreNotes("${case.notes}, Secret Key: $withSecretKey", case.notes)
+        }
+    }
+
+    @Test fun a_restore_that_brought_back_everything_has_the_ready_page_of_a_new_vault() {
+        signUpWithoutSecretKey()
+        val newVault = texts()
+        for (withSecretKey in listOf(false, true)) {
+            startOver()
+            restoreUpToTheReadyPage(backupOf(), withSecretKey)
+
+            assertEquals("Secret Key: $withSecretKey", newVault, texts())
+            // The comparison alone would miss such a text if a new vault's page showed it too.
+            assertEquals("Secret Key: $withSecretKey", emptyList<String>(), texts().filter(::isRestoreNote))
+            assertEquals("Passkeys", 3, device.passkeys.all.size)
+        }
+    }
+
+    @Test fun a_sign_up_that_makes_a_new_vault_never_says_what_a_restore_could_not_bring_back() {
+        for (withSecretKey in listOf(false, true)) {
+            startOver()
+            if (withSecretKey) {
+                signUpWithSecretKey()
+                saveKit()
+                click(CONFIRM)
+                click(FINISH)
+            } else {
+                signUpWithoutSecretKey()
+            }
+
+            assertTrue("Secret Key: $withSecretKey, ${texts()}", READY_PAGE in texts())
+            assertEquals("Secret Key: $withSecretKey", emptyList<String>(), seen.filter(::isRestoreNote))
+        }
+    }
+
+    /** The view model that keeps it stays under the Lock screen, and a new activity takes it over. */
+    @Test fun what_a_restore_could_not_bring_back_stays_on_the_ready_page_over_a_rotation_and_a_lock() {
+        val notes = listOf(ONE_PASSKEY_NOT_SAVED, ONE_ENTRY_NOT_READ)
+        refusedPasskeys = setOf(3)
+        restoreUpToTheReadyPage(backupOf(unreadableEntries = 1), withSecretKey = false)
+        assertRestoreNotes("After the restore", notes)
+
+        activity.rotate()
+        pass(1_000)
+        assertRestoreNotes("After a rotation", notes)
+
+        for (keep in listOf(false, true)) {
+            keepBackStack = { keep }
+            leave()
+            comeBack()
+            assertEquals("Kept: $keep", listOf(ONBOARDING, LOCK), routes())
+
+            unlock()
+            assertEquals("Kept: $keep", listOf(ONBOARDING), routes())
+            assertRestoreNotes("After the unlock, kept: $keep", notes)
+        }
+    }
+
+    /** Nothing about it is saved: it was in memory only, with the page that showed it. */
+    @Test fun after_a_restart_a_restore_hands_over_to_the_vault_without_the_ready_page() {
+        for (keep in listOf(false, true)) for (wholeApp in listOf(true, false)) {
+            startOver()
+            keepBackStack = { keep }
+            refusedPasskeys = setOf(1)
+            restoreUpToTheReadyPage(backupOf(unreadableEntries = 2), withSecretKey = false)
+            assertRestoreNotes("Kept: $keep, whole app: $wholeApp", listOf(ONE_PASSKEY_NOT_SAVED, TWO_ENTRIES_NOT_READ))
+
+            leave()
+            reopen(wholeApp)
+            assertEquals("Kept: $keep, whole app: $wholeApp", if (keep) listOf(VAULT, LOCK) else listOf(LOCK), routes())
+
+            unlock()
+            assertEquals("Kept: $keep, whole app: $wholeApp", listOf(VAULT), routes())
+            assertFalse("Kept: $keep, whole app: $wholeApp: the ready page", READY_PAGE in seen)
+        }
+    }
+
     // ── rotations, and a new sign-up ─────────────────────────────────────────
 
     @Test fun a_rotation_changes_nothing_on_the_kit_page_on_the_Lock_screen_over_it_or_right_after_the_unlock() {
@@ -1079,12 +1194,32 @@ class OnboardingScreenTest {
         click(RESTORE)
     }
 
-    /** Restores a backup that needs a Secret Key, up to the dialog that asks for it, and types it there. */
-    private fun restoreUpToTheSecretKey() {
-        backup = { secretKey -> if (secretKey == null) NEEDS_SECRET_KEY else EMPTY_BACKUP }
+    /**
+     * Restores a backup that needs a Secret Key, up to the dialog that asks for it, and types it
+     * there. With that Secret Key, the backup turns out to be [backupWithTheKey].
+     */
+    private fun restoreUpToTheSecretKey(backupWithTheKey: EncryptedParseResult = EMPTY_BACKUP) {
+        backup = { secretKey -> if (secretKey == null) NEEDS_SECRET_KEY else backupWithTheKey }
         restore()
         awaitText(SECRET_KEY_DIALOG)
         type("Secret Key (e.g.", formatCanonicalSkForPrint(bytesToCanonicalSk(ByteArray(16) { 7 })))
+    }
+
+    /**
+     * Opens the app and restores [file] from the password step, up to the ready page: a backup
+     * that needs a Secret Key if [withSecretKey], with the Secret Key typed when it is asked for.
+     */
+    private fun restoreUpToTheReadyPage(file: EncryptedParseResult, withSecretKey: Boolean) {
+        show()
+        goToThePasswordStep()
+        if (withSecretKey) {
+            restoreUpToTheSecretKey(file)
+            click(RESTORE)
+        } else {
+            backup = { file }
+            restore()
+        }
+        awaitText(READY_PAGE)
     }
 
     /** Taps [button] and picks [KIT_PLACE]. The button has no text while a save runs. */
@@ -1298,6 +1433,7 @@ class OnboardingScreenTest {
     private fun startOver() {
         if (::activity.isInitialized) activity.close()
         backup = { EMPTY_BACKUP }
+        refusedPasskeys = emptySet()
         storedAnswer = CompletableDeferred(Unit)
         seen.clear()
         setUps.clear()
@@ -1334,6 +1470,10 @@ class OnboardingScreenTest {
         val settings = PreferenceDataStoreFactory.create(scope = newScope(Dispatchers.IO)) {
             File(tempFolder.newFolder(), "settings.preferences_pb")
         }
+
+        /** The entries that a restore imports, and their passkeys. */
+        val credentials = InMemoryCredentialRepository()
+        val passkeys = FakePasskeyRepository()
         private val writes = CopyOnWriteArrayList<ByteArrayOutputStream>()
         private val nextWriteFails = AtomicBoolean(false)
 
@@ -1435,8 +1575,18 @@ class OnboardingScreenTest {
                 override suspend fun parseEncrypted(path: String, password: CharArray, secretKey: ByteArray?) =
                     backup(secretKey)
             }
+            val passkeys = object : PasskeyRepository by device.passkeys {
+                override suspend fun save(passkey: Passkey): AppResult<Passkey> =
+                    if (passkey.webauthnCredentialId.single().toInt() in refusedPasskeys) {
+                        AppResult.Error(IllegalStateException("No passkey with this id is saved in this test"))
+                    } else {
+                        device.passkeys.save(passkey)
+                    }
+            }
             // The app's auto-lock, which also knows of the kit page's file picker.
-            return newAuthViewModel(slowVault, FakeUnlockSettings(), device.settings, scope, importer, autoLock)
+            return newAuthViewModel(
+                slowVault, FakeUnlockSettings(), device.settings, scope, importer, autoLock, device.credentials, passkeys,
+            )
         }
 
         private fun newKitViewModel() = SecretKeySettingsViewModel(
@@ -1611,6 +1761,19 @@ class OnboardingScreenTest {
 
     private fun CharArray.isZeroed() = all { it == ' ' }
 
+    /**
+     * The ready page is on screen, and of the texts that say what a restore could not bring back,
+     * it shows [notes], in this order, and no other.
+     */
+    private fun assertRestoreNotes(message: String, notes: List<String>) {
+        val texts = texts()
+        assertTrue("$message: the ready page, got $texts", READY_PAGE in texts)
+        assertEquals(message, notes, texts.filter(::isRestoreNote))
+    }
+
+    /** Whether [text] says, in any wording, what a restore could not bring back. */
+    private fun isRestoreNote(text: String) = "couldn't be saved" in text || "couldn't be read" in text
+
     /** The kit page with the vault's Secret Key, ready to save. */
     private fun assertKitPage(saved: Boolean, confirmed: Boolean) {
         val texts = texts()
@@ -1667,5 +1830,46 @@ class OnboardingScreenTest {
         const val LEAVE_QUESTION = "Leave without saving?"
         const val READY_PAGE = "Your vault is ready"
         const val OPEN_VAULT = "Open Vault"
+
+        // What the ready page says after a restore that could not bring back everything
+        const val ONE_PASSKEY_NOT_SAVED =
+            "1 passkey couldn't be saved. To add it, import the same backup again from Settings > Backup & Import."
+        const val TWO_PASSKEYS_NOT_SAVED =
+            "2 passkeys couldn't be saved. To add them, import the same backup again from Settings > Backup & Import."
+        const val THREE_PASSKEYS_NOT_SAVED =
+            "3 passkeys couldn't be saved. To add them, import the same backup again from Settings > Backup & Import."
+        const val ONE_PASSKEY_NOT_READ = "1 passkey in the backup couldn't be read."
+        const val TWO_PASSKEYS_NOT_READ = "2 passkeys in the backup couldn't be read."
+        const val THREE_PASSKEYS_NOT_READ = "3 passkeys in the backup couldn't be read."
+        const val ONE_ENTRY_NOT_READ = "1 entry in the backup couldn't be read."
+        const val TWO_ENTRIES_NOT_READ = "2 entries in the backup couldn't be read."
+        const val THREE_ENTRIES_NOT_READ = "3 entries in the backup couldn't be read."
+
+        /**
+         * A backup of two logins, with three passkeys between them, that also holds
+         * [unreadableEntries] entries and [unreadablePasskeys] passkeys that cannot be read.
+         */
+        fun backupOf(unreadableEntries: Int = 0, unreadablePasskeys: Int = 0) = EncryptedParseResult.Success(
+            ParsedImport(
+                credentials = listOf(login("one", 1), login("two", 2, 3)),
+                failed = List(unreadableEntries) { FailedEntry(rowIndex = 3 + it, reason = "Missing title") },
+                unreadablePasskeys = unreadablePasskeys,
+            ),
+        )
+
+        /** A login whose passkeys have the WebAuthn ids [webauthnIds]. */
+        fun login(id: String, vararg webauthnIds: Int) = Credential(
+            id = id, title = id, username = "ann", password = "pw", url = "https://example.com", notes = "",
+            otpParams = null, tags = emptyList(), customFields = emptyList(), createdAt = 1L, updatedAt = 1L,
+            passkeys = webauthnIds.map { webauthnId ->
+                Passkey(
+                    id = "", credentialId = id, rpId = "example.com", rpName = "Example",
+                    userName = "ann", userDisplayName = "Ann", userHandle = byteArrayOf(1),
+                    webauthnCredentialId = byteArrayOf(webauthnId.toByte()), privateKeyPkcs8 = byteArrayOf(2),
+                    prfSecret = null, origin = PasskeyOrigin.Browser("https://example.com"), createdAt = 1L,
+                    lastUsedAt = null, backedUpAt = 1L,
+                )
+            },
+        )
     }
 }
