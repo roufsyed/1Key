@@ -90,6 +90,10 @@ fun LockScreen(
     // DataStore Preferences object so the auto-trigger never fires in the brief cold-start
     // window where one of the two flat flows has updated and the other hasn't.
     val biometricUnlockGate by viewModel.biometricUnlockGate.collectAsStateWithLifecycle()
+    // Set once a PIN or biometric unlock has found that it cannot work right now (for how long,
+    // see AuthViewModel.quickUnlockUnavailable): only the master password is offered then
+    // (mustUsePassword below).
+    val quickUnlockUnavailable by viewModel.quickUnlockUnavailable.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lockScreenExitProgress = remember { Animatable(0f) }
 
@@ -110,6 +114,8 @@ fun LockScreen(
         viewModel.events.collect { event ->
             when (event) {
                 is AuthEvent.PinAttemptsExhausted -> { forcePasswordFallback = true }
+                // QuickUnlockUnavailable needs nothing here: the quickUnlockUnavailable state
+                // keeps this screen on the master password (mustUsePassword below).
                 // The remaining events fire from Settings → Change PIN flows on a different
                 // AuthViewModel-NavBackStackEntry. They aren't observed here.
                 else -> Unit
@@ -292,7 +298,8 @@ fun LockScreen(
                 biometricUnlockGate.biometricEnabled &&
                 !biometricUnlockGate.lockReasonSet &&
                 canUseBiometric &&
-                !requiresMasterPasswordRecheck
+                !requiresMasterPasswordRecheck &&
+                !quickUnlockUnavailable
             ) {
                 val prompt = showBiometricPrompt(
                     context = context,
@@ -313,7 +320,9 @@ fun LockScreen(
     }
 
     val titleText = "Welcome\nback."
-    val mustUsePassword = requiresMasterPasswordRecheck || biometricBlockedByLockReason
+    // Only the master password: the password section, without the PIN pad, "Use PIN instead"
+    // or the biometric button.
+    val mustUsePassword = requiresMasterPasswordRecheck || biometricBlockedByLockReason || quickUnlockUnavailable
     val subtitleText = when {
         biometricBlockedByLockReason ->
             "Enter your master password to re-enable biometric unlock."

@@ -6,6 +6,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.model.isWrongCredential
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
@@ -113,6 +114,12 @@ data class RestoreGaps(val unsavedPasskeys: Int, val unreadablePasskeys: Int, va
 sealed class AuthEvent {
     /** Three wrong PINs in a row - LockScreen forces the master-password fallback. */
     data object PinAttemptsExhausted : AuthEvent()
+    /**
+     * A PIN or biometric unlock failed because that unlock cannot work right now
+     * ([AuthFailure.QuickUnlockUnavailable]), and [AuthViewModel.quickUnlockUnavailable] turned
+     * on. Nothing was counted.
+     */
+    data object QuickUnlockUnavailable : AuthEvent()
     /** Settings → Change PIN: current PIN matched. Advance to "enter new PIN". */
     data object CurrentPinVerified : AuthEvent()
     /** Settings → Change PIN: wrong current PIN, [remaining] attempts left this session. */
@@ -260,6 +267,18 @@ class AuthViewModel @Inject constructor(
     ) { enabled, interval, lastTimestamp ->
         enabled && (System.currentTimeMillis() - lastTimestamp) >= interval.millis
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private val _quickUnlockUnavailable = MutableStateFlow(false)
+
+    /**
+     * Whether a PIN or biometric unlock here failed because that unlock cannot work right now
+     * ([AuthFailure.QuickUnlockUnavailable]). While it is true, the unlock screens offer only the
+     * master password: no PIN pad, no biometric prompt or button, and no "Use PIN instead". A
+     * successful master-password unlock here turns it off. It is kept in this view model only:
+     * a rotation keeps it, and a new view model, such as after Android closed the app or for
+     * another autofill or passkey request, starts without it.
+     */
+    val quickUnlockUnavailable: StateFlow<Boolean> = _quickUnlockUnavailable.asStateFlow()
 
     fun setup(password: CharArray) {
         viewModelScope.launch {
@@ -570,6 +589,8 @@ class AuthViewModel @Inject constructor(
                     // Successful master-password proof: release the biometric block set
                     // by a prior too-many-failures auto-lock.
                     lockReasonStore.clear()
+                    // And offer the PIN and biometric unlock again.
+                    _quickUnlockUnavailable.value = false
                 }
                 is AppResult.Error -> {
                     // Only a wrong password counts. Any other failure came before the password
@@ -613,7 +634,12 @@ class AuthViewModel @Inject constructor(
                     showUnlockedWhileOpen()
                 }
                 is AppResult.Error -> {
-                    if (!result.exception.isWrongCredential()) {
+                    val failure = result.exception
+                    if (failure is AuthFailure.QuickUnlockUnavailable) {
+                        switchToMasterPassword(failure)
+                        return@launch
+                    }
+                    if (!failure.isWrongCredential()) {
                         // Not a wrong PIN: it came before the PIN was compared, or after it
                         // matched. It counts nothing and keeps the PIN pad up.
                         _state.value = AuthUiState.Error(result.message ?: "Unknown error")
@@ -698,9 +724,28 @@ class AuthViewModel @Inject constructor(
                     biometricAttemptTracker.reset()
                     showUnlockedWhileOpen()
                 }
-                is AppResult.Error -> _state.value = AuthUiState.Error(result.message ?: "Biometric unlock failed")
+                is AppResult.Error -> {
+                    val failure = result.exception
+                    if (failure is AuthFailure.QuickUnlockUnavailable) {
+                        switchToMasterPassword(failure)
+                    } else {
+                        _state.value = AuthUiState.Error(result.message ?: "Biometric unlock failed")
+                    }
+                }
             }
         }
+    }
+
+    /**
+     * Ends a PIN or biometric unlock that [failure] stopped because that unlock cannot work right
+     * now: turns [quickUnlockUnavailable] on, shows the failure's text and sends
+     * [AuthEvent.QuickUnlockUnavailable]. It counts nothing: the unlock checked nothing that the
+     * user gave.
+     */
+    private suspend fun switchToMasterPassword(failure: AuthFailure.QuickUnlockUnavailable) {
+        _quickUnlockUnavailable.value = true
+        _state.value = AuthUiState.Error(failure.method.text)
+        _events.emit(AuthEvent.QuickUnlockUnavailable)
     }
 
     /**

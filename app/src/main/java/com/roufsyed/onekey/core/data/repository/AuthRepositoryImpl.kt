@@ -972,14 +972,15 @@ class AuthRepositoryImpl @Inject constructor(
     }
 
     /**
-     * Opens the vault with the PIN. Under the auth lock, in this order: the PIN check; the
-     * open of the stored vault key, and when the vault is open already its comparison with
-     * the key held ([requireSameKeyIfOpen]); the upgrade of an older PIN check, whose failure
-     * never fails the unlock; the Secret Key goes into its holder, best effort
-     * ([loadSecretKeyIntoHolderIfEnabled]); and last the vault opens ([VaultKeyHolder.setKey]).
-     * A vault that was open already keeps the key it holds and is not opened again. The
-     * comparison comes before the upgrade, so a stored vault key that opens to another key
-     * saves nothing.
+     * Opens the vault with the PIN. Under the auth lock, in this order: the read of the stored
+     * PIN check ([readStoredPinCheck]), a failure of which fails the unlock with
+     * [AuthFailure.QuickUnlockUnavailable]; the PIN check; the open of the stored vault key, and
+     * when the vault is open already its comparison with the key held ([requireSameKeyIfOpen]);
+     * the upgrade of an older PIN check, whose failure never fails the unlock; the Secret Key
+     * goes into its holder, best effort ([loadSecretKeyIntoHolderIfEnabled]); and last the vault
+     * opens ([VaultKeyHolder.setKey]). A vault that was open already keeps the key it holds and
+     * is not opened again. The comparison comes before the upgrade, so a stored vault key that
+     * opens to another key saves nothing.
      *
      * So an unlock of a locked vault either fails with nothing opened, or opens the vault and
      * succeeds: once the vault is open, nothing can turn the result into an error. Only a
@@ -1003,6 +1004,17 @@ class AuthRepositoryImpl @Inject constructor(
                 try {
                     pinCopy = pin.copyOf()
 
+                    // A stored PIN check that cannot be read stops the PIN unlock, and the PIN
+                    // checks that read it too (verifyPin), but no other unlock: the
+                    // master-password unlock reads none of it, so the failure sends the user
+                    // there. The PIN was not checked, so the failure says nothing of it.
+                    val storedPinCheck = try {
+                        readStoredPinCheck()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "PIN check not readable: ${e.javaClass.simpleName}")
+                        throw AuthFailure.QuickUnlockUnavailable(AuthFailure.QuickUnlockUnavailable.Method.PIN)
+                    }
+
                     // CRITICAL: must call the THROWING verifyPinInternal here, NOT the public
                     // verifyPin which returns AppResult<Unit>. The public overload exists for
                     // the in-vault Settings -> Change PIN flow that legitimately consumes the
@@ -1012,7 +1024,7 @@ class AuthRepositoryImpl @Inject constructor(
                     // and fixed in b? - keep this comment to prevent the same swap recurring.
                     // The public verifyPin also takes the auth lock, which this call holds
                     // and which is not reentrant, so calling it here would never return.
-                    verifyPinInternal(pinCopy)
+                    verifyPinInternal(pinCopy, storedPinCheck)
 
                     val vaultKey = unwrapStoredKey()
                     // When the vault is open already, it keeps the key it holds. A stored
@@ -1048,7 +1060,7 @@ class AuthRepositoryImpl @Inject constructor(
             migrationComplete.await()
             guard.mutex.withLock {
                 refuseWhileFailedClosed(pin)
-                verifyPinInternal(pin)
+                verifyPinInternal(pin, readStoredPinCheck())
             }
         }
     }
@@ -1209,14 +1221,17 @@ class AuthRepositoryImpl @Inject constructor(
         else -> error("Unknown KDF version: $kdfVersion")
     }
 
+    /** The stored PIN check: the salt of its key, the text sealed with that key, and its KDF. */
+    private class StoredPinCheck(val salt: ByteArray, val sealed: EncryptedData, val kdfVersion: Int)
+
     /**
-     * Checks [pin] against the stored PIN check. Throws [AuthFailure.WrongPin] when the key
-     * derived from [pin] does not open the check, or opens it to another text than
-     * "PIN_VALID": this comparison is the one step here whose result depends on whether
-     * [pin] is right. Zeroes [pin] once that key is derived. A throw before that, such as
-     * for a stored check that cannot be read, leaves [pin] to the caller.
+     * Reads the stored PIN check. Throws when it cannot: the salt or the check is missing, the
+     * auth store cannot read one of its entries, the salt or a part of the check is not Base64,
+     * or the check is not in two parts. Nothing else is checked here, such as whether a part is
+     * empty or the KDF version is one that this code knows, and no key is derived. The
+     * master-password unlock reads none of these entries.
      */
-    private fun verifyPinInternal(pin: CharArray) {
+    private fun readStoredPinCheck(): StoredPinCheck {
         val saltB64  = authPrefs.getString(SP_PIN_SALT, null)  ?: error("PIN not set up")
         val hashStr  = authPrefs.getString(SP_PIN_HASH, null)  ?: error("PIN hash missing")
         val salt     = saltB64.decodeBase64()
@@ -1227,14 +1242,25 @@ class AuthRepositoryImpl @Inject constructor(
         val iv = parts[1].decodeBase64()
 
         val pinKdfVersion = authPrefs.getInt(SP_PIN_KDF_VERSION, KDF_PBKDF2)
-        val pinKey = when (pinKdfVersion) {
-            KDF_ARGON2ID -> crypto.deriveKeyFromPasswordArgon2id(pin, salt)
-            else         -> crypto.deriveKeyFromPassword(pin, salt)
+        return StoredPinCheck(salt, EncryptedData(ct, iv), pinKdfVersion)
+    }
+
+    /**
+     * Checks [pin] against [stored]. Throws [AuthFailure.WrongPin] when the key derived from
+     * [pin] does not open the check, or opens it to another text than "PIN_VALID": this
+     * comparison is the one step here whose result depends on whether [pin] is right. Zeroes
+     * [pin] once that key is derived. A throw before that, from the derivation, leaves [pin]
+     * to the caller.
+     */
+    private fun verifyPinInternal(pin: CharArray, stored: StoredPinCheck) {
+        val pinKey = when (stored.kdfVersion) {
+            KDF_ARGON2ID -> crypto.deriveKeyFromPasswordArgon2id(pin, stored.salt)
+            else         -> crypto.deriveKeyFromPassword(pin, stored.salt)
         }
         pin.fill(' ')
 
         val result = try {
-            crypto.decryptString(EncryptedData(ct, iv), pinKey)
+            crypto.decryptString(stored.sealed, pinKey)
         } catch (_: BadPaddingException) {
             throw AuthFailure.WrongPin()
         }

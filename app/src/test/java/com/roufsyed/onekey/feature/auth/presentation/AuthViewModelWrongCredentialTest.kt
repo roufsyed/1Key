@@ -104,8 +104,19 @@ class AuthViewModelWrongCredentialTest {
         OtherFailure(AppResult.Error(IllegalStateException()), UNKNOWN_ERROR_TEXT),
     )
 
-    /** The other failures of the PIN unlock: those of a PIN check, and the stored copy mismatch after a match. */
-    private val otherPinUnlockFailures = otherPinFailures + other(AuthFailure.StoredCopyMismatch())
+    /**
+     * The other failures of the PIN unlock: a refused auth store, a key derivation or an open of
+     * the stored vault key that fails, one without a text, and the stored copy mismatch after a
+     * match. A stored PIN check that cannot be read is not one of them: the PIN unlock then sends
+     * the user to the master password, which [AuthViewModelQuickUnlockTest] covers.
+     */
+    private val otherPinUnlockFailures = listOf(
+        other(AuthFailure.AuthStateReadOnly()),
+        other(IllegalStateException("Argon2id failed")),
+        other(IllegalStateException("V2 Keystore key not found - vault may need repair")),
+        OtherFailure(AppResult.Error(IllegalStateException()), UNKNOWN_ERROR_TEXT),
+        other(AuthFailure.StoredCopyMismatch()),
+    )
 
     @Before fun setUp() {
         Dispatchers.setMain(main)

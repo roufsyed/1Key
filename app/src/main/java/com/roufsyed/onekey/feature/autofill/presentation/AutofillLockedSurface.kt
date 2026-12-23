@@ -98,8 +98,9 @@ private const val POST_FOCUS_SETTLE_MS = 50L
  *
  * Mode selection follows the same priority order as `LockScreen`:
  *
- *  1. `mustUsePassword` (= `requiresMasterPasswordRecheck || lockReason != null`)
- *     → render password section, suppress biometric and PIN affordances.
+ *  1. `mustUsePassword` (= `requiresMasterPasswordRecheck || lockReason != null ||
+ *     quickUnlockUnavailable`) → render password section, suppress biometric and PIN
+ *     affordances.
  *  2. `isPinSetup && !forcePasswordFallback` → render PIN section + biometric
  *     trigger.
  *  3. Otherwise → render password section + biometric trigger.
@@ -150,6 +151,10 @@ fun AutofillLockedSurface(
     val pinLockoutUntilMs by authViewModel.pinLockoutUntilMs.collectAsStateWithLifecycle()
     val biometricUnlockGate by authViewModel.biometricUnlockGate.collectAsStateWithLifecycle()
     val biometricAttemptsRemaining by authViewModel.biometricAttemptsRemaining.collectAsStateWithLifecycle()
+    // Set once a PIN or biometric unlock has found that it cannot work right now (for how long,
+    // see AuthViewModel.quickUnlockUnavailable): only the master password is offered then
+    // (mustUsePassword below).
+    val quickUnlockUnavailable by authViewModel.quickUnlockUnavailable.collectAsStateWithLifecycle()
     val canUseBiometric = rememberCanUseBiometric()
 
     // Local fallback flag: flipped by "Forgot PIN?" or PinAttemptsExhausted event.
@@ -222,7 +227,7 @@ fun AutofillLockedSurface(
     }
 
     val biometricBlockedByLockReason = lockReason != null
-    val mustUsePassword = requiresMasterPasswordRecheck || biometricBlockedByLockReason
+    val mustUsePassword = requiresMasterPasswordRecheck || biometricBlockedByLockReason || quickUnlockUnavailable
 
     val context = LocalContext.current
 
@@ -319,6 +324,7 @@ fun AutofillLockedSurface(
     //    cold-start race where one half flipped first),
     //  - the OS reports biometric is currently available,
     //  - the master-password recheck interval has not elapsed,
+    //  - no PIN or biometric unlock found that it cannot work right now,
     //  - the VM is sitting in Idle (avoids re-fire during a Loading->Unlocked
     //    transition where the gate momentarily re-emits the same value).
     LaunchedEffect(lifecycleOwner) {
@@ -331,7 +337,8 @@ fun AutofillLockedSurface(
                 biometricUnlockGate.biometricEnabled &&
                 !biometricUnlockGate.lockReasonSet &&
                 canUseBiometric &&
-                !requiresMasterPasswordRecheck
+                !requiresMasterPasswordRecheck &&
+                !quickUnlockUnavailable
             ) {
                 biometricController.show(
                     onSuccess = { authViewModel.unlockWithBiometric() },

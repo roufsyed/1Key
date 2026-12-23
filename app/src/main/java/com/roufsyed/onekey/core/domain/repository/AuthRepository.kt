@@ -113,7 +113,9 @@ interface AuthRepository {
     /**
      * A [pin] that the stored PIN check does not accept fails with
      * [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongPin], and no other failure has
-     * that type: callers count failed attempts by it.
+     * that type: callers count failed attempts by it. A stored PIN check that cannot be read
+     * fails with [com.roufsyed.onekey.core.domain.model.AuthFailure.QuickUnlockUnavailable]
+     * before the PIN is checked, and callers then offer only the master password.
      */
     suspend fun unlockWithPin(pin: CharArray): AppResult<Unit>
     suspend fun unlockWithBiometric(): AppResult<Unit>

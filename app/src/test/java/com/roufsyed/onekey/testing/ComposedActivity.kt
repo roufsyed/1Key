@@ -102,6 +102,15 @@ internal class ComposedActivity(
         controller.restart().start().resume()
     }
 
+    /**
+     * Gives the window focus, as Android does once the activity is on screen and nothing covers
+     * it. Robolectric's setup() leaves the window without focus, so the content never has it
+     * otherwise.
+     */
+    fun focus() {
+        controller.windowFocusChanged(true)
+    }
+
     /** Turns the phone: Android makes a new activity, which takes over the view models. */
     fun rotate() {
         controller.recreate()

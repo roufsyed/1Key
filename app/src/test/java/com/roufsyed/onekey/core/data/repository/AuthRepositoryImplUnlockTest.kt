@@ -86,7 +86,11 @@ import javax.crypto.spec.SecretKeySpec
  * its holder, best effort: a Secret Key that cannot be read stays out of the holder and does not
  * fail the unlock (owner decision D7-A). Only after that does the vault open, as in the
  * master-password unlock. A PIN unlock zeroes the typed PIN and its own copy of it on every
- * path.
+ * path. A stored PIN check that cannot be read fails a PIN unlock with QuickUnlockUnavailable,
+ * before any key is derived: the PIN unlock cannot work, while the master-password unlock, which
+ * reads none of it, still opens the vault. The PIN check of Settings fails as before then. An
+ * auth store that refuses every unlock still refuses the PIN unlock first, with its own text: the
+ * master password would meet the same refusal.
  *
  * An unlock can also run while the vault is open: Settings and Backup check the master password
  * that way, and the Lock screen and the autofill screens can ask for an unlock while another
@@ -144,6 +148,7 @@ class AuthRepositoryImplUnlockTest {
     private val pin = "123456"
     private val wrongPin = "000000"
     private val wrongPinText = "Incorrect PIN. Please try again."
+    private val pinUnavailableText = "PIN unlock is not available right now. Use your master password."
     private val storedCopyMismatchText =
         "1Key found a problem with a stored copy of your vault key. " +
             "Nothing was changed, and your vault stays open."
@@ -722,7 +727,7 @@ class AuthRepositoryImplUnlockTest {
             ),
             Case("a wrong PIN", wrongPinText, typed = wrongPin, derivations = 1),
             // The PIN check fails before it derives a key.
-            Case("no PIN check is stored", "PIN not set up", derivations = 0) {
+            Case("no PIN check is stored", pinUnavailableText, derivations = 0) {
                 assertTrue(prefs.edit().remove(SP_PIN_SALT).remove(SP_PIN_HASH).remove(SP_PIN_KDF_VERSION).commit())
             },
             // The PIN check fails before it zeroes the copy it was handed.
@@ -777,6 +782,93 @@ class AuthRepositoryImplUnlockTest {
         assertFalse("The lock must be free", guard.mutex.isLocked)
         assertTrue("The typed PIN must be zeroed", typed.isZeroed())
         assertTrue("And the copy that the PIN check read", read.single().isZeroed())
+    }
+
+    // -- A PIN unlock that cannot work -------------------------------------------
+
+    @Test fun a_pin_unlock_whose_stored_pin_check_cannot_be_read_sends_the_user_to_the_master_password() = runBlocking {
+        /**
+         * [thrown] is the class of what the read throws. [checkText] is the text with which the PIN
+         * check of Settings still fails, or null where that text is the JVM's own.
+         */
+        class Case(val what: String, val thrown: String, val checkText: String?, val damage: () -> Unit)
+        val cases = listOf(
+            Case("no salt is stored", "IllegalStateException", "PIN not set up") {
+                assertTrue(prefs.edit().remove(SP_PIN_SALT).commit())
+            },
+            Case("no PIN check is stored", "IllegalStateException", "PIN hash missing") {
+                assertTrue(prefs.edit().remove(SP_PIN_HASH).commit())
+            },
+            // A single character is less than one byte of Base64.
+            Case("the salt is not Base64", "IllegalArgumentException", "bad base-64") {
+                assertTrue(prefs.edit().putString(SP_PIN_SALT, "A").commit())
+            },
+            Case("the PIN check is not in two parts", "IllegalArgumentException", "Corrupted PIN hash data") {
+                assertTrue(prefs.edit().putString(SP_PIN_HASH, "AAAA").commit())
+            },
+            // The double throws for a value of another type, as SharedPreferencesImpl does. It
+            // stands for any read that throws, such as the SecurityException of
+            // EncryptedSharedPreferences for a value that it cannot decrypt.
+            Case("the store cannot read a part of the PIN check", "ClassCastException", null) {
+                assertTrue(prefs.edit().putString(SP_PIN_KDF_VERSION, "2").commit())
+            },
+        )
+        for (case in cases) {
+            newDevice()
+            val vaultKey = lockedVaultWithAPin()
+            case.damage()
+            val read = CopyOnWriteArrayList<CharArray>()
+            crypto.onDerivation = { input -> read += input }
+            val logsBefore = repositoryLogs().size
+            val typed = pin.toCharArray()
+
+            val result = repo.unlockWithPin(typed)
+
+            assertFailedWithNothingOpen(case.what, result, pinUnavailableText)
+            val failure = (result as AppResult.Error).exception
+            assertTrue("${case.what}: expected QuickUnlockUnavailable, got $failure", failure is AuthFailure.QuickUnlockUnavailable)
+            assertEquals(
+                "${case.what}: the unlock that cannot work",
+                AuthFailure.QuickUnlockUnavailable.Method.PIN,
+                (failure as AuthFailure.QuickUnlockUnavailable).method,
+            )
+            assertFalse("${case.what}: it must not be a wrong credential", failure.isWrongCredential())
+            assertTrue("${case.what}: no key may be derived from the PIN", read.isEmpty())
+            assertTrue("${case.what}: the typed PIN must be zeroed", typed.isZeroed())
+            assertEquals(
+                "${case.what}: only the class of what was thrown may be logged",
+                listOf("PIN check not readable: ${case.thrown}" to null),
+                repositoryLogs().drop(logsBefore),
+            )
+
+            val check = repo.verifyPin(pin.toCharArray())
+            assertTrue("${case.what}, PIN check: expected an error, got $check", check is AppResult.Error)
+            val checkFailure = (check as AppResult.Error).exception
+            assertEquals("${case.what}, PIN check: what it throws", case.thrown, checkFailure.javaClass.simpleName)
+            if (case.checkText != null) assertEquals("${case.what}, PIN check: the text", case.checkText, check.message)
+
+            val unlock = repo.unlockWithPassword(password.toCharArray())
+            assertOpened("${case.what}, then a master-password unlock", unlock, vaultKey, withASecretKey = true)
+        }
+    }
+
+    @Test fun an_auth_store_that_refuses_every_unlock_keeps_its_own_text_when_the_pin_check_cannot_be_read() = runBlocking {
+        // The master-password unlock meets the same refusal, so the PIN unlock must not send the
+        // user there: the refusal comes before the read of the PIN check.
+        lockedVaultWithAPin()
+        assertTrue(prefs.edit().remove(SP_PIN_SALT).commit())
+        failClosed()
+        val readOnlyText = AuthFailure.AuthStateReadOnly().message!!
+        val typed = pin.toCharArray()
+
+        val result = repo.unlockWithPin(typed)
+
+        assertFailedWithNothingOpen("the PIN unlock", result, readOnlyText)
+        val failure = (result as AppResult.Error).exception
+        assertTrue("The PIN unlock: expected AuthStateReadOnly, got $failure", failure is AuthFailure.AuthStateReadOnly)
+        assertTrue("The typed PIN must be zeroed", typed.isZeroed())
+        val unlock = repo.unlockWithPassword(password.toCharArray())
+        assertFailedWithNothingOpen("then a master-password unlock", unlock, readOnlyText)
     }
 
     // -- An unlock while the vault is open (R10) ---------------------------------
@@ -1161,7 +1253,7 @@ class AuthRepositoryImplUnlockTest {
             Case("no password check is stored", "No verifier stored", checkPassword, noPasswordCheck),
             Case("the Secret Key cannot be read", "Keystore unavailable", unlockWithPassword, unreadableSecretKey),
             Case("the Secret Key cannot be read", "Keystore unavailable", checkPassword, unreadableSecretKey),
-            Case("no PIN check is stored", "PIN hash missing", unlockWithPin, noPinCheck),
+            Case("no PIN check is stored", pinUnavailableText, unlockWithPin, noPinCheck),
             Case("no PIN check is stored", "PIN hash missing", checkPin, noPinCheck),
         ) + listOf(unlockWithPassword, checkPassword, unlockWithPin, checkPin).map {
             Case("the auth store failed closed", readOnly, it) { failClosed() }

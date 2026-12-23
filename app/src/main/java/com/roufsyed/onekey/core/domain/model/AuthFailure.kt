@@ -13,6 +13,21 @@ sealed class AuthFailure(message: String) : IllegalStateException(message) {
     /** The stored PIN check does not accept the PIN. */
     class WrongPin : AuthFailure("Incorrect PIN. Please try again.")
 
+    /**
+     * A PIN or biometric unlock cannot work right now, for a reason that the master-password
+     * unlock does not share, such as a PIN unlock whose stored PIN check cannot be read. [method]
+     * says which unlock, with the text the user sees. Not a failed attempt: the unlock checked
+     * nothing that the user gave.
+     */
+    class QuickUnlockUnavailable(val method: Method) : AuthFailure(method.text) {
+
+        /** The unlock that cannot work, and the text that sends the user to the master password. */
+        enum class Method(val text: String) {
+            PIN("PIN unlock is not available right now. Use your master password."),
+            BIOMETRIC("Biometric unlock is not available right now. Use your master password."),
+        }
+    }
+
     /** A save to the auth store did not reach storage, and it was undone. */
     class AuthStorageWrite : AuthFailure(
         "1Key could not save its settings. Nothing was changed. " +
