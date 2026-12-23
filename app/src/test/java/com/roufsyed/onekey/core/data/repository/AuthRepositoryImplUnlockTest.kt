@@ -1736,7 +1736,10 @@ class AuthRepositoryImplUnlockTest {
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,
-            kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard),
+            kdfMigrator = KdfMigrator(
+                prefs, crypto, FixedCapacity(context), skWrapper, guard,
+                vaultKeyCopiesOn(prefs, crypto), keyHolder, bootStamp,
+            ),
             secretKeyWrapper = skWrapper,
             secretKeyHolder = skHolder,
             appScope = appScope,

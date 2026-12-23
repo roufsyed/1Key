@@ -262,7 +262,10 @@ class AuthRepositoryImplVaultKeyTest {
         keyHolder = holder,
         vaultVersionTracker = VaultVersionTracker(dataStore),
         syncEngine = NoSync,
-        kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard),
+        kdfMigrator = KdfMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), holder, bootStamp,
+        ),
         secretKeyWrapper = skWrapper,
         secretKeyHolder = SecretKeyHolder(),
         appScope = newScope(),

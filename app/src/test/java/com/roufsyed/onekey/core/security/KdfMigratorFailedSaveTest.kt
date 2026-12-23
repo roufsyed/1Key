@@ -5,11 +5,13 @@ import android.content.Context
 import android.util.Base64
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.InMemorySkWrapper.KeystoreCall
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,6 +25,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
 import java.lang.reflect.Modifier
 import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * What [KdfMigrator] does when a save to the auth store fails or is refused. Every save
@@ -57,7 +60,14 @@ class KdfMigratorFailedSaveTest {
     private val newSk = ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it * 3 + 7).toByte() }
     private val customParams = KdfParams(mCostKiB = 96 * 1024, tCost = 3, parallelism = 1)
 
-    private val strengthActiveKeys = setOf(SP_PASSWORD_VERIFIER, SP_KDF_VERSION, SP_KDF_CUSTOM_M, SP_KDF_CUSTOM_T)
+    private val strengthActiveKeys = setOf(
+        SP_PASSWORD_VERIFIER,
+        SP_KDF_VERSION,
+        SP_KDF_CUSTOM_M,
+        SP_KDF_CUSTOM_T,
+        SP_VK_PW_COPY,
+        SP_VK_PW_SINCE,
+    )
     private val strengthPendingKeys = setOf(
         SP_KDF_PENDING_VERSION,
         SP_KDF_PENDING_CUSTOM_M,
@@ -65,6 +75,7 @@ class KdfMigratorFailedSaveTest {
         SP_KDF_PENDING_VERIFIER,
         SP_KDF_PENDING_DIGEST,
         SP_KDF_PENDING_STARTED_AT,
+        SP_KDF_PENDING_VK_PW_COPY,
     )
     private val skActiveKeys = setOf(
         SP_PASSWORD_VERIFIER,
@@ -432,7 +443,12 @@ class KdfMigratorFailedSaveTest {
             }
         }
 
-        assertTrue(KdfMigrator(prefs, crypto, FixedCapacity(context), wrapper, guard).resumeIfPending())
+        assertTrue(
+            KdfMigrator(
+                prefs, crypto, FixedCapacity(context), wrapper, guard,
+                vaultKeyCopiesOn(prefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+            ).resumeIfPending(),
+        )
 
         assertEquals("One sweep, after the clear", listOf(emptySet<String>()), stagedOnDiskAtEachSweep)
     }
@@ -608,16 +624,24 @@ class KdfMigratorFailedSaveTest {
     private fun startProcess() {
         guard = AuthStoreGuard(prefs)
         skWrapper = InMemorySkWrapper(prefs, guard)
-        migrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        migrator = KdfMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+        )
     }
 
     private fun seedPasswordOnlyVault() {
         val salt = crypto.generateSalt()
         val key = crypto.deriveKeyFromPasswordArgon2id(password.toCharArray(), salt, KdfPreset.STANDARD.toKdfParams())
+        // The quick copy of the vault key, from which a strength change seals the password copy.
+        val quickCopy = crypto.wrapKey(SecretKeySpec(ByteArray(32) { 9 }, "AES"), crypto.createUpgradedKeystoreKey())
         assertTrue(
             prefs.edit()
                 .putString(SP_PASSWORD_VERIFIER, verifier(salt, key))
                 .putInt(SP_KDF_VERSION, KDF_V3_STANDARD)
+                .putString(SP_WRAPPED_KEY_CT_V2, Base64.encodeToString(quickCopy.ciphertext, Base64.NO_WRAP))
+                .putString(SP_WRAPPED_KEY_IV_V2, Base64.encodeToString(quickCopy.iv, Base64.NO_WRAP))
+                .putBoolean(SP_KEYSTORE_UPGRADED, true)
                 .commit(),
         )
     }
@@ -653,6 +677,7 @@ class KdfMigratorFailedSaveTest {
                 .putString(SP_KDF_PENDING_VERIFIER, "staged-verifier")
                 .putString(SP_KDF_PENDING_DIGEST, "staged-digest")
                 .putLong(SP_KDF_PENDING_STARTED_AT, System.currentTimeMillis())
+                .putString(SP_KDF_PENDING_VK_PW_COPY, "staged-password-copy")
                 .commit(),
         )
     }

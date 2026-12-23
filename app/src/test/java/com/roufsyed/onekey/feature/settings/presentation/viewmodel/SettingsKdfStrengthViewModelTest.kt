@@ -42,6 +42,9 @@ import com.roufsyed.onekey.core.security.KdfBenchmark
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.KdfPreset
 import com.roufsyed.onekey.core.security.LockReasonStore
+import com.roufsyed.onekey.core.security.VaultKeyHolder
+import com.roufsyed.onekey.testing.FakeBootStamp
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -171,7 +174,11 @@ class SettingsKdfStrengthViewModelTest {
         // in-memory SharedPreferences. One guard serves both, as in the app.
         val guard = AuthStoreGuard(authPrefs)
         val secretKeyWrapper = com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper(authPrefs, guard)
-        migrator = KdfMigrator(authPrefs, NoKeystoreCryptoManager(), detector, secretKeyWrapper, guard)
+        val crypto = NoKeystoreCryptoManager()
+        migrator = KdfMigrator(
+            authPrefs, crypto, detector, secretKeyWrapper, guard,
+            vaultKeyCopiesOn(authPrefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+        )
 
         // Stub the ActivityManager so HardwareKeyIsolationProbe (constructed
         // inside the VM via its dependency) sees a coherent device state if

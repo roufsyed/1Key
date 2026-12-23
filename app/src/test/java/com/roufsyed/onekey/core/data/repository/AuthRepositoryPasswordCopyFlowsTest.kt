@@ -902,7 +902,10 @@ class AuthRepositoryPasswordCopyFlowsTest {
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,
-            kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard),
+            kdfMigrator = KdfMigrator(
+                prefs, crypto, FixedCapacity(context), skWrapper, guard,
+                copies, keyHolder, bootStamp,
+            ),
             secretKeyWrapper = skWrapper,
             secretKeyHolder = skHolder,
             appScope = appScope,

@@ -35,6 +35,9 @@ import org.junit.runner.RunWith
  *    ciphertext back to the sentinel string `"VALID"`. This is the existence
  *    proof that Phase 2 commit produced a usable verifier (not just an
  *    on-disk byte sequence that LOOKS encrypted but cannot be decrypted).
+ *  - The password copy of the vault key, planted beside the verifier, opens
+ *    with that same key to the vault key it held: the change sealed it
+ *    again under the new strength.
  *
  * The host-JVM Robolectric suite cannot exercise this path because
  * `argon2kt` ships its native `.so` only for Android ABIs and silently
@@ -53,6 +56,7 @@ class KdfMigrationE2ETest {
     private lateinit var crypto: CryptoManager
     private lateinit var detector: DeviceCapacityDetector
     private lateinit var skWrapper: SecretKeyKeystoreWrapper
+    private lateinit var copies: VaultKeyCopies
     private lateinit var migrator: KdfMigrator
 
     @Before fun setUp() {
@@ -92,7 +96,14 @@ class KdfMigrationE2ETest {
         // through one AuthStoreGuard, as in the app.
         val guard = AuthStoreGuard(authPrefs)
         skWrapper = SecretKeyKeystoreWrapper(authPrefs, guard)
-        migrator = KdfMigrator(authPrefs, crypto, detector, skWrapper, guard)
+        // The stored copies of the vault key. The vault planted here has only a
+        // password copy, which is sealed in software, so the change reads no
+        // Keystore key and creates none.
+        copies = VaultKeyCopies(authPrefs, crypto, context)
+        migrator = KdfMigrator(
+            authPrefs, crypto, detector, skWrapper, guard,
+            copies, VaultKeyHolder(), BootStamp(context),
+        )
     }
 
     @After fun tearDown() {
@@ -108,7 +119,8 @@ class KdfMigrationE2ETest {
      */
     @Test fun migrateStandardToStandardPlus_roundTrip() = runBlocking {
         val password = "correct horse battery staple".toCharArray()
-        plantInitialVerifier(KdfPreset.STANDARD, password)
+        val vaultKey = crypto.generateVaultKey()
+        plantInitialVerifier(KdfPreset.STANDARD, password, vaultKey)
 
         val result = migrator.migrateTo(
             newParams = KdfPreset.STANDARD_PLUS.toKdfParams(),
@@ -130,6 +142,7 @@ class KdfMigrationE2ETest {
         assertEquals(-1, authPrefs.getInt(SP_KDF_PENDING_VERSION, -1))
         assertEquals(0L, authPrefs.getLong(SP_KDF_PENDING_STARTED_AT, 0L))
         assertNull(authPrefs.getString(SP_KDF_PENDING_DIGEST, null))
+        assertNull(authPrefs.getString(SP_KDF_PENDING_VK_PW_COPY, null))
 
         // The new verifier decrypts to "VALID" with a key derived from the
         // same password under STANDARD_PLUS params + the new salt. This is
@@ -146,6 +159,14 @@ class KdfMigrationE2ETest {
             "VALID",
             crypto.decryptString(EncryptedData(ct, iv), key),
         )
+
+        // The same key opens the password copy to the planted vault key.
+        val reopened = copies.openPasswordCopy(key)
+        assertTrue("password copy must open; got $reopened", reopened is CopyOpen.Opened)
+        assertTrue(
+            "password copy must hold the vault key",
+            copies.sameKey((reopened as CopyOpen.Opened).key, vaultKey),
+        )
     }
 
     // ── helpers ─────────────────────────────────────────────────────────────
@@ -155,17 +176,22 @@ class KdfMigrationE2ETest {
      * KdfMigrator's verifier encoding: derive an Argon2id key with the given
      * preset's parameters, encrypt "VALID", and store the base64 `salt:ct:iv`
      * triple in [SP_PASSWORD_VERIFIER] alongside the [presetToKdfVersionInt]
-     * code in [SP_KDF_VERSION].
+     * code in [SP_KDF_VERSION], with a password copy of [vaultKey] sealed
+     * under the same key in [SP_VK_PW_COPY].
      */
-    private fun plantInitialVerifier(preset: KdfPreset, password: CharArray) {
+    private fun plantInitialVerifier(preset: KdfPreset, password: CharArray, vaultKey: javax.crypto.SecretKey) {
         val params = preset.toKdfParams()
         val salt = crypto.generateSalt(SALT_LEN)
         val key = crypto.deriveKeyFromPasswordArgon2id(password.copyOf(), salt, params)
         val encrypted = crypto.encryptString("VALID", key)
         val encoded = "${b64(salt)}:${b64(encrypted.ciphertext)}:${b64(encrypted.iv)}"
+        val version = KdfMigrator.presetToKdfVersionInt(preset)
+        val passwordCopy =
+            copies.sealPasswordCopyOnly(key, encoded, PasswordCopySpec.forParams(version, params), vaultKey)
         authPrefs.edit().apply {
             putString(SP_PASSWORD_VERIFIER, encoded)
-            putInt(SP_KDF_VERSION, KdfMigrator.presetToKdfVersionInt(preset))
+            putInt(SP_KDF_VERSION, version)
+            putString(SP_VK_PW_COPY, passwordCopy)
         }.commit()
     }
 
@@ -189,6 +215,8 @@ class KdfMigrationE2ETest {
         private const val SP_KDF_PENDING_VERSION     = "kdf_pending_version"
         private const val SP_KDF_PENDING_STARTED_AT  = "kdf_pending_started_at"
         private const val SP_KDF_PENDING_DIGEST      = "kdf_pending_digest"
+        private const val SP_KDF_PENDING_VK_PW_COPY  = "kdf_pending_vk_pw_copy"
+        private const val SP_VK_PW_COPY              = "vk_pw_copy"
         private const val SALT_LEN = 32
     }
 }

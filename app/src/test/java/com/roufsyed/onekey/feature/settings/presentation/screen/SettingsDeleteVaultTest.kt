@@ -362,7 +362,10 @@ class SettingsDeleteVaultTest {
             keyHolder = VaultKeyHolder(),
             vaultVersionTracker = VaultVersionTracker(settings),
             syncEngine = NoSync,
-            kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard),
+            kdfMigrator = KdfMigrator(
+                prefs, crypto, FixedCapacity(context), skWrapper, guard,
+                vaultKeyCopiesOn(prefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+            ),
             secretKeyWrapper = skWrapper,
             secretKeyHolder = SecretKeyHolder(),
             appScope = scope,

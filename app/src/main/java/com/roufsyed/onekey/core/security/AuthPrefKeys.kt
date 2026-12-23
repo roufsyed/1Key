@@ -50,7 +50,8 @@ internal const val SP_KDF_CUSTOM_T      = "kdf_custom_t"
 
 // ── Pending (staging) keys ────────────────────────────────────────────────
 //
-// Phase 1 writes the proposed new verifier + new KDF identity into these
+// Phase 1 writes the proposed new verifier + new KDF identity, and the
+// password copy of the vault key sealed again for them, into these
 // pending keys. Phase 2 atomically copies them into the active keys and
 // removes the pending ones in a single SharedPreferences.commit().
 //
@@ -80,6 +81,7 @@ internal const val SP_KDF_PENDING_CUSTOM_T   = "kdf_pending_custom_t"
 internal const val SP_KDF_PENDING_VERIFIER   = "kdf_pending_verifier"
 internal const val SP_KDF_PENDING_STARTED_AT = "kdf_pending_started_at"
 internal const val SP_KDF_PENDING_DIGEST     = "kdf_pending_digest"
+internal const val SP_KDF_PENDING_VK_PW_COPY = "kdf_pending_vk_pw_copy"
 
 // ── Secret Key transition (staging) keys ───────────────────────────────────
 //

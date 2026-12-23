@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import javax.crypto.BadPaddingException
+import javax.crypto.SecretKey
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
@@ -75,6 +76,7 @@ internal val PENDING_AUTH_KEYS: Set<String> = setOf(
     SP_KDF_PENDING_VERIFIER,
     SP_KDF_PENDING_DIGEST,
     SP_KDF_PENDING_STARTED_AT,
+    SP_KDF_PENDING_VK_PW_COPY,
     // Secret Key transition.
     SP_SK_PENDING_VERIFIER,
     SP_SK_PENDING_DIGEST,
@@ -175,17 +177,21 @@ sealed class SecretKeyTransition {
  *
  * Cleartext key material is NEVER persisted on disk during migration. The
  * derived `newVerifierKey` only exists in JVM heap, used to encrypt the
- * `"VALID"` plaintext into a fresh GCM ciphertext, then discarded. The
+ * `"VALID"` plaintext into a fresh GCM ciphertext and to seal the password
+ * copy of the vault key (see "Vault key handling"), then discarded. The
  * staging blob written to SharedPreferences is just the verifier salt + the
  * encrypted-VALID ciphertext + the GCM IV - the same shape and same secrecy
- * level as the active verifier blob.
+ * level as the active verifier blob - and the staged password copy, which
+ * has the shape of the active one.
  *
  * In particular this migrator does NOT persist:
- *  - The new vault key (none is derived; the vault key is Keystore-wrapped
- *    and unchanged by KDF migration - see the design's `migration_semantics`
- *    section).
+ *  - The new vault key (none is derived; the vault key is unchanged by KDF
+ *    migration - see the design's `migration_semantics` section. Only its
+ *    password copy is sealed again, under a key that comes from the new
+ *    verifier key).
  *  - The new verifier key (only the verifier ciphertext, which is what GCM
- *    decrypt re-derives from the password on the unlock path).
+ *    decrypt re-derives from the password on the unlock path, and the
+ *    password copy sealed under a key that comes from it).
  *  - The user's master password (zeroed in the use case's `finally` block;
  *    never stored).
  *
@@ -216,20 +222,26 @@ sealed class SecretKeyTransition {
  *
  * # Vault key handling
  *
- * 1Key wraps the vault key with the **Keystore-resident** wrapping key
- * (SP_WRAPPED_KEY_CT[_V2]), NOT with a password-derived key. So changing
- * the KDF preset does NOT require re-wrapping the vault key, decrypting
- * any credential rows, or re-encrypting any vault contents. The only
- * cryptographic artefact this migrator touches is the verifier - a small
- * ciphertext of the literal string "VALID" used to confirm the user typed
- * the right password before we unwrap the Keystore-wrapped vault key.
+ * The vault key itself never changes here, so no credential row is
+ * decrypted or re-encrypted. Of its two stored copies, the quick copy
+ * (SP_WRAPPED_KEY_CT[_V2]) is wrapped by a Keystore key, but the password
+ * copy (SP_VK_PW_COPY) is sealed with a key that comes from the verifier
+ * key (see [VaultKeyCopies]). So a strength change seals the password copy
+ * again under the new verifier key, in the same two-phase pattern as the
+ * verifier:
+ *  - Before anything is staged, it takes the vault key from the password
+ *    copy, opened with the old verifier key, else from the quick copy,
+ *    else from the key held, and stops with nothing staged when two of
+ *    these hold different keys or none is there
+ *    ([vaultKeyForStrengthChange]).
+ *  - Phase 1 stages the new password copy under SP_KDF_PENDING_VK_PW_COPY
+ *    beside the new verifier, Phase 1c reads it back and opens it with the
+ *    new verifier key, and Phase 2 moves it to SP_VK_PW_COPY in the save
+ *    that moves the verifier, with the boot stamp of that save
+ *    (SP_VK_PW_SINCE) when the vault key did not come from the password
+ *    copy. Recovery removes it with the other staged keys.
  *
- * This is a structural simplification specific to this codebase. A
- * password-wrapped design would require migration-time decryption of the
- * vault key, staging the new wrap, and atomic swap of the wrapped-key
- * columns - all the same two-phase pattern, just on a wider blob. The
- * pattern in this file would generalise to that without modification; we
- * just don't have to do it here.
+ * The quick copy is never sealed, moved or removed here.
  *
  * # Locking
  *
@@ -260,28 +272,46 @@ open class KdfMigrator @Inject constructor(
     // and the wrapper deletes no Keystore alias. The guard also holds the lock
     // that the three entry points take (see "Locking" above).
     private val guard: AuthStoreGuard,
+    // The stored copies of the vault key, the key of the open vault, and the
+    // boot stamp that a save keeps with a password copy sealed from another
+    // source than itself: [migrateTo] seals the password copy again (see
+    // "Vault key handling" above). It never sets or drops the key held.
+    private val vaultKeyCopies: VaultKeyCopies,
+    private val keyHolder: VaultKeyHolder,
+    private val bootStamp: BootStamp,
 ) {
 
     /**
      * Re-derives the master-password verifier under [newParams] (which may
-     * encode any of the four fixed presets or a custom (m, t) pair) and
-     * atomically swaps the active verifier + KDF version on success.
+     * encode any of the four fixed presets or a custom (m, t) pair), seals
+     * the password copy of the vault key again under the new verifier key,
+     * and atomically swaps the active verifier + KDF version + password copy
+     * on success.
      *
      * Two-phase commit:
      *  1. Verify the supplied [masterPassword] against the CURRENT (old)
      *     verifier under the CURRENT KDF params. Refuses with a clear error
      *     on wrong password without touching any staging state.
-     *  2. Derive the new verifier key from [masterPassword] + a fresh salt
-     *     under [newParams], encrypt the "VALID" sentinel, and stage the
-     *     result + the new version int + (if [newParams] is custom) the
+     *  2. Take the vault key from the password copy, opened with the key
+     *     that step 1 derived, else from the quick copy, else from the key
+     *     held, which must all agree (see "Vault key handling" above).
+     *     Refuses without touching any staging state when two of them hold
+     *     different keys or none is there.
+     *  3. Derive the new verifier key from [masterPassword] + a fresh salt
+     *     under [newParams], encrypt the "VALID" sentinel, seal the password
+     *     copy of the vault key under the new key, prove both, and stage
+     *     them + the new version int + (if [newParams] is custom) the
      *     custom (m, t) into the SP_KDF_PENDING_* keys.
-     *  3. Re-read the staged blob, recompute its digest, confirm it matches
+     *  4. Re-read the staged blob, recompute its digest, confirm it matches
      *     what we wrote, and decrypt the staged ciphertext under the same
      *     derived key to make sure the round trip works (defence against a
-     *     pathological SharedPreferences corruption).
-     *  4. Phase 2 commit: in ONE SharedPreferences.edit().commit() copy the
-     *     pending values into the active keys, clear the pending keys, and
-     *     return success.
+     *     pathological SharedPreferences corruption). Re-read the staged
+     *     password copy too, confirm it matches what we wrote, and open it
+     *     under the same derived key to the vault key.
+     *  5. Phase 2 commit: in ONE SharedPreferences.edit().commit() copy the
+     *     pending values into the active keys, with the boot stamp of the
+     *     save when the vault key did not come from the password copy, clear
+     *     the pending keys, and return success.
      *
      * @param newParams Argon2id (m, t, p, hashLen) tuple for the new verifier
      *                  derivation. Use `KdfPreset.toKdfParams()` for fixed
@@ -299,6 +329,8 @@ open class KdfMigrator @Inject constructor(
      *         user-actionable message and leaves the active config unchanged.
      *         A save that fails or is refused gives an [AuthFailure]; while
      *         the guard is latched the change is refused before any work.
+     *         Two stored copies of the vault key, or a copy and the key held,
+     *         that hold different keys give [AuthFailure.StoredCopyMismatch].
      *
      * Threading: the Argon2id derivation runs on [Dispatchers.Default]. The
      * SharedPreferences writes use the platform's built-in I/O. The whole
@@ -311,6 +343,11 @@ open class KdfMigrator @Inject constructor(
         masterPassword: CharArray,
     ): AppResult<Unit> = withContext(Dispatchers.Default) {
         guard.mutex.withLock {
+            // The Secret Key that Phase 1a reads, kept for Phase 1b, so that
+            // this change reads it once. Phase 1b zeroes it right after its
+            // derivation, and the finally below on every path that ends
+            // before that.
+            val secretKeyRead = SecretKeyRead()
             try {
                 // A latched guard refuses every save, so refuse the change
                 // before any recovery or derivation work.
@@ -341,27 +378,39 @@ open class KdfMigrator @Inject constructor(
                 // Phase 1a: verify the existing password against the active
                 // verifier under the active params. This is the cheapest way
                 // to refuse a wrong-password attempt before we burn an
-                // Argon2id derivation on the new params.
-                val verifyResult = verifyAgainstActive(masterPassword)
-                if (verifyResult is AppResult.Error) return@withLock verifyResult
+                // Argon2id derivation on the new params. It gives the key
+                // that opened the active verifier, and keeps the Secret Key
+                // it read in secretKeyRead.
+                val verified = verifyAgainstActive(masterPassword, secretKeyRead)
+                val oldVerifierKey = when (verified) {
+                    is AppResult.Error -> return@withLock verified
+                    is AppResult.Success -> verified.data
+                }
+
+                // The vault key that the new password copy seals, from both
+                // stored copies and the key held, all opened read-only and
+                // only now that the password has passed, so that no failure
+                // of theirs reads as a wrong password. A password copy beside
+                // a PBKDF2 verifier is not read: only the key of an Argon2id
+                // verifier seals one.
+                val kdfVersionNow = authPrefs.getInt(SP_KDF_VERSION, KDF_LEGACY_PBKDF2)
+                val passwordCopy = if (kdfVersionNow == KDF_LEGACY_PBKDF2) {
+                    null
+                } else {
+                    vaultKeyCopies.openPasswordCopy(oldVerifierKey)
+                }
+                val chosen = vaultKeyForStrengthChange(passwordCopy, vaultKeyCopies.openQuickCopy())
+                val vault = when (chosen) {
+                    is AppResult.Error -> return@withLock chosen
+                    is AppResult.Success -> chosen.data
+                }
 
                 // Phase 1b: derive the new verifier under newParams and the
                 // CURRENT SK setting (KDF preset migration leaves SK status
-                // unchanged). If SK is currently enabled we unwrap it,
-                // derive with MP||SK, and zero the unwrapped bytes; if not,
-                // we derive with MP alone (pre-SK behaviour preserved).
-                val skEnabledNow = authPrefs.getBoolean(SP_SECRET_KEY_ENABLED, false)
-                val skBytes: ByteArray? = if (skEnabledNow) {
-                    try {
-                        secretKeyKeystoreWrapper.unwrap()
-                    } catch (t: Throwable) {
-                        Log.w(TAG_MIGRATOR, "Failed to unwrap SK for new verifier derivation", t)
-                        return@withLock failure(
-                            t,
-                            "Could not read Secret Key from this device's secure storage.",
-                        )
-                    }
-                } else null
+                // unchanged): with MP||SK when Phase 1a read a Secret Key,
+                // zeroing its bytes right after, else with MP alone (pre-SK
+                // behaviour preserved).
+                val skBytes: ByteArray? = secretKeyRead.bytes
                 val newVerifierSalt = crypto.generateSalt()
                 val newVerifierKey = try {
                     if (skBytes != null) {
@@ -384,6 +433,18 @@ open class KdfMigrator @Inject constructor(
                 val newVerifierBlob = crypto.encryptString("VALID", newVerifierKey)
                 val encodedStaging = encodeVerifier(newVerifierSalt, newVerifierBlob)
                 val digest = sha256(encodedStaging)
+                // The password copy of the vault key, sealed under the new
+                // verifier key. It is handed out only once the new verifier
+                // opens under that key, the copy reopens to the vault key, and
+                // the KDF values that Phase 2 stores give newParams again
+                // (VaultKeyCopies' three proofs); otherwise it throws and
+                // nothing is staged.
+                val stagedPasswordCopy = vaultKeyCopies.sealPasswordCopyOnly(
+                    k = newVerifierKey,
+                    storedVerifier = encodedStaging,
+                    spec = PasswordCopySpec.forParams(presetToKdfVersionInt(newPreset), newParams),
+                    vaultKey = vault.vaultKey,
+                )
 
                 guard.commit(
                     AuthChanges().apply {
@@ -402,6 +463,7 @@ open class KdfMigrator @Inject constructor(
                         putString(SP_KDF_PENDING_VERIFIER, encodedStaging)
                         putString(SP_KDF_PENDING_DIGEST, digest)
                         putLong(SP_KDF_PENDING_STARTED_AT, System.currentTimeMillis())
+                        putString(SP_KDF_PENDING_VK_PW_COPY, stagedPasswordCopy)
                     },
                 ).let { ok ->
                     if (!ok) {
@@ -436,11 +498,34 @@ open class KdfMigrator @Inject constructor(
                         "Could not verify the new encryption settings. Try again.",
                     )
                 }
+                // The staged password copy too: re-read it, confirm it is what
+                // Phase 1 wrote, and open it under the same derived key to the
+                // vault key it was sealed from.
+                val reReadPasswordCopy = authPrefs.getString(SP_KDF_PENDING_VK_PW_COPY, null)
+                    ?: return@withLock rollback(
+                        IllegalStateException("Staged password copy read returned null"),
+                        "Could not verify staged encryption settings. Try again.",
+                    )
+                if (reReadPasswordCopy != stagedPasswordCopy) {
+                    return@withLock rollback(
+                        IllegalStateException("Staged password copy mismatch"),
+                        "Staged encryption settings did not match what was written.",
+                    )
+                }
+                if (!passwordCopyOpensTo(reReadPasswordCopy, newVerifierKey, vault.vaultKey)) {
+                    return@withLock rollback(
+                        IllegalStateException("Staged password copy failed round-trip"),
+                        "Could not verify the new encryption settings. Try again.",
+                    )
+                }
 
                 // Phase 2: atomic swap. ONE edit().commit() does:
                 //  - copy pending verifier into active verifier
                 //  - copy pending version into active version
                 //  - copy pending custom (m,t) into active custom (or clear)
+                //  - copy the staged password copy into the active one, with
+                //    the boot stamp of this save when the vault key did not
+                //    come from the password copy
                 //  - remove all pending keys
                 //
                 // SharedPreferences.commit() is synchronous and uses an
@@ -459,12 +544,15 @@ open class KdfMigrator @Inject constructor(
                             remove(SP_KDF_CUSTOM_M)
                             remove(SP_KDF_CUSTOM_T)
                         }
+                        vaultKeyCopies.putPasswordCopy(this, stagedPasswordCopy)
+                        if (!vault.fromPasswordCopy) putString(SP_VK_PW_SINCE, bootStamp.now())
                         remove(SP_KDF_PENDING_VERSION)
                         remove(SP_KDF_PENDING_CUSTOM_M)
                         remove(SP_KDF_PENDING_CUSTOM_T)
                         remove(SP_KDF_PENDING_VERIFIER)
                         remove(SP_KDF_PENDING_DIGEST)
                         remove(SP_KDF_PENDING_STARTED_AT)
+                        remove(SP_KDF_PENDING_VK_PW_COPY)
                     },
                 )
 
@@ -500,6 +588,7 @@ open class KdfMigrator @Inject constructor(
                 // ViewModel also zeroes its own snapshot defensively, so
                 // this is the second zero-pass.
                 masterPassword.fill(' ')
+                secretKeyRead.bytes?.fill(0)
             }
         }
     }
@@ -930,20 +1019,26 @@ open class KdfMigrator @Inject constructor(
     /**
      * Decrypts the active verifier blob using `masterPassword` under the
      * currently-active KDF params and (when enabled) the currently-active
-     * Secret Key. Returns Success only when the decrypted plaintext equals
-     * the literal "VALID". A key that does not open the verifier, or opens
-     * it to another text, gives [AuthFailure.WrongMasterPassword]: this
-     * comparison is the one step here whose result depends on whether
-     * `masterPassword` is right.
+     * Secret Key. Returns Success, with the key that opened the verifier,
+     * only when the decrypted plaintext equals the literal "VALID". A key
+     * that does not open the verifier, or opens it to another text, gives
+     * [AuthFailure.WrongMasterPassword]: this comparison is the one step
+     * here whose result depends on whether `masterPassword` is right.
      *
      * SK awareness: when [SP_SECRET_KEY_ENABLED] is true, the current SK is
      * unwrapped from the Keystore and mixed into the Argon2id input via
-     * [CryptoManager.deriveKeyFromPasswordWithSecretKeyArgon2id]. The
-     * unwrapped SK bytes are zeroed in a finally block immediately after
-     * the verifier key has been derived. When SK is not enabled, the
-     * derivation path is unchanged from the pre-SK behaviour.
+     * [CryptoManager.deriveKeyFromPasswordWithSecretKeyArgon2id]. Without
+     * [keepSecretKey], the unwrapped SK bytes are zeroed in a finally block
+     * immediately after the verifier key has been derived. With it, they
+     * are put into [keepSecretKey] as soon as they are read, for a caller
+     * that derives with them again, and that caller zeroes them. When SK is
+     * not enabled, the derivation path is unchanged from the pre-SK
+     * behaviour.
      */
-    private fun verifyAgainstActive(masterPassword: CharArray): AppResult<Unit> {
+    private fun verifyAgainstActive(
+        masterPassword: CharArray,
+        keepSecretKey: SecretKeyRead? = null,
+    ): AppResult<SecretKey> {
         val verifierStr = authPrefs.getString(SP_PASSWORD_VERIFIER, null)
             ?: return failure(
                 IllegalStateException("No verifier stored"),
@@ -961,7 +1056,8 @@ open class KdfMigrator @Inject constructor(
         val verIv   = decodeBase64(parts[2])
 
         // Resolve the active SK ONCE, before the verify loop, so we can zero
-        // its bytes in finally regardless of which derivation branch ran.
+        // its bytes in finally regardless of which derivation branch ran,
+        // unless keepSecretKey takes them: its caller zeroes them then.
         // The wrapper returns null when SK is not enabled on this device.
         val skEnabled = authPrefs.getBoolean(SP_SECRET_KEY_ENABLED, false)
         val activeSk: ByteArray? = if (skEnabled) {
@@ -976,6 +1072,7 @@ open class KdfMigrator @Inject constructor(
                 return failure(t, "Could not read Secret Key from this device's secure storage.")
             }
         } else null
+        keepSecretKey?.bytes = activeSk
 
         // We must NOT consume the caller's password here: migrateTo still
         // needs it for the Phase 1b new-verifier derivation. So we pass a
@@ -991,19 +1088,110 @@ open class KdfMigrator @Inject constructor(
             )
         } finally {
             passwordCopy.fill(' ')
-            activeSk?.fill(0)
+            if (keepSecretKey == null) activeSk?.fill(0)
         }
 
         return try {
             val plain = crypto.decryptString(EncryptedData(verCt, verIv), verifierKey)
-            if (plain == "VALID") AppResult.Success(Unit) else wrongMasterPassword()
+            if (plain == "VALID") AppResult.Success(verifierKey) else wrongMasterPassword()
         } catch (_: BadPaddingException) {
             wrongMasterPassword()
         }
     }
 
+    /**
+     * The Secret Key bytes that [verifyAgainstActive] read, kept for a
+     * caller that derives with them again; null while none were read. The
+     * caller zeroes them.
+     */
+    private class SecretKeyRead {
+        var bytes: ByteArray? = null
+    }
+
+    /**
+     * The vault key that a strength change seals under the new verifier key,
+     * and whether it came from the password copy.
+     */
+    private class StrengthChangeVaultKey(val vaultKey: SecretKey, val fromPasswordCopy: Boolean)
+
+    /**
+     * Chooses the vault key for [migrateTo], by the rule of the password
+     * change (AuthRepositoryImpl.vaultKeyForPasswordChange): the password
+     * copy, else the quick copy, else the key held, after the copies that
+     * opened were checked against each other and against the key held.
+     * Either check that finds two different keys gives
+     * [AuthFailure.StoredCopyMismatch]: the change then stops before
+     * anything is staged and replaces nothing. With no copy open and no key
+     * held, it fails with the text of a failed unlock.
+     *
+     * @param passwordCopy the password copy opened with the key of the active
+     *   verifier, or null when the active verifier is a PBKDF2 one.
+     */
+    private fun vaultKeyForStrengthChange(
+        passwordCopy: CopyOpen?,
+        quickCopy: QuickCopyOpen,
+    ): AppResult<StrengthChangeVaultKey> {
+        val fromPassword = (passwordCopy as? CopyOpen.Opened)?.key
+        val fromQuick = quickCopy.opened?.key
+        if (fromPassword != null && fromQuick != null && !vaultKeyCopies.sameKey(fromPassword, fromQuick)) {
+            Log.w(
+                TAG_MIGRATOR,
+                "The password copy and the quick copy opened to different keys: no strength change",
+            )
+            return storedCopyMismatch()
+        }
+        val opened = fromPassword ?: fromQuick
+        if (opened != null) {
+            if (keyHolder.compareWithHeldKey(opened) == HeldKeyComparison.DIFFERENT) {
+                Log.w(
+                    TAG_MIGRATOR,
+                    "A copy of the vault key opened to another key than the key held: no strength change",
+                )
+                return storedCopyMismatch()
+            }
+            return AppResult.Success(StrengthChangeVaultKey(opened, fromPasswordCopy = fromPassword != null))
+        }
+        val held = try {
+            keyHolder.requireKey()
+        } catch (_: VaultLockedException) {
+            null
+        }
+        if (held != null) {
+            Log.w(
+                TAG_MIGRATOR,
+                "No stored copy of the vault key opened: the strength change uses the key held",
+            )
+            return AppResult.Success(StrengthChangeVaultKey(held, fromPasswordCopy = false))
+        }
+        Log.w(
+            TAG_MIGRATOR,
+            "No stored copy of the vault key opened and no key is held: no strength change",
+        )
+        val text = if (quickCopy.referencedPair == QuickPair.V2) {
+            "V2 Keystore key not found - vault may need repair"
+        } else {
+            "Keystore key not found - vault may need repair"
+        }
+        return failure(IllegalStateException(text), text)
+    }
+
+    /** The failure of stored copies, or a copy and the key held, that hold different keys. */
+    private fun storedCopyMismatch(): AppResult.Error {
+        val mismatch = AuthFailure.StoredCopyMismatch()
+        return failure(mismatch, mismatch.message)
+    }
+
+    /**
+     * Whether [encoded], a password copy, opens under [k] to [vaultKey].
+     * Nothing that it reads makes it throw.
+     */
+    private fun passwordCopyOpensTo(encoded: String, k: SecretKey, vaultKey: SecretKey): Boolean {
+        val opened = vaultKeyCopies.openPasswordCopyFrom(encoded, k) as? CopyOpen.Opened ?: return false
+        return vaultKeyCopies.sameKey(opened.key, vaultKey)
+    }
+
     /** The failure of a master password that the active verifier does not accept. */
-    private fun wrongMasterPassword(): AppResult<Unit> {
+    private fun wrongMasterPassword(): AppResult.Error {
         val wrong = AuthFailure.WrongMasterPassword()
         return failure(wrong, wrong.message)
     }
@@ -1130,7 +1318,8 @@ open class KdfMigrator @Inject constructor(
                 .remove(SP_KDF_PENDING_CUSTOM_T)
                 .remove(SP_KDF_PENDING_VERIFIER)
                 .remove(SP_KDF_PENDING_DIGEST)
-                .remove(SP_KDF_PENDING_STARTED_AT),
+                .remove(SP_KDF_PENDING_STARTED_AT)
+                .remove(SP_KDF_PENDING_VK_PW_COPY),
         )
     }
 
@@ -1195,7 +1384,7 @@ open class KdfMigrator @Inject constructor(
         return failure(cause, message)
     }
 
-    private fun failure(cause: Throwable, message: String?): AppResult<Unit> =
+    private fun failure(cause: Throwable, message: String?): AppResult.Error =
         AppResult.Error(cause, message)
 
     // ── Encoding & hashing helpers ────────────────────────────────────────

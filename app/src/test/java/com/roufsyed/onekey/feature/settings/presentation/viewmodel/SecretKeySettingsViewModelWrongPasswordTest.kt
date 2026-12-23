@@ -11,6 +11,7 @@ import com.roufsyed.onekey.core.security.AuthAttemptsStore
 import com.roufsyed.onekey.core.security.AuthChanges
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.AutoLockManager
+import com.roufsyed.onekey.core.security.BootStamp
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
 import com.roufsyed.onekey.core.security.HardwareKeyIsolationProbe
@@ -22,6 +23,7 @@ import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.SecretKeyTransition
+import com.roufsyed.onekey.core.security.VaultKeyCopies
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyDisableUseCase
@@ -115,7 +117,10 @@ class SecretKeySettingsViewModelWrongPasswordTest {
         keyHolder = VaultKeyHolder()
         val skHolder = SecretKeyHolder()
         attempts = AuthAttemptsStore()
-        migrator = AnsweringMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        migrator = AnsweringMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), keyHolder, FakeBootStamp(context),
+        )
         val scope = newScope(Dispatchers.IO)
         // DataStore creates the file on first write, so it must not exist yet.
         val file = File(tempFolder.root, "prefs.preferences_pb")
@@ -245,7 +250,10 @@ class SecretKeySettingsViewModelWrongPasswordTest {
         capacity: DeviceCapacityDetector,
         skWrapper: SecretKeyKeystoreWrapper,
         guard: AuthStoreGuard,
-    ) : KdfMigrator(prefs, crypto, capacity, skWrapper, guard) {
+        copies: VaultKeyCopies,
+        keyHolder: VaultKeyHolder,
+        bootStamp: BootStamp,
+    ) : KdfMigrator(prefs, crypto, capacity, skWrapper, guard, copies, keyHolder, bootStamp) {
         @Volatile var answer: AppResult<Unit>? = null
 
         override suspend fun runSecretKeyTransition(

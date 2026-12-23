@@ -377,7 +377,10 @@ class SecretKeySettingsViewModelFailedSaveTest {
         // DataStore creates the file on first write, so it must not exist yet.
         val file = File(tempFolder.root, "prefs.preferences_pb")
         val dataStore = PreferenceDataStoreFactory.create(scope = appScope, produceFile = { file })
-        val migrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        val migrator = KdfMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+        )
         // Never opened, so an enable or a rotate here leaves the Secret Key holder as it was
         // (holdNewSecretKeyWhileUnlocked). No test here reads the holder after one.
         val keyHolder = VaultKeyHolder()

@@ -6,13 +6,18 @@ import android.content.SharedPreferences
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.security.AuthStoreGuard
+import com.roufsyed.onekey.core.security.BootStamp
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.SecretKeyTransition
+import com.roufsyed.onekey.core.security.VaultKeyCopies
+import com.roufsyed.onekey.core.security.VaultKeyHolder
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.Gate
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -97,7 +102,10 @@ class SecretKeyDisableUseCaseTest {
         wrapper = SecretKeyKeystoreWrapper(authPrefs, guard)
         detector = DeviceCapacityDetector(context)
         holder = SecretKeyHolder()
-        recordingMigrator = RecordingMigrator(authPrefs, crypto, detector, wrapper, guard)
+        recordingMigrator = RecordingMigrator(
+            authPrefs, crypto, detector, wrapper, guard,
+            vaultKeyCopiesOn(authPrefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+        )
         useCase = SecretKeyDisableUseCase(
             migrator = recordingMigrator,
             holder = holder,
@@ -246,7 +254,10 @@ class SecretKeyDisableUseCaseTest {
         detector: DeviceCapacityDetector,
         wrapper: SecretKeyKeystoreWrapper,
         guard: AuthStoreGuard,
-    ) : KdfMigrator(authPrefs, crypto, detector, wrapper, guard) {
+        copies: VaultKeyCopies,
+        keyHolder: VaultKeyHolder,
+        bootStamp: BootStamp,
+    ) : KdfMigrator(authPrefs, crypto, detector, wrapper, guard, copies, keyHolder, bootStamp) {
         @Volatile var responseFactory: () -> AppResult<Unit> = { AppResult.Success(Unit) }
         @Volatile var capturedTransition: SecretKeyTransition? = null
         val afterTheChange = Gate("the migrator double, after its answer")

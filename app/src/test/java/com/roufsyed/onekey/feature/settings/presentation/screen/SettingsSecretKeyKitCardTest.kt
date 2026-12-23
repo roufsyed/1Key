@@ -369,7 +369,10 @@ class SettingsSecretKeyKitCardTest {
         val keyHolder = VaultKeyHolder()
         val skHolder = SecretKeyHolder()
         val scope = newScope(Dispatchers.IO)
-        val migrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        val migrator = KdfMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), keyHolder, FakeBootStamp(context),
+        )
         val repo: AuthRepositoryImpl
 
         init {

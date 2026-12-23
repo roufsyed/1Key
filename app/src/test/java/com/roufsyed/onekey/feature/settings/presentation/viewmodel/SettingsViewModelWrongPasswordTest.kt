@@ -13,14 +13,17 @@ import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.KdfPreset
 import com.roufsyed.onekey.core.security.LockReason
 import com.roufsyed.onekey.core.security.LockReasonStore
+import com.roufsyed.onekey.core.security.PasswordCopySpec
 import com.roufsyed.onekey.core.security.SP_KDF_VERSION
 import com.roufsyed.onekey.core.security.SP_PASSWORD_VERIFIER
+import com.roufsyed.onekey.core.security.SP_VK_PW_COPY
 import com.roufsyed.onekey.testing.FakeSettings
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
 import com.roufsyed.onekey.testing.VaultEntries
 import com.roufsyed.onekey.testing.newSettingsViewModel
 import com.roufsyed.onekey.testing.unused
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -55,6 +58,7 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Which failed checks of the master password [SettingsViewModel] counts (rule R11 of the
@@ -257,7 +261,10 @@ class SettingsViewModelWrongPasswordTest {
 
     private fun wrongPassword() = failed(AuthFailure.WrongMasterPassword())
 
-    /** A vault whose password check [PASSWORD] opens, for the strength change's own check. */
+    /**
+     * A vault whose password check [PASSWORD] opens, for the strength change's own check, with the
+     * password copy of its vault key, which the strength change seals again.
+     */
     private fun seedVault(prefs: SimulatedDiskPrefs) {
         val crypto = TestCrypto()
         val salt = crypto.generateSalt()
@@ -265,10 +272,17 @@ class SettingsViewModelWrongPasswordTest {
         val sealed = crypto.encryptString("VALID", key)
         val verifier = listOf(salt, sealed.ciphertext, sealed.iv)
             .joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
+        val passwordCopy = vaultKeyCopiesOn(prefs, crypto).sealPasswordCopyOnly(
+            k = key,
+            storedVerifier = verifier,
+            spec = PasswordCopySpec.forParams(KDF_V3_STANDARD, KdfPreset.STANDARD.toKdfParams()),
+            vaultKey = SecretKeySpec(ByteArray(32) { 9 }, "AES"),
+        )
         assertTrue(
             prefs.edit()
                 .putString(SP_PASSWORD_VERIFIER, verifier)
                 .putInt(SP_KDF_VERSION, KDF_V3_STANDARD)
+                .putString(SP_VK_PW_COPY, passwordCopy)
                 .commit(),
         )
     }

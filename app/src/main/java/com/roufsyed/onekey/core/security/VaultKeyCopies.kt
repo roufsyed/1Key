@@ -313,10 +313,13 @@ class VaultKeyCopies internal constructor(
     }
 
     /**
-     * Seals a new password copy of [vaultKey] under [k], the key that has just opened the
-     * stored password check [storedVerifier], for a vault whose check stays as it is: a repair
-     * of the password copy alone. The same proofs as [buildPasswordMaterial], with the stored
-     * check and [spec], the stored KDF values.
+     * Seals a new password copy of [vaultKey] under [k], the key of the password check
+     * [storedVerifier], and makes no check of its own: for a vault whose check stays as it is,
+     * a repair of the password copy alone, or for a check that the caller made from [k] and
+     * stores with the copy, as KdfMigrator.migrateTo does. The same proofs as
+     * [buildPasswordMaterial], with that check and [spec], the KDF values stored with it,
+     * except that the [PasswordCopyProof.VERIFIER] proof does not check the salt: the caller
+     * must make sure that [storedVerifier] holds the salt that [k] was derived with.
      *
      * @return the password copy, for [putPasswordCopy].
      * @throws PasswordCopyProofException when a proof failed. Nothing was handed out.

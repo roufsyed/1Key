@@ -13,6 +13,7 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.security.AuthAttemptsStore
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.AutoLockManager
+import com.roufsyed.onekey.core.security.BootStamp
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
 import com.roufsyed.onekey.core.security.HardwareKeyIsolationProbe
@@ -28,6 +29,7 @@ import com.roufsyed.onekey.core.security.SP_SK_OPTED_OUT
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.SecretKeyTransition
+import com.roufsyed.onekey.core.security.VaultKeyCopies
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyDisableUseCase
@@ -496,9 +498,15 @@ class SecretKeySettingsViewModelLockTest {
         private val afterTheChange = Gate("the change, after it returned")
 
         val migrator: KdfMigrator = if (moment == Moment.RETURN) {
-            HoldingMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard, afterTheChange)
+            HoldingMigrator(
+                prefs, crypto, FixedCapacity(context), skWrapper, guard,
+                vaultKeyCopiesOn(prefs, crypto), keyHolder, FakeBootStamp(context), afterTheChange,
+            )
         } else {
-            KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+            KdfMigrator(
+                prefs, crypto, FixedCapacity(context), skWrapper, guard,
+                vaultKeyCopiesOn(prefs, crypto), keyHolder, FakeBootStamp(context),
+            )
         }
 
         val repo: AuthRepositoryImpl
@@ -656,8 +664,11 @@ class SecretKeySettingsViewModelLockTest {
         capacity: DeviceCapacityDetector,
         skWrapper: SecretKeyKeystoreWrapper,
         guard: AuthStoreGuard,
+        copies: VaultKeyCopies,
+        keyHolder: VaultKeyHolder,
+        bootStamp: BootStamp,
         private val afterTheChange: Gate,
-    ) : KdfMigrator(prefs, crypto, capacity, skWrapper, guard) {
+    ) : KdfMigrator(prefs, crypto, capacity, skWrapper, guard, copies, keyHolder, bootStamp) {
 
         override suspend fun runSecretKeyTransition(
             masterPassword: CharArray,

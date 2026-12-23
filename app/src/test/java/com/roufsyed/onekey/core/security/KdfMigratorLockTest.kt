@@ -4,11 +4,13 @@ import android.app.Application
 import android.content.Context
 import android.util.Base64
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.InMemorySkWrapper.KeystoreCall
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +31,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * [KdfMigrator]'s entry points keep each other out with [AuthStoreGuard.mutex], the one
@@ -89,6 +92,7 @@ class KdfMigratorLockTest {
                 SP_KDF_PENDING_VERIFIER,
                 SP_KDF_PENDING_DIGEST,
                 SP_KDF_PENDING_STARTED_AT,
+                SP_KDF_PENDING_VK_PW_COPY,
             ),
         ),
         SECRET_KEY_CHANGE(
@@ -376,16 +380,24 @@ class KdfMigratorLockTest {
     }
 
     /** A migrator on the guard of this process. Two of them share that guard and nothing else. */
-    private fun newMigrator() = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+    private fun newMigrator() = KdfMigrator(
+        prefs, crypto, FixedCapacity(context), skWrapper, guard,
+        vaultKeyCopiesOn(prefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+    )
 
     private fun seedPasswordOnlyVault() {
         val salt = crypto.generateSalt()
         val key = crypto.deriveKeyFromPasswordArgon2id(password.toCharArray(), salt, KdfPreset.STANDARD.toKdfParams())
         val sealed = crypto.encryptString("VALID", key)
+        // The quick copy of the vault key, from which a strength change seals the password copy.
+        val quickCopy = crypto.wrapKey(SecretKeySpec(ByteArray(32) { 9 }, "AES"), crypto.createUpgradedKeystoreKey())
         assertTrue(
             prefs.edit()
                 .putString(SP_PASSWORD_VERIFIER, base64(salt, sealed.ciphertext, sealed.iv))
                 .putInt(SP_KDF_VERSION, KDF_V3_STANDARD)
+                .putString(SP_WRAPPED_KEY_CT_V2, base64(quickCopy.ciphertext))
+                .putString(SP_WRAPPED_KEY_IV_V2, base64(quickCopy.iv))
+                .putBoolean(SP_KEYSTORE_UPGRADED, true)
                 .commit(),
         )
     }
@@ -401,6 +413,7 @@ class KdfMigratorLockTest {
                 .putString(SP_KDF_PENDING_VERIFIER, "staged-verifier")
                 .putString(SP_KDF_PENDING_DIGEST, "staged-digest")
                 .putLong(SP_KDF_PENDING_STARTED_AT, System.currentTimeMillis())
+                .putString(SP_KDF_PENDING_VK_PW_COPY, "staged-password-copy")
                 .putString(SP_SK_PENDING_VERIFIER, "staged-sk-verifier")
                 .putString(SP_SK_PENDING_DIGEST, "staged-sk-digest")
                 .putLong(SP_SK_PENDING_STARTED_AT, System.currentTimeMillis())

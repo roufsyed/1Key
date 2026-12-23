@@ -24,6 +24,7 @@ import com.roufsyed.onekey.core.security.SP_KDF_PENDING_DIGEST
 import com.roufsyed.onekey.core.security.SP_KDF_PENDING_STARTED_AT
 import com.roufsyed.onekey.core.security.SP_KDF_PENDING_VERIFIER
 import com.roufsyed.onekey.core.security.SP_KDF_PENDING_VERSION
+import com.roufsyed.onekey.core.security.SP_KDF_PENDING_VK_PW_COPY
 import com.roufsyed.onekey.core.security.SP_KDF_VERSION
 import com.roufsyed.onekey.core.security.SP_KEYSTORE_UPGRADED
 import com.roufsyed.onekey.core.security.SP_PASSWORD_VERIFIER
@@ -1087,7 +1088,10 @@ class AuthRepositoryImplLockTest {
         skWrapper.onKeystoreWork = { call -> noteWork("Secret Key alias: $call") }
         keyHolder = VaultKeyHolder()
         sync = RecordingSync(authLockHeld = { processGuard.mutex.isLocked })
-        migrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        migrator = KdfMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), keyHolder, bootStamp,
+        )
         appScope = newScope(Dispatchers.IO)
         repo = AuthRepositoryImpl(
             dataStore = dataStore,
@@ -1193,6 +1197,7 @@ class AuthRepositoryImplLockTest {
                 .putString(SP_KDF_PENDING_VERIFIER, "staged-verifier")
                 .putString(SP_KDF_PENDING_DIGEST, "staged-digest")
                 .putLong(SP_KDF_PENDING_STARTED_AT, System.currentTimeMillis())
+                .putString(SP_KDF_PENDING_VK_PW_COPY, "staged-password-copy")
                 .putString(SP_SK_PENDING_VERIFIER, "staged-sk-verifier")
                 .putString(SP_SK_PENDING_DIGEST, "staged-sk-digest")
                 .putLong(SP_SK_PENDING_STARTED_AT, System.currentTimeMillis())

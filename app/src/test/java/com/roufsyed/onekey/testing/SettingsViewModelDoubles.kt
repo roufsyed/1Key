@@ -22,6 +22,7 @@ import com.roufsyed.onekey.core.security.HardwareKeyIsolationProbe
 import com.roufsyed.onekey.core.security.KdfBenchmark
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.LockReasonStore
+import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SettingsHighlightStore
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SettingsViewModel
 import kotlinx.coroutines.CoroutineScope
@@ -130,6 +131,7 @@ internal fun newSettingsViewModel(
         kdfBenchmark = KdfBenchmark(timings),
         kdfMigrator = KdfMigrator(
             authPrefs, crypto, FixedCapacity(context), InMemorySkWrapper(authPrefs, guard), guard,
+            vaultKeyCopiesOn(authPrefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
         ),
         authPrefs = authPrefs,
     )

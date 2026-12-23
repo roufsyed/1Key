@@ -591,7 +591,10 @@ class EmergencyKitSavePromptScreenTest {
         }
         private val keyHolder = VaultKeyHolder()
         val secretKeyHolder = SecretKeyHolder()
-        private val migrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        private val migrator = KdfMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), keyHolder, FakeBootStamp(context),
+        )
         val vault: AuthRepository = AuthRepositoryImpl(
             dataStore = settings,
             authPrefs = prefs,

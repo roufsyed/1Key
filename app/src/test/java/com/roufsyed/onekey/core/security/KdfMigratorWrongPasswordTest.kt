@@ -6,10 +6,12 @@ import android.util.Base64
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.model.isWrongCredential
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +22,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Which failures of [KdfMigrator]'s password check are a wrong master password (rule R11 of the
@@ -153,7 +156,10 @@ class KdfMigratorWrongPasswordTest {
 
     /** Runs this change on a migrator of the current device, with [typed] as the master password. */
     private suspend fun Change.run(typed: String): AppResult<Unit> {
-        val migrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard)
+        val migrator = KdfMigrator(
+            prefs, crypto, FixedCapacity(context), skWrapper, guard,
+            vaultKeyCopiesOn(prefs, crypto), VaultKeyHolder(), FakeBootStamp(context),
+        )
         val typedPassword = typed.toCharArray()
         return when (this) {
             Change.STRENGTH, Change.STRENGTH_WITH_A_SECRET_KEY ->
@@ -168,7 +174,8 @@ class KdfMigratorWrongPasswordTest {
     }
 
     /**
-     * A new device with a vault whose password check [password] opens, at the Standard strength.
+     * A new device with a vault whose password check [password] opens, at the Standard strength,
+     * and a quick copy of its vault key, from which a strength change seals the password copy.
      * With [withASecretKey] the check mixes in [secretKey], which the wrapper double holds.
      * [checkText] is what the check holds: any other than "VALID" makes a check that only other
      * code could have saved.
@@ -188,9 +195,13 @@ class KdfMigratorWrongPasswordTest {
         val sealed = crypto.encryptString(checkText, key)
         val verifier = listOf(salt, sealed.ciphertext, sealed.iv)
             .joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
+        val quickCopy = crypto.wrapKey(SecretKeySpec(ByteArray(32) { 9 }, "AES"), crypto.createUpgradedKeystoreKey())
         val vault = prefs.edit()
             .putString(SP_PASSWORD_VERIFIER, verifier)
             .putInt(SP_KDF_VERSION, KDF_V3_STANDARD)
+            .putString(SP_WRAPPED_KEY_CT_V2, Base64.encodeToString(quickCopy.ciphertext, Base64.NO_WRAP))
+            .putString(SP_WRAPPED_KEY_IV_V2, Base64.encodeToString(quickCopy.iv, Base64.NO_WRAP))
+            .putBoolean(SP_KEYSTORE_UPGRADED, true)
         if (withASecretKey) {
             // The stand-in wrap keeps the Secret Key it was given; unwrap() returns it.
             vault.putBoolean(SP_SECRET_KEY_ENABLED, true)

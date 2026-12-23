@@ -47,6 +47,7 @@ internal object AuthKeys {
         SP_KDF_PENDING_VERIFIER to AuthKeyType.STRING,
         SP_KDF_PENDING_STARTED_AT to AuthKeyType.LONG,
         SP_KDF_PENDING_DIGEST to AuthKeyType.STRING,
+        SP_KDF_PENDING_VK_PW_COPY to AuthKeyType.STRING,
         SP_SK_PENDING_VERIFIER to AuthKeyType.STRING,
         SP_SK_PENDING_DIGEST to AuthKeyType.STRING,
         SP_SK_PENDING_STARTED_AT to AuthKeyType.LONG,

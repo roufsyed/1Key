@@ -355,7 +355,10 @@ class AuthViewModelSecretKeySignUpTest {
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = NoSync,
-            kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard),
+            kdfMigrator = KdfMigrator(
+                prefs, crypto, FixedCapacity(context), skWrapper, guard,
+                vaultKeyCopiesOn(prefs, crypto), keyHolder, FakeBootStamp(context),
+            ),
             secretKeyWrapper = skWrapper,
             secretKeyHolder = skHolder,
             appScope = startUp,

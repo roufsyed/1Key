@@ -1522,8 +1522,10 @@ class OnboardingScreenTest {
         private val scope = newScope(Dispatchers.IO)
         private val keyHolder = VaultKeyHolder()
         private val secretKeyHolder = SecretKeyHolder()
-        private val migrator =
-            KdfMigrator(device.prefs, device.crypto, FixedCapacity(device.context), device.skWrapper, device.guard)
+        private val migrator = KdfMigrator(
+            device.prefs, device.crypto, FixedCapacity(device.context), device.skWrapper, device.guard,
+            vaultKeyCopiesOn(device.prefs, device.crypto), keyHolder, FakeBootStamp(device.context),
+        )
         val vault: AuthRepository = AuthRepositoryImpl(
             dataStore = device.settings,
             authPrefs = device.prefs,
