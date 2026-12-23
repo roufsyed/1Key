@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
@@ -29,6 +30,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -161,21 +163,21 @@ class SecretKeyDisableUseCaseTest {
     }
 
     @Test fun wrong_password_failure_routes_message_to_caller() = runBlocking {
-        recordingMigrator.responseFactory = {
-            AppResult.Error(
-                IllegalStateException("verifier mismatch"),
-                "Incorrect master password. Please try again.",
-            )
-        }
+        // The VM counts a failed attempt by the failure's type (isWrongCredential),
+        // so the use case must hand on the migrator's failure itself.
+        val wrongPassword = AuthFailure.WrongMasterPassword()
+        recordingMigrator.responseFactory = { AppResult.Error(wrongPassword, wrongPassword.message) }
         val password = "wrong".toCharArray()
 
         val result = useCase(password)
         assertTrue(result is AppResult.Error)
         val err = result as AppResult.Error
-        assertTrue(
-            "Wrong-password message must round-trip so the VM can route through the lockout counter",
-            err.message?.contains("Incorrect master password") == true,
+        assertSame(
+            "Wrong-password failure must round-trip so the VM can count it as a failed attempt",
+            wrongPassword,
+            err.exception,
         )
+        assertEquals("Incorrect master password. Please try again.", err.message)
         assertTrue(
             "Master password CharArray must be zeroed on wrong-password",
             password.all { it == ' ' },

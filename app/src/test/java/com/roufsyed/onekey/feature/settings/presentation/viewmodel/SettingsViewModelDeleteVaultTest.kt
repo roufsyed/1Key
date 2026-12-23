@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.KdfPreset
@@ -352,7 +353,7 @@ class SettingsViewModelDeleteVaultTest {
                     open.value = true
                     AppResult.Success(Unit)
                 } else {
-                    AppResult.Error(IllegalStateException(), "Incorrect master password. Please try again.")
+                    AppResult.Error(AuthFailure.WrongMasterPassword(), "Incorrect master password. Please try again.")
                 }
             }
 

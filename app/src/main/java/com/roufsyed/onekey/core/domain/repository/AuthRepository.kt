@@ -102,7 +102,19 @@ interface AuthRepository {
         secretKey: ByteArray,
     ): AppResult<Unit>
 
+    /**
+     * A [password] that the stored password check does not accept fails with
+     * [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongMasterPassword], and no other
+     * failure has that type: callers count failed attempts by it
+     * ([com.roufsyed.onekey.core.domain.model.isWrongCredential]).
+     */
     suspend fun unlockWithPassword(password: CharArray): AppResult<Unit>
+
+    /**
+     * A [pin] that the stored PIN check does not accept fails with
+     * [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongPin], and no other failure has
+     * that type: callers count failed attempts by it.
+     */
     suspend fun unlockWithPin(pin: CharArray): AppResult<Unit>
     suspend fun unlockWithBiometric(): AppResult<Unit>
     /**
@@ -110,6 +122,9 @@ interface AuthRepository {
      * the [com.roufsyed.onekey.core.security.VaultKeyHolder]. For in-vault flows that need to confirm
      * "the user knows the current PIN" (e.g. changing the PIN) without re-emitting Unlocked
      * state to anyone observing AuthRepository.isUnlocked / AuthViewModel.state.
+     *
+     * A wrong PIN fails with [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongPin], as
+     * in [unlockWithPin], and no other failure has that type.
      */
     suspend fun verifyPin(pin: CharArray): AppResult<Unit>
 
@@ -134,6 +149,10 @@ interface AuthRepository {
      *  - [AppResult.Error] on wrong password, missing/corrupted verifier, or
      *    unknown stored KDF version. The [AppResult.Error.message] is a
      *    user-facing string suitable for inline error UI.
+     *
+     * A wrong password fails with
+     * [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongMasterPassword], as in
+     * [unlockWithPassword], and no other failure has that type.
      */
     suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit>
 

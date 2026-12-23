@@ -209,6 +209,10 @@ fun BackupScreen(
                     isVerifyingExportPassword = false
                     exportPasswordError = event.message
                 }
+                is ImportExportEvent.ExportPasswordCheckError -> {
+                    isVerifyingExportPassword = false
+                    exportPasswordError = event.message
+                }
             }
         }
     }

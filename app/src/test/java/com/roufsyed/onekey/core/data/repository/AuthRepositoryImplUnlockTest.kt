@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.core.domain.model.isWrongCredential
 import com.roufsyed.onekey.core.security.AuthChanges
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.KDF_LEGACY_ARGON2ID
@@ -98,6 +99,12 @@ import javax.crypto.spec.SecretKeySpec
  * password-locked key plan). The unlock compares the keys after the password or PIN check: a
  * lock that comes after the comparison stays, while one that comes during the check leaves no
  * key to compare, and the unlock then opens the vault again, as it opens a locked vault.
+ *
+ * A password or PIN that does not open its stored check fails each check of it with
+ * WrongMasterPassword or WrongPin, the only failures that the view models count as failed
+ * attempts (rule R11). So does a stored check that opens to another text than the one 1Key
+ * seals in it. No other failure is one: neither those that come before the comparison,
+ * whether the password or PIN was right or not, nor those after a match.
  *
  * Runs the real repository on [SimulatedDiskPrefs], whose saves can be made to fail.
  * [TestCrypto] stands in for the Keystore keys and Argon2id, [InMemorySkWrapper] for the
@@ -1066,7 +1073,170 @@ class AuthRepositoryImplUnlockTest {
         }
     }
 
+    // -- Only a wrong password or PIN is a wrong credential (R11) ------------------
+
+    @Test fun a_wrong_password_fails_each_password_check_as_a_wrong_master_password() = runBlocking {
+        class Case(val what: String, val lockedVault: suspend () -> Unit)
+        val cases = listOf(
+            Case("password-only vault") { lockedPasswordOnlyVault() },
+            Case("vault with a Secret Key") { lockedVaultWithASecretKey() },
+            Case("vault with the password check of older versions") { lockedPasswordOnlyVault(withAPbkdf2Check = true) },
+        )
+        for (case in cases) {
+            newDevice()
+            case.lockedVault()
+            val checks = listOf(
+                Check("unlock") { repo.unlockWithPassword(wrongPassword.toCharArray()) },
+                Check("password check") { repo.verifyMasterPassword(wrongPassword.toCharArray()) },
+                Check("password change") { repo.changePassword(wrongPassword.toCharArray(), newPassword.toCharArray()) },
+            )
+
+            for (check in checks) {
+                assertWrongCredential(
+                    "${case.what}, ${check.what}",
+                    check.attempt(),
+                    AuthFailure.WrongMasterPassword::class.java,
+                    wrongPasswordText,
+                )
+            }
+            assertFalse("${case.what}: the vault must stay locked", keyHolder.isUnlocked())
+            val right = repo.unlockWithPassword(password.toCharArray())
+            assertTrue("${case.what}: the right password must still open it, got $right", right is AppResult.Success)
+        }
+    }
+
+    @Test fun a_wrong_pin_fails_each_pin_check_as_a_wrong_pin() = runBlocking {
+        for (withAPbkdf2Pin in listOf(false, true)) {
+            val what = if (withAPbkdf2Pin) "PIN check of older versions" else "PIN check"
+            newDevice()
+            lockedVaultWithAPin(withAPbkdf2Pin = withAPbkdf2Pin)
+            val checks = listOf(
+                Check("unlock") { repo.unlockWithPin(wrongPin.toCharArray()) },
+                Check("check") { repo.verifyPin(wrongPin.toCharArray()) },
+            )
+
+            for (check in checks) {
+                assertWrongCredential("$what, ${check.what}", check.attempt(), AuthFailure.WrongPin::class.java, wrongPinText)
+            }
+            assertFalse("$what: the vault must stay locked", keyHolder.isUnlocked())
+            val right = repo.unlockWithPin(pin.toCharArray())
+            assertTrue("$what: the right PIN must still open it, got $right", right is AppResult.Success)
+        }
+    }
+
+    @Test fun a_failure_after_the_right_password_or_pin_matched_is_not_a_wrong_credential() = runBlocking {
+        lockedVaultWithAPin()
+        crypto.loseAlias(KEYSTORE_ALIAS_V2)
+        val lostKeyText = "V2 Keystore key not found - vault may need repair"
+        val unlocks = listOf(
+            Check("password unlock") { repo.unlockWithPassword(password.toCharArray()) },
+            Check("PIN unlock") { repo.unlockWithPin(pin.toCharArray()) },
+        )
+        for (unlock in unlocks) {
+            assertNotAWrongCredential("${unlock.what}, the stored vault key is lost", unlock.attempt(), lostKeyText)
+            assertFalse("${unlock.what}: the vault must stay locked", keyHolder.isUnlocked())
+        }
+
+        // The vault is open with another key than the one its stored copy opens to (R10).
+        newDevice()
+        val held = openWithAnotherKey(lockedVaultWithAPin())
+        for (unlock in unlocks) {
+            assertNotAWrongCredential("${unlock.what}, the vault is open with another key", unlock.attempt(), storedCopyMismatchText)
+            assertSame("${unlock.what}: the vault must stay open with the key it holds", held, keyHolder.requireKey())
+        }
+    }
+
+    @Test fun a_failure_before_the_comparison_is_not_a_wrong_credential_even_for_a_wrong_guess() = runBlocking {
+        class Case(val what: String, val text: String, val check: Check, val damage: () -> Unit)
+        val unlockWithPassword = Check("password unlock") { repo.unlockWithPassword(wrongPassword.toCharArray()) }
+        val checkPassword = Check("password check") { repo.verifyMasterPassword(wrongPassword.toCharArray()) }
+        val unlockWithPin = Check("PIN unlock") { repo.unlockWithPin(wrongPin.toCharArray()) }
+        val checkPin = Check("PIN check") { repo.verifyPin(wrongPin.toCharArray()) }
+        val noPasswordCheck = { assertTrue(prefs.edit().remove(SP_PASSWORD_VERIFIER).commit()) }
+        val noPinCheck = { assertTrue(prefs.edit().remove(SP_PIN_HASH).commit()) }
+        val unreadableSecretKey = { skWrapper.onUnwrap = { throw IllegalStateException("Keystore unavailable") } }
+        val readOnly = AuthFailure.AuthStateReadOnly().message!!
+        val cases = listOf(
+            Case("no password check is stored", "No verifier stored", unlockWithPassword, noPasswordCheck),
+            Case("no password check is stored", "No verifier stored", checkPassword, noPasswordCheck),
+            Case("the Secret Key cannot be read", "Keystore unavailable", unlockWithPassword, unreadableSecretKey),
+            Case("the Secret Key cannot be read", "Keystore unavailable", checkPassword, unreadableSecretKey),
+            Case("no PIN check is stored", "PIN hash missing", unlockWithPin, noPinCheck),
+            Case("no PIN check is stored", "PIN hash missing", checkPin, noPinCheck),
+        ) + listOf(unlockWithPassword, checkPassword, unlockWithPin, checkPin).map {
+            Case("the auth store failed closed", readOnly, it) { failClosed() }
+        }
+        for (case in cases) {
+            val what = "${case.check.what}, ${case.what}"
+            newDevice()
+            lockedVaultWithAPin()
+            case.damage()
+
+            assertNotAWrongCredential(what, case.check.attempt(), case.text)
+            assertFalse("$what: the vault must stay locked", keyHolder.isUnlocked())
+        }
+    }
+
+    @Test fun a_stored_check_that_the_right_password_or_pin_opens_to_another_text_fails_as_a_wrong_one() = runBlocking {
+        lockedPasswordOnlyVault()
+        usePbkdf2PasswordCheck(text = "NOT_VALID")
+        val passwordChecks = listOf(
+            Check("unlock") { repo.unlockWithPassword(password.toCharArray()) },
+            Check("password check") { repo.verifyMasterPassword(password.toCharArray()) },
+            Check("password change") { repo.changePassword(password.toCharArray(), newPassword.toCharArray()) },
+        )
+        for (check in passwordChecks) {
+            assertWrongCredential(
+                "the right password, ${check.what}",
+                check.attempt(),
+                AuthFailure.WrongMasterPassword::class.java,
+                wrongPasswordText,
+            )
+        }
+        assertFalse("The right password must not open the vault", keyHolder.isUnlocked())
+
+        newDevice()
+        lockedVaultWithAPin()
+        usePbkdf2PinCheck(text = "NOT_PIN_VALID")
+        val pinChecks = listOf(
+            Check("unlock") { repo.unlockWithPin(pin.toCharArray()) },
+            Check("check") { repo.verifyPin(pin.toCharArray()) },
+        )
+        for (check in pinChecks) {
+            assertWrongCredential("the right PIN, ${check.what}", check.attempt(), AuthFailure.WrongPin::class.java, wrongPinText)
+        }
+        assertFalse("The right PIN must not open the vault", keyHolder.isUnlocked())
+    }
+
     // -- Helpers -----------------------------------------------------------------
+
+    /** A password or PIN check of the repository, and what it is called in a test message. */
+    private class Check(val what: String, val attempt: suspend () -> AppResult<Unit>)
+
+    /** The check failed as a wrong password or PIN: with a failure of [type], and [text]. */
+    private fun assertWrongCredential(what: String, result: AppResult<Unit>, type: Class<out AuthFailure>, text: String) {
+        assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+        val failure = (result as AppResult.Error).exception
+        assertTrue("$what: expected ${type.simpleName}, got $failure", type.isInstance(failure))
+        assertTrue("$what: it must be a wrong credential", failure.isWrongCredential())
+        assertEquals("$what: the text", text, result.message)
+    }
+
+    /** The check failed with [text], and not as a wrong password or PIN. */
+    private fun assertNotAWrongCredential(what: String, result: AppResult<Unit>, text: String) {
+        assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+        val failure = (result as AppResult.Error).exception
+        assertFalse("$what: it must not be a wrong credential, got $failure", failure.isWrongCredential())
+        assertEquals("$what: the text", text, result.message)
+    }
+
+    /** Fails one save and its undo, as a full disk could; [guard] then fails closed and refuses every check. */
+    private fun failClosed() {
+        prefs.failNextCommit()
+        prefs.throwOnNextCommit(IllegalStateException("simulated write error"))
+        assertFalse(guard.commit(AuthChanges().putLong(SP_SK_LAST_KIT_DOWNLOAD_AT, 1L)))
+        assertTrue(guard.failedClosed)
+    }
 
     /**
      * Signs up a vault with a Secret Key through the repository, locks it and returns its
@@ -1143,22 +1313,28 @@ class AuthRepositoryImplUnlockTest {
         assertTrue(prefs.edit().putString(SP_PASSWORD_VERIFIER, verifier(salt, checkKey)).commit())
     }
 
-    /** Swaps the password check for the PBKDF2 one that older versions saved. */
-    private fun usePbkdf2PasswordCheck() {
+    /**
+     * Swaps the password check for the PBKDF2 one that older versions saved. [text] is what
+     * it holds: any other than "VALID" makes a check that only other code could have saved.
+     */
+    private fun usePbkdf2PasswordCheck(text: String = "VALID") {
         val salt = crypto.generateSalt()
         val key = crypto.deriveKeyFromPassword(password.toCharArray(), salt)
         assertTrue(
             prefs.edit()
-                .putString(SP_PASSWORD_VERIFIER, verifier(salt, key))
+                .putString(SP_PASSWORD_VERIFIER, verifier(salt, key, text))
                 .putInt(SP_KDF_VERSION, KDF_LEGACY_PBKDF2)
                 .commit(),
         )
     }
 
-    /** Swaps the PIN check for the PBKDF2 one that older versions saved. */
-    private fun usePbkdf2PinCheck() {
+    /**
+     * Swaps the PIN check for the PBKDF2 one that older versions saved. [text] is what it
+     * holds: any other than "PIN_VALID" makes a check that only other code could have saved.
+     */
+    private fun usePbkdf2PinCheck(text: String = "PIN_VALID") {
         val salt = crypto.generateSalt()
-        val sealed = crypto.encryptString("PIN_VALID", crypto.deriveKeyFromPassword(pin.toCharArray(), salt))
+        val sealed = crypto.encryptString(text, crypto.deriveKeyFromPassword(pin.toCharArray(), salt))
         val pinHash = listOf(sealed.ciphertext, sealed.iv)
             .joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
         assertTrue(
@@ -1170,8 +1346,8 @@ class AuthRepositoryImplUnlockTest {
         )
     }
 
-    private fun verifier(salt: ByteArray, key: SecretKey): String {
-        val sealed = crypto.encryptString("VALID", key)
+    private fun verifier(salt: ByteArray, key: SecretKey, text: String = "VALID"): String {
+        val sealed = crypto.encryptString(text, key)
         return listOf(salt, sealed.ciphertext, sealed.iv)
             .joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
     }

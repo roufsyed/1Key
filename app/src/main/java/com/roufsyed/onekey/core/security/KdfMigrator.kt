@@ -931,7 +931,10 @@ open class KdfMigrator @Inject constructor(
      * Decrypts the active verifier blob using `masterPassword` under the
      * currently-active KDF params and (when enabled) the currently-active
      * Secret Key. Returns Success only when the decrypted plaintext equals
-     * the literal "VALID".
+     * the literal "VALID". A key that does not open the verifier, or opens
+     * it to another text, gives [AuthFailure.WrongMasterPassword]: this
+     * comparison is the one step here whose result depends on whether
+     * `masterPassword` is right.
      *
      * SK awareness: when [SP_SECRET_KEY_ENABLED] is true, the current SK is
      * unwrapped from the Keystore and mixed into the Argon2id input via
@@ -993,17 +996,16 @@ open class KdfMigrator @Inject constructor(
 
         return try {
             val plain = crypto.decryptString(EncryptedData(verCt, verIv), verifierKey)
-            if (plain == "VALID") {
-                AppResult.Success(Unit)
-            } else {
-                failure(
-                    IllegalStateException("Verifier mismatch"),
-                    "Incorrect master password. Please try again.",
-                )
-            }
-        } catch (e: BadPaddingException) {
-            failure(e, "Incorrect master password. Please try again.")
+            if (plain == "VALID") AppResult.Success(Unit) else wrongMasterPassword()
+        } catch (_: BadPaddingException) {
+            wrongMasterPassword()
         }
+    }
+
+    /** The failure of a master password that the active verifier does not accept. */
+    private fun wrongMasterPassword(): AppResult<Unit> {
+        val wrong = AuthFailure.WrongMasterPassword()
+        return failure(wrong, wrong.message)
     }
 
     /**

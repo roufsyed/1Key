@@ -8,6 +8,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
@@ -68,6 +69,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Regression test for the export-password loss bug introduced on 2026-05-09 in
@@ -106,6 +108,11 @@ import java.io.ByteArrayOutputStream
  * The tests after them pin the message after an encrypted export, through
  * the same round-trip: it names the Secret Key and where to find it exactly
  * when the backup it saved needs the Secret Key to restore.
+ *
+ * The tests under "Only a wrong password counts" pin which failed checks of
+ * the master password count toward the lock: only a wrong password. Any other
+ * failure shows its own text and counts nothing, and a right password resets
+ * the count, as before.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -241,7 +248,7 @@ class ImportExportViewModelExportPasswordTest {
 
     @Test
     fun wrong_password_path_does_not_leave_a_pending_export_password() = runBlocking {
-        auth.unlockResult = AppResult.Error(IllegalStateException("Incorrect master password"))
+        auth.unlockResult = AppResult.Error(AuthFailure.WrongMasterPassword())
         val vm = buildVm()
         val seenEvents = mutableListOf<ImportExportEvent>()
         val eventJob = appScope.launch { vm.events.collect { seenEvents.add(it) } }
@@ -260,6 +267,97 @@ class ImportExportViewModelExportPasswordTest {
             readPendingExportPassword(vm),
         )
         eventJob.cancel()
+    }
+
+    // ── Only a wrong password counts (rule R11 of the password-locked key plan) ──
+
+    @Test
+    fun wrong_passwords_count_and_the_third_locks_the_export_as_before() = runBlocking {
+        auth.unlockResult = failedWith(AuthFailure.WrongMasterPassword())
+        val vm = buildVm()
+        val seen = collectEvents(vm)
+
+        repeat(3) { verifyForExportAndAwait(vm, seen) }
+
+        assertEquals(
+            listOf(
+                ImportExportEvent.ExportPasswordFailed(2),
+                ImportExportEvent.ExportPasswordFailed(1),
+                ImportExportEvent.ExportVaultLocked,
+            ),
+            seen.toList(),
+        )
+    }
+
+    @Test
+    fun other_failures_of_the_export_check_show_their_text_and_count_nothing() = runBlocking {
+        // A failure of a type of its own, one of no such type with a text, and one without a text.
+        val failures = listOf(
+            failedWith(AuthFailure.StoredCopyMismatch()) to AuthFailure.StoredCopyMismatch().message!!,
+            failedWith(IllegalStateException("Keystore unavailable")) to "Keystore unavailable",
+            AppResult.Error(IllegalStateException()) to "Export failed",
+        )
+        val vm = buildVm()
+        val seen = collectEvents(vm)
+
+        for ((answer, _) in failures + failures) {
+            auth.unlockResult = answer
+            verifyForExportAndAwait(vm, seen)
+        }
+        auth.unlockResult = failedWith(AuthFailure.WrongMasterPassword())
+        verifyForExportAndAwait(vm, seen)
+
+        assertEquals(
+            (failures + failures).map { ImportExportEvent.ExportPasswordCheckError(it.second) } +
+                ImportExportEvent.ExportPasswordFailed(2),
+            seen.toList(),
+        )
+        assertEquals("No failed check may leave a password for the export", null, readPendingExportPassword(vm))
+    }
+
+    @Test
+    fun a_right_password_resets_the_count_of_wrong_ones() = runBlocking {
+        val vm = buildVm()
+        val seen = collectEvents(vm)
+
+        auth.unlockResult = failedWith(AuthFailure.WrongMasterPassword())
+        verifyForExportAndAwait(vm, seen)
+        auth.unlockResult = AppResult.Success(Unit)
+        verifyForExportAndAwait(vm, seen)
+        auth.unlockResult = failedWith(AuthFailure.WrongMasterPassword())
+        verifyForExportAndAwait(vm, seen)
+
+        assertEquals(
+            listOf(
+                ImportExportEvent.ExportPasswordFailed(2),
+                ImportExportEvent.ExportPasswordVerified,
+                ImportExportEvent.ExportPasswordFailed(2),
+            ),
+            seen.toList(),
+        )
+    }
+
+    @Test
+    fun the_check_before_a_plain_export_says_wrong_password_only_for_a_wrong_password() = runBlocking {
+        // This check counts nothing, as before. A failure without a text of its own shows
+        // "Wrong password" only when it is a wrong password.
+        val cases = listOf(
+            failedWith(AuthFailure.WrongMasterPassword()) to "Incorrect master password. Please try again.",
+            AppResult.Error(AuthFailure.WrongMasterPassword()) to "Wrong password",
+            failedWith(AuthFailure.StoredCopyMismatch()) to AuthFailure.StoredCopyMismatch().message!!,
+            AppResult.Error(IllegalStateException()) to "Export failed",
+        )
+        val vm = buildVm()
+        val seen = collectEvents(vm)
+
+        for ((answer, _) in cases) {
+            auth.unlockResult = answer
+            val expected = seen.size + 1
+            vm.verifyPasswordForPlainExport("CorrectHorseBatteryStaple1!".toCharArray())
+            waitFor { seen.size >= expected }
+        }
+
+        assertEquals(cases.map { ImportExportEvent.PlainExportDenied(it.second) }, seen.toList())
     }
 
     // ── Encrypted export while Secret Key is not loaded ──────────────────────
@@ -369,6 +467,23 @@ class ImportExportViewModelExportPasswordTest {
             val state = vm.uiState.value
             state is ImportExportUiState.Success || state is ImportExportUiState.Error
         }
+    }
+
+    /** A failure as the repository gives it: with the failure's own message as its text. */
+    private fun failedWith(failure: Throwable) = AppResult.Error(failure, failure.message)
+
+    /** Collects every event of [vm] from now on, in order. */
+    private fun collectEvents(vm: ImportExportViewModel): List<ImportExportEvent> {
+        val seen = CopyOnWriteArrayList<ImportExportEvent>()
+        appScope.launch { vm.events.collect { seen += it } }
+        return seen
+    }
+
+    /** Runs the check before an encrypted export with a strong password, and waits for its one event. */
+    private suspend fun verifyForExportAndAwait(vm: ImportExportViewModel, seen: List<ImportExportEvent>) {
+        val expected = seen.size + 1
+        vm.verifyPasswordForExport("CorrectHorseBatteryStaple1!".toCharArray())
+        waitFor { seen.size >= expected }
     }
 
     private fun readPendingExportPassword(vm: ImportExportViewModel): CharArray? {

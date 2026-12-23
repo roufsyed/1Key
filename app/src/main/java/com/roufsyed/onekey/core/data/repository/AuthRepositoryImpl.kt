@@ -1135,8 +1135,10 @@ class AuthRepositoryImpl @Inject constructor(
 
     /**
      * Derives the key of [verifier] from [password] and, when not null, [secretKey], and
-     * opens [verifier] with it. Throws "Incorrect master password" when that key does not
-     * open it. Zeroes neither array: their owners do.
+     * opens [verifier] with it. Throws [AuthFailure.WrongMasterPassword] when that key does
+     * not open it, or opens it to another text than "VALID": this comparison is the one step
+     * here whose result depends on whether [password] is right. Zeroes neither array: their
+     * owners do.
      */
     private fun checkMasterPassword(
         password: CharArray,
@@ -1147,10 +1149,10 @@ class AuthRepositoryImpl @Inject constructor(
         val verifierKey = deriveVerifierKey(password, verifier.salt, kdfVersion, secretKey)
         val plainVerifier = try {
             crypto.decryptString(verifier.sealed, verifierKey)
-        } catch (e: BadPaddingException) {
-            throw IllegalStateException("Incorrect master password. Please try again.", e)
+        } catch (_: BadPaddingException) {
+            throw AuthFailure.WrongMasterPassword()
         }
-        check(plainVerifier == "VALID") { "Incorrect master password. Please try again." }
+        if (plainVerifier != "VALID") throw AuthFailure.WrongMasterPassword()
     }
 
     /**
@@ -1207,6 +1209,13 @@ class AuthRepositoryImpl @Inject constructor(
         else -> error("Unknown KDF version: $kdfVersion")
     }
 
+    /**
+     * Checks [pin] against the stored PIN check. Throws [AuthFailure.WrongPin] when the key
+     * derived from [pin] does not open the check, or opens it to another text than
+     * "PIN_VALID": this comparison is the one step here whose result depends on whether
+     * [pin] is right. Zeroes [pin] once that key is derived. A throw before that, such as
+     * for a stored check that cannot be read, leaves [pin] to the caller.
+     */
     private fun verifyPinInternal(pin: CharArray) {
         val saltB64  = authPrefs.getString(SP_PIN_SALT, null)  ?: error("PIN not set up")
         val hashStr  = authPrefs.getString(SP_PIN_HASH, null)  ?: error("PIN hash missing")
@@ -1226,10 +1235,10 @@ class AuthRepositoryImpl @Inject constructor(
 
         val result = try {
             crypto.decryptString(EncryptedData(ct, iv), pinKey)
-        } catch (e: BadPaddingException) {
-            throw IllegalStateException("Incorrect PIN. Please try again.", e)
+        } catch (_: BadPaddingException) {
+            throw AuthFailure.WrongPin()
         }
-        check(result == "PIN_VALID") { "Incorrect PIN. Please try again." }
+        if (result != "PIN_VALID") throw AuthFailure.WrongPin()
     }
 
     // ── Silent KDF migrations ─────────────────────────────────────────────────

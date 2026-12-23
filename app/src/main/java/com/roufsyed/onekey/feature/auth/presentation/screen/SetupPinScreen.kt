@@ -71,6 +71,8 @@ fun SetupPinScreen(
     var forgotPinPasswordVisible by rememberSaveable { mutableStateOf(false) }
     var forgotPinPasswordError by rememberSaveable { mutableStateOf(false) }
     var forgotPinAttemptsRemaining by rememberSaveable { mutableIntStateOf(3) }
+    // Why the last check of the master password failed, when it was not a wrong password.
+    var forgotPinCheckError by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(state) {
         if (state is AuthUiState.SetupComplete) {
@@ -102,6 +104,10 @@ fun SetupPinScreen(
                     else
                         "Wrong PIN - ${event.remaining} attempts remaining."
                 }
+                is AuthEvent.CurrentPinCheckError -> {
+                    currentPinInput = ""
+                    currentPinError = event.message
+                }
                 AuthEvent.CurrentPinExhausted -> {
                     currentPinInput = ""
                     currentPinExhausted = true
@@ -113,6 +119,7 @@ fun SetupPinScreen(
                     forgotPinPasswordVisible = false
                     forgotPinPasswordError = false
                     forgotPinAttemptsRemaining = 3
+                    forgotPinCheckError = null
                     bypassedCurrentPin = true
                     currentPinInput = ""
                     currentPinError = null
@@ -122,6 +129,11 @@ fun SetupPinScreen(
                 is AuthEvent.PinChangeMasterPasswordFailed -> {
                     forgotPinPasswordError = true
                     forgotPinAttemptsRemaining = event.remaining
+                    forgotPinCheckError = null
+                }
+                is AuthEvent.PinChangeMasterPasswordCheckError -> {
+                    forgotPinPasswordError = false
+                    forgotPinCheckError = event.message
                 }
                 AuthEvent.PinChangeVaultLocked -> {
                     showForgotPinDialog = false
@@ -129,6 +141,7 @@ fun SetupPinScreen(
                     forgotPinPasswordVisible = false
                     forgotPinPasswordError = false
                     forgotPinAttemptsRemaining = 3
+                    forgotPinCheckError = null
                     // The "Vault Locked" explanation is handled on LockScreen via
                     // LockReasonStore - the auto-lock observer routes us there.
                 }
@@ -317,6 +330,7 @@ fun SetupPinScreen(
             forgotPinPasswordVisible = false
             forgotPinPasswordError = false
             forgotPinAttemptsRemaining = 3
+            forgotPinCheckError = null
         }
         LockAwareDialog(
             onDismissRequest = dismissDialog,
@@ -336,9 +350,12 @@ fun SetupPinScreen(
                     )
                     SecurePasswordTextField(
                         state = forgotPinPasswordState,
-                        onValueChanged = { if (forgotPinPasswordError) forgotPinPasswordError = false },
+                        onValueChanged = {
+                            if (forgotPinPasswordError) forgotPinPasswordError = false
+                            if (forgotPinCheckError != null) forgotPinCheckError = null
+                        },
                         label = { Text("Master password") },
-                        isError = forgotPinPasswordError,
+                        isError = forgotPinPasswordError || forgotPinCheckError != null,
                         supportingText = if (forgotPinPasswordError) {
                             {
                                 val remaining = forgotPinAttemptsRemaining
@@ -347,7 +364,7 @@ fun SetupPinScreen(
                                     else "Incorrect password - $remaining attempts remaining."
                                 )
                             }
-                        } else null,
+                        } else forgotPinCheckError?.let { message -> { Text(message) } },
                         visualTransformation = if (forgotPinPasswordVisible) VisualTransformation.None
                                                else PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),

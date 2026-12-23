@@ -3,8 +3,15 @@ package com.roufsyed.onekey.core.domain.model
 /**
  * Auth failures that reach the user. Each carries the text the user sees as its
  * message, so [runCatchingResult] turns it into an [AppResult.Error] with that text.
+ * Only [WrongMasterPassword] and [WrongPin] count as failed attempts ([isWrongCredential]).
  */
 sealed class AuthFailure(message: String) : IllegalStateException(message) {
+
+    /** The stored password check does not accept the master password. */
+    class WrongMasterPassword : AuthFailure("Incorrect master password. Please try again.")
+
+    /** The stored PIN check does not accept the PIN. */
+    class WrongPin : AuthFailure("Incorrect PIN. Please try again.")
 
     /** A save to the auth store did not reach storage, and it was undone. */
     class AuthStorageWrite : AuthFailure(
@@ -51,3 +58,12 @@ sealed class AuthFailure(message: String) : IllegalStateException(message) {
         }
     }
 }
+
+/**
+ * Whether this is a wrong master password or a wrong PIN. Of the failures of a password or PIN
+ * check, only these two count as a failed attempt, lock the vault after too many, or tell the
+ * user that what they typed is wrong. Every other one comes before the comparison, so it says
+ * nothing about the guess, or after a match, so it says no more than a success would.
+ */
+fun Throwable.isWrongCredential(): Boolean =
+    this is AuthFailure.WrongMasterPassword || this is AuthFailure.WrongPin

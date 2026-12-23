@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
+import com.roufsyed.onekey.core.domain.model.isWrongCredential
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.domain.usecase.ExportFormat
@@ -46,6 +47,12 @@ sealed class ImportExportEvent {
     data class ExportPasswordFailed(val attemptsRemaining: Int) : ImportExportEvent()
     data object ExportVaultLocked : ImportExportEvent()
     data class ExportPasswordTooWeak(val message: String) : ImportExportEvent()
+
+    /**
+     * The check of the master password failed for another reason than a wrong password,
+     * which [message] gives. Not counted.
+     */
+    data class ExportPasswordCheckError(val message: String) : ImportExportEvent()
 }
 
 @Immutable
@@ -573,6 +580,12 @@ class ImportExportViewModel @Inject constructor(
                         _events.emit(ImportExportEvent.ExportPasswordVerified)
                     }
                     is AppResult.Error -> {
+                        // Only a wrong password counts. Any other failure came before the
+                        // password was compared, or after it matched, and counts nothing.
+                        if (!outcome.exception.isWrongCredential()) {
+                            _events.emit(ImportExportEvent.ExportPasswordCheckError(outcome.message ?: "Export failed"))
+                            return@launch
+                        }
                         exportVerifyAttempts++
                         val remaining = 3 - exportVerifyAttempts
                         if (remaining <= 0) {
@@ -636,7 +649,9 @@ class ImportExportViewModel @Inject constructor(
                 when (result) {
                     is AppResult.Success -> _events.emit(ImportExportEvent.PlainExportAllowed)
                     is AppResult.Error -> _events.emit(
-                        ImportExportEvent.PlainExportDenied(result.message ?: "Wrong password")
+                        ImportExportEvent.PlainExportDenied(
+                            result.message ?: if (result.exception.isWrongCredential()) "Wrong password" else "Export failed"
+                        )
                     )
                 }
             } finally {

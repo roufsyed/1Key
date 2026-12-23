@@ -1,0 +1,237 @@
+package com.roufsyed.onekey.feature.settings.presentation.screen
+
+import android.app.Application
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.AnnotatedString
+import androidx.core.view.children
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
+import com.roufsyed.onekey.core.domain.repository.AuthRepository
+import com.roufsyed.onekey.core.security.AuthStoreGuard
+import com.roufsyed.onekey.core.security.KdfPreset
+import com.roufsyed.onekey.testing.ComposedActivity
+import com.roufsyed.onekey.testing.ComposedActivity.Companion.FRAME_MILLIS
+import com.roufsyed.onekey.testing.FakeSettings
+import com.roufsyed.onekey.testing.SimulatedDiskPrefs
+import com.roufsyed.onekey.testing.VaultEntries
+import com.roufsyed.onekey.testing.newSettingsViewModel
+import com.roufsyed.onekey.testing.unused
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * What the master password dialog of Settings > Security > Biometric Unlock does when the check
+ * of the password fails for another reason than a wrong password (rule R11 of the password-locked
+ * key plan): it shows the failure's text, never a wrong-password text, and takes input again. The
+ * dialog refuses to close while it checks. Before, every check ended with a right password, a
+ * wrong one or a lock, and each of those stops the spinner; a check that ends otherwise would
+ * leave the dialog with its spinner and nothing to tap.
+ *
+ * The screen and its view model are the real ones; the repository is a double that answers each
+ * check at once. The tests drive the screen through its semantics, as TalkBack does. Robolectric
+ * reports a strong biometric, so the screen offers Biometric Unlock.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class SettingsSecurityBiometricCheckTest {
+
+    @get:Rule val tempFolder = TemporaryFolder()
+
+    private val main = StandardTestDispatcher()
+    private val scopes = mutableListOf<CoroutineScope>()
+    private lateinit var activity: ComposedActivity
+
+    @Before fun setUp() {
+        Dispatchers.setMain(main)
+    }
+
+    @After fun tearDown() {
+        if (::activity.isInitialized) activity.close()
+        scopes.forEach { it.cancel() }
+        Dispatchers.resetMain()
+    }
+
+    @Test fun a_check_that_fails_for_another_reason_shows_its_text_and_the_dialog_takes_input_again() {
+        val failure = AuthFailure.AuthStateReadOnly()
+        val failureText = checkNotNull(failure.message)
+        val vault = AnsweringVault(AppResult.Error(failure, failureText))
+        show(vault)
+
+        click(biometricSwitch())
+        assertTrue("The dialog must be open", CONFIRM_TITLE in texts())
+        type(PASSWORD)
+        click(button(ENABLE_BIOMETRIC))
+
+        assertEquals("One check", 1, vault.checks.get())
+        assertTrue("The failure's text must show, with ${texts()}", failureText in texts())
+        assertFalse(
+            "No wrong-password text, with ${texts()}",
+            texts().any { it.startsWith("Incorrect password") },
+        )
+        assertTrue("The dialog must stay for another try", CONFIRM_TITLE in texts())
+        assertTrue("The button's text must be back, with ${texts()}", ENABLE_BIOMETRIC in texts())
+        assertEnabled(CANCEL)
+
+        type(PASSWORD)
+        assertEnabled(ENABLE_BIOMETRIC)
+        click(button(CANCEL))
+        assertFalse("Cancel must close the dialog", CONFIRM_TITLE in texts())
+    }
+
+    // -- Harness ----------------------------------------------------------------------
+
+    /** Shows Settings > Security with a real view model on [vault]. */
+    private fun show(vault: AuthRepository) {
+        val authPrefs = SimulatedDiskPrefs()
+        val timings = PreferenceDataStoreFactory.create(scope = newScope(Dispatchers.IO)) {
+            File(tempFolder.root, "timings.preferences_pb")
+        }
+        val settings = newSettingsViewModel(
+            auth = vault,
+            entries = VaultEntries(),
+            authPrefs = authPrefs,
+            guard = AuthStoreGuard(authPrefs),
+            scope = newScope(main),
+            timings = timings,
+            settings = BiometricUnlockOff(),
+        )
+        activity = ComposedActivity(main) {
+            SettingsSecurityScreen(
+                onBack = {},
+                onSetupPin = {},
+                onChangePassword = {},
+                onEncryptionStrength = {},
+                onSecretKey = {},
+                settingsVm = settings,
+            )
+        }
+        pass(1_000)
+        assertTrue("Settings must offer Biometric Unlock, with ${texts()}", BIOMETRIC_UNLOCK in texts())
+    }
+
+    /** Answers each check of the master password with [answer], and counts the checks. The vault is open. */
+    private class AnsweringVault(private val answer: AppResult<Unit>) : AuthRepository by unused() {
+        val checks = AtomicInteger()
+
+        override fun isPinSetup(): Flow<Boolean> = flowOf(false)
+        override fun observeActiveKdfPreset(): Flow<KdfPreset> = flowOf(KdfPreset.STANDARD)
+        override fun observeActiveKdfCustomParams(): Flow<Pair<Int, Int>?> = flowOf(null)
+        override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
+        override fun observeSecretKeyOptedOut(): Flow<Boolean> = flowOf(false)
+        override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> {
+            checks.incrementAndGet()
+            return answer
+        }
+    }
+
+    /** The settings of [FakeSettings], with Biometric Unlock off. */
+    private class BiometricUnlockOff : AppPreferencesRepository by FakeSettings() {
+        override fun isBiometricEnabled(): Flow<Boolean> = flowOf(false)
+    }
+
+    /** The switch of Biometric Unlock, which is off: the first switch of the screen. */
+    private fun biometricSwitch(): SemanticsNode {
+        val switch = activity.semantics().firstOrNull { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
+            ?: throw AssertionError("No switch on screen, with ${texts()}")
+        assertEquals("Biometric Unlock must be off", ToggleableState.Off, switch.config[SemanticsProperties.ToggleableState])
+        return switch
+    }
+
+    /** The last element with [text] that takes a tap: the one in the dialog, when the dialog is open. */
+    private fun button(text: String): SemanticsNode =
+        activity.semantics().lastOrNull { SemanticsActions.OnClick in it.config && text in it.texts() }
+            ?: throw AssertionError("No $text on screen, with ${texts()}")
+
+    private fun assertEnabled(text: String) {
+        assertFalse("$text must be enabled", SemanticsProperties.Disabled in button(text).config)
+    }
+
+    private fun click(node: SemanticsNode) {
+        assertFalse("${node.texts()} must be enabled", SemanticsProperties.Disabled in node.config)
+        node.config[SemanticsActions.OnClick].action!!()
+        pass(1_000)
+    }
+
+    /** Types [text] into the master password field of the dialog. */
+    private fun type(text: String) {
+        val field = activity.semantics().lastOrNull { node ->
+            SemanticsActions.SetText in node.config && node.texts().any { it.startsWith(MASTER_PASSWORD) }
+        } ?: throw AssertionError("No field $MASTER_PASSWORD on screen, with ${texts()}")
+        field.config[SemanticsActions.SetText].action!!(AnnotatedString(text))
+        pass(1_000)
+    }
+
+    /** Lets [millis] pass. */
+    private fun pass(millis: Long) = repeat((millis / FRAME_MILLIS).toInt()) {
+        activity.pass(FRAME_MILLIS)
+        // The window of a new dialog comes up on the main looper.
+        shadowOf(Looper.getMainLooper()).idle()
+        layOut()
+    }
+
+    /** Measures and places what changed in the activity's window and in every open dialog. */
+    private fun layOut() {
+        val windows = listOf(activity.activity.window.decorView) +
+            ShadowDialog.getShownDialogs().filter { it.isShowing }.map { it.window!!.decorView }
+        windows.flatMap { rootsIn(it) }.forEach { it.measureAndLayoutForTest() }
+    }
+
+    private fun rootsIn(view: View): List<ViewRootForTest> = when (view) {
+        is ViewRootForTest -> listOf(view)
+        is ViewGroup -> view.children.toList().flatMap { rootsIn(it) }
+        else -> emptyList()
+    }
+
+    private fun texts(): List<String> = activity.semantics().flatMap { it.texts() }
+
+    private fun SemanticsNode.texts(): List<String> =
+        config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+
+    private fun newScope(dispatcher: CoroutineDispatcher): CoroutineScope =
+        CoroutineScope(SupervisorJob() + dispatcher).also { scopes += it }
+
+    private companion object {
+        const val PASSWORD = "correct horse battery"
+        const val BIOMETRIC_UNLOCK = "Biometric Unlock"
+        const val CONFIRM_TITLE = "Confirm Master Password"
+        const val MASTER_PASSWORD = "Master password"
+        const val ENABLE_BIOMETRIC = "Enable Biometric"
+        const val CANCEL = "Cancel"
+    }
+}

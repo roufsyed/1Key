@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
@@ -30,6 +31,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -214,27 +216,28 @@ class SecretKeyEnableUseCaseTest {
     }
 
     @Test fun wrong_password_failure_returns_error_with_user_facing_message() = runBlocking {
-        // Migrator forwards verifier wrong-password failures with this
-        // exact message; the VM matches on the string to route through
-        // the lockout counter. The use case itself does NOT inspect the
-        // message - the VM owns that policy. We pin that the message
-        // round-trips unchanged.
-        recordingMigrator.responseFactory = {
-            AppResult.Error(
-                IllegalStateException("verifier mismatch"),
-                "Incorrect master password. Please try again.",
-            )
-        }
+        // The migrator gives a wrong password as AuthFailure.WrongMasterPassword,
+        // with its text as the message. The VM counts a failed attempt by that
+        // type (isWrongCredential) and shows the message. The use case itself
+        // does NOT inspect the failure - the VM owns that policy. We pin that
+        // the failure and its message round-trip unchanged.
+        val wrongPassword = AuthFailure.WrongMasterPassword()
+        recordingMigrator.responseFactory = { AppResult.Error(wrongPassword, wrongPassword.message) }
 
         val password = "wrong-password".toCharArray()
         val result = useCase(password)
 
         assertTrue(result is AppResult.Error)
+        assertSame(
+            "Wrong-password failure must round-trip unchanged so the VM " +
+                "can count it as a failed attempt",
+            wrongPassword,
+            (result as AppResult.Error).exception,
+        )
         assertEquals(
-            "Wrong-password message must round-trip unchanged so the VM " +
-                "can detect and route through the lockout counter",
+            "Wrong-password message must round-trip unchanged",
             "Incorrect master password. Please try again.",
-            (result as AppResult.Error).message,
+            result.message,
         )
         assertFalse(
             "Holder must NOT have an SK installed on wrong-password",

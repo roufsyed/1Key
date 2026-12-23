@@ -70,7 +70,7 @@ fun SettingsSecurityScreen(
     var biometricPasswordError by remember { mutableStateOf(false) }
     var biometricAttemptsRemaining by remember { mutableIntStateOf(3) }
     // True from the moment the user taps "Enable Biometric" until the
-    // ViewModel emits BiometricEnabled, BiometricConfirmFailed, or
+    // ViewModel emits BiometricEnabled, BiometricConfirmFailed, Error, or
     // VaultLocked. Drives the in-button spinner and disables dismiss so
     // the user cannot exit the dialog mid-verify (which would leak a
     // pending biometric-enable through to the next composition).
@@ -103,7 +103,12 @@ fun SettingsSecurityScreen(
                     removePinPasswordError = true
                     removePinAttemptsRemaining = event.attemptsRemaining
                 }
-                is SettingsEvent.Error -> snackbarHostState.showSnackbar(event.message)
+                is SettingsEvent.Error -> {
+                    // A check of the master password that failed for another reason than a
+                    // wrong password ends here too, so the dialog must take input again.
+                    isVerifyingBiometric = false
+                    snackbarHostState.showSnackbar(event.message)
+                }
                 SettingsEvent.BiometricEnabled -> {
                     showBiometricConfirmDialog = false
                     biometricPasswordVisible = false

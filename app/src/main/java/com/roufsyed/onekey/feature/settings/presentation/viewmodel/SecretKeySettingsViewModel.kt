@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.core.domain.model.isWrongCredential
 import com.roufsyed.onekey.core.security.AutoLockManager
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthAttemptsStore
@@ -648,15 +649,15 @@ class SecretKeySettingsViewModel @Inject constructor(
     }
 
     /**
-     * Common error path for enable / disable / rotate. Looks at the error
-     * message to decide whether the failure was a wrong-password attempt
-     * (the migrator's [com.roufsyed.onekey.core.security.KdfMigrator.runSecretKeyTransition]
-     * surfaces wrong-password as "Incorrect master password. Please try
-     * again.") and routes the user through the lockout policy.
+     * Common error path for enable / disable / rotate. Only a wrong master
+     * password ([isWrongCredential], which the migrator's
+     * [com.roufsyed.onekey.core.security.KdfMigrator.runSecretKeyTransition]
+     * gives as [AuthFailure.WrongMasterPassword]) goes through the lockout
+     * policy.
      *
-     * Any other error message is treated as a generic transition failure
-     * and emitted via [SecretKeySettingsEvent.Error] so the screen can
-     * snackbar it without consuming the lockout budget.
+     * Any other error is treated as a generic transition failure and
+     * emitted via [SecretKeySettingsEvent.Error] with its own message, so
+     * the screen can snackbar it without consuming the lockout budget.
      *
      * A failure that comes back after a lock closed the screen and cancelled
      * this view model's scope is left unhandled: nothing is counted and
@@ -664,10 +665,8 @@ class SecretKeySettingsViewModel @Inject constructor(
      */
     private suspend fun handleTransitionError(error: AppResult.Error) {
         currentCoroutineContext().ensureActive()
-        val message = error.message.orEmpty()
-        val isWrongPassword = message.contains("Incorrect master password", ignoreCase = true)
-        if (!isWrongPassword) {
-            _event.emit(SecretKeySettingsEvent.Error(message.ifBlank { "Could not update Secret Key." }))
+        if (!error.exception.isWrongCredential()) {
+            _event.emit(SecretKeySettingsEvent.Error(error.message.orEmpty().ifBlank { "Could not update Secret Key." }))
             return
         }
         val attempts = authAttemptsStore.incrementSecretKey()

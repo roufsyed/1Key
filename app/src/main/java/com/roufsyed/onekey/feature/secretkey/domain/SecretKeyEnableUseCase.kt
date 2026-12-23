@@ -50,8 +50,9 @@ import javax.inject.Inject
  * # Wrong-password handling
  *
  * The migrator surfaces a wrong-password attempt as [AppResult.Error] with
- * a user-facing message. The ViewModel inspects the message string to drive
- * its attempts-counter logic (see [com.roufsyed.onekey.core.security.AuthAttemptsStore]);
+ * [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongMasterPassword].
+ * The ViewModel checks for it to drive its attempts-counter logic (see
+ * [com.roufsyed.onekey.core.security.AuthAttemptsStore]);
  * this use case does NOT participate in the lockout counter - that is the
  * VM's responsibility, since the counter is shared across enable / disable /
  * rotate flows and the use case only sees one transition at a time.

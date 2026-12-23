@@ -6,6 +6,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.isWrongCredential
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.domain.repository.BiometricUnlockGate
@@ -116,6 +117,9 @@ sealed class AuthEvent {
     data object CurrentPinVerified : AuthEvent()
     /** Settings → Change PIN: wrong current PIN, [remaining] attempts left this session. */
     data class CurrentPinFailed(val remaining: Int) : AuthEvent()
+    /** Settings → Change PIN: the check of the current PIN failed for another reason than a
+     * wrong PIN, which [message] gives. Not counted. */
+    data class CurrentPinCheckError(val message: String) : AuthEvent()
     /** Settings → Change PIN: 3 wrong current PINs. Soft cap - vault stays unlocked, but
      * the PIN field disables and the user is pointed at the Forgot-PIN escape hatch. */
     data object CurrentPinExhausted : AuthEvent()
@@ -124,6 +128,9 @@ sealed class AuthEvent {
     data object MasterPasswordVerifiedForPinChange : AuthEvent()
     /** Settings → Change PIN → Forgot PIN: wrong master password. */
     data class PinChangeMasterPasswordFailed(val remaining: Int) : AuthEvent()
+    /** Settings → Change PIN → Forgot PIN: the check of the master password failed for another
+     * reason than a wrong password, which [message] gives. Not counted, and the vault stays open. */
+    data class PinChangeMasterPasswordCheckError(val message: String) : AuthEvent()
     /** Settings → Change PIN → Forgot PIN: 3 wrong master passwords (across all sensitive
      * verify flows in this session). Vault is locked, user is bounced to LockScreen. */
     data object PinChangeVaultLocked : AuthEvent()
@@ -565,12 +572,16 @@ class AuthViewModel @Inject constructor(
                     lockReasonStore.clear()
                 }
                 is AppResult.Error -> {
-                    passwordAttemptTracker.recordFailure()
+                    // Only a wrong password counts. Any other failure came before the password
+                    // was compared, or after it matched, and shows its own message below.
+                    if (result.exception.isWrongCredential()) passwordAttemptTracker.recordFailure()
                 }
             }
             when (result) {
                 is AppResult.Success -> showUnlockedWhileOpen()
-                is AppResult.Error -> _state.value = AuthUiState.Error(result.message ?: "Invalid password")
+                is AppResult.Error -> _state.value = AuthUiState.Error(
+                    result.message ?: if (result.exception.isWrongCredential()) "Invalid password" else "Unknown error"
+                )
             }
         }
     }
@@ -602,6 +613,12 @@ class AuthViewModel @Inject constructor(
                     showUnlockedWhileOpen()
                 }
                 is AppResult.Error -> {
+                    if (!result.exception.isWrongCredential()) {
+                        // Not a wrong PIN: it came before the PIN was compared, or after it
+                        // matched. It counts nothing and keeps the PIN pad up.
+                        _state.value = AuthUiState.Error(result.message ?: "Unknown error")
+                        return@launch
+                    }
                     val cumulative = pinAttemptTracker.recordFailure()
                     if (cumulative >= MAX_PIN_ATTEMPTS) {
                         // Persistent across process death (via PinAttemptTracker) AND
@@ -767,7 +784,8 @@ class AuthViewModel @Inject constructor(
      * Settings → Change PIN, step 0: confirms the user knows the current PIN before
      * we let them change it. Pure verification - no vault key touched. Local-counter
      * lockout (3 attempts) that disables the PIN field for this session but keeps the
-     * vault unlocked, since the user is already authenticated to the vault.
+     * vault unlocked, since the user is already authenticated to the vault. Only a wrong
+     * PIN counts; any other failure is sent with its own message ([AuthEvent.CurrentPinCheckError]).
      */
     fun verifyCurrentPin(pin: CharArray) {
         viewModelScope.launch {
@@ -780,6 +798,10 @@ class AuthViewModel @Inject constructor(
                     _events.emit(AuthEvent.CurrentPinVerified)
                 }
                 is AppResult.Error -> {
+                    if (!result.exception.isWrongCredential()) {
+                        _events.emit(AuthEvent.CurrentPinCheckError(result.message ?: "Unknown error"))
+                        return@launch
+                    }
                     currentPinAttemptsRemaining--
                     if (currentPinAttemptsRemaining <= 0) {
                         currentPinAttemptsRemaining = MAX_CURRENT_PIN_ATTEMPTS
@@ -796,7 +818,9 @@ class AuthViewModel @Inject constructor(
      * Settings → Change PIN → Forgot PIN: verify the master password to bypass the
      * current-PIN check. Mirrors removePinWithVerification's lockout shape - uses the
      * shared AuthAttemptsStore so navigating Security ↔ top-level Settings can't reset
-     * the count, three wrong attempts persist a lock reason and lock the vault.
+     * the count, three wrong attempts persist a lock reason and lock the vault. Only a
+     * wrong password counts; any other failure is sent with its own message
+     * ([AuthEvent.PinChangeMasterPasswordCheckError]).
      */
     fun verifyMasterPasswordForPinChange(password: CharArray) {
         viewModelScope.launch {
@@ -805,9 +829,9 @@ class AuthViewModel @Inject constructor(
                 val result = withContext(Dispatchers.Default) {
                     authRepository.unlockWithPassword(password)
                 }
-                // unlockWithPassword sets the vault key on success - but we're already
-                // inside an unlocked vault, so it's a no-op replacement. We don't want
-                // _state to cascade to Unlocked here, so flip back to Idle explicitly.
+                // Settings runs this with the vault open, and an unlock of an open vault
+                // keeps the key it holds. This is a check, not an unlock, so the state goes
+                // back to Idle rather than on to Unlocked.
                 _state.value = AuthUiState.Idle
                 when (result) {
                     is AppResult.Success -> {
@@ -815,6 +839,10 @@ class AuthViewModel @Inject constructor(
                         _events.emit(AuthEvent.MasterPasswordVerifiedForPinChange)
                     }
                     is AppResult.Error -> {
+                        if (!result.exception.isWrongCredential()) {
+                            _events.emit(AuthEvent.PinChangeMasterPasswordCheckError(result.message ?: "Unknown error"))
+                            return@launch
+                        }
                         val attempts = authAttemptsStore.incrementBiometricEnable()
                         if (attempts >= MAX_BIOMETRIC_ATTEMPTS) {
                             authAttemptsStore.resetBiometricEnable()

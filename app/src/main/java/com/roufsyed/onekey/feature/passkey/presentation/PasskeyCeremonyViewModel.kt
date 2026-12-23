@@ -12,6 +12,7 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialType
 import com.roufsyed.onekey.core.domain.model.Passkey
+import com.roufsyed.onekey.core.domain.model.isWrongCredential
 import com.roufsyed.onekey.core.domain.passkey.CallerKind
 import com.roufsyed.onekey.core.domain.passkey.CallerPolicy
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
@@ -265,6 +266,12 @@ class PasskeyCeremonyViewModel @Inject constructor(
                     proceed()
                 }
                 is AppResult.Error -> {
+                    if (!result.exception.isWrongCredential()) {
+                        // Not a wrong PIN or password: it came before the comparison, or
+                        // after a match. It counts nothing, and the check stays up.
+                        _step.value = Step.Verify(target, error = result.message ?: "Unknown error", busy = false)
+                        return@launch
+                    }
                     verifyFailures++
                     if (verifyFailures >= MAX_VERIFY_FAILURES) {
                         authRepository.lock()

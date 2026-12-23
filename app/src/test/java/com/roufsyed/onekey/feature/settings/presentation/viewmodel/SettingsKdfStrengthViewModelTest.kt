@@ -8,6 +8,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.preferencesOf
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.model.BackgroundLockTimeout
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.ConditionalSaveResult
@@ -231,7 +232,7 @@ class SettingsKdfStrengthViewModelTest {
         // The reauth gate fails -> the VM emits KdfPresetConfirmFailed and
         // zeros the password in the finally block. Pin that path.
         val vm = buildVm()
-        auth.verifyResult = AppResult.Error(IllegalStateException("nope"), "Incorrect")
+        auth.verifyResult = AppResult.Error(AuthFailure.WrongMasterPassword(), "Incorrect")
         val password = "secretmasterpassword".toCharArray()
 
         vm.selectPreset(KdfPreset.HARDENED, password)
@@ -245,7 +246,7 @@ class SettingsKdfStrengthViewModelTest {
 
     @Test fun applyCustom_zeros_the_password_in_finally_after_reauth_failure() = runTest(testDispatcher) {
         val vm = buildVm()
-        auth.verifyResult = AppResult.Error(IllegalStateException("nope"), "Incorrect")
+        auth.verifyResult = AppResult.Error(AuthFailure.WrongMasterPassword(), "Incorrect")
         val password = "secretmasterpassword".toCharArray()
 
         vm.applyCustom(

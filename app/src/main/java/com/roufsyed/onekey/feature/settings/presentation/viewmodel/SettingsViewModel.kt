@@ -10,6 +10,7 @@ import com.roufsyed.onekey.core.domain.model.MasterPasswordInterval
 import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import com.roufsyed.onekey.core.domain.model.Tag
 import com.roufsyed.onekey.core.domain.model.ThemeMode
+import com.roufsyed.onekey.core.domain.model.isWrongCredential
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.domain.repository.TagRepository
@@ -296,13 +297,19 @@ class SettingsViewModel @Inject constructor(
     fun enableBiometricWithVerification(password: CharArray) {
         viewModelScope.launch {
             try {
-                when (authRepository.unlockWithPassword(password)) {
+                when (val checked = authRepository.unlockWithPassword(password)) {
                     is AppResult.Success -> {
                         authAttemptsStore.resetBiometricEnable()
                         appPrefs.setBiometricEnabled(true)
                         _event.emit(SettingsEvent.BiometricEnabled)
                     }
                     is AppResult.Error -> {
+                        // Only a wrong password counts. Any other failure is shown with its
+                        // own message, and the dialog stays for another try.
+                        if (!checked.exception.isWrongCredential()) {
+                            _event.emit(SettingsEvent.Error(checked.message ?: "Unknown error"))
+                            return@launch
+                        }
                         // Singleton-scoped so navigating Security ↔ top-level Settings can't
                         // reset the count and bypass the lockout.
                         val attempts = authAttemptsStore.incrementBiometricEnable()
@@ -401,7 +408,7 @@ class SettingsViewModel @Inject constructor(
     fun removePinWithVerification(password: CharArray) {
         viewModelScope.launch {
             try {
-                when (authRepository.unlockWithPassword(password)) {
+                when (val checked = authRepository.unlockWithPassword(password)) {
                     is AppResult.Success -> {
                         authAttemptsStore.resetBiometricEnable()
                         when (val result = authRepository.resetPin()) {
@@ -412,6 +419,11 @@ class SettingsViewModel @Inject constructor(
                         }
                     }
                     is AppResult.Error -> {
+                        // Only a wrong password counts, as in enableBiometricWithVerification.
+                        if (!checked.exception.isWrongCredential()) {
+                            _event.emit(SettingsEvent.Error(checked.message ?: "Failed to remove PIN"))
+                            return@launch
+                        }
                         val attempts = authAttemptsStore.incrementBiometricEnable()
                         if (attempts >= MAX_BIOMETRIC_ATTEMPTS) {
                             authAttemptsStore.resetBiometricEnable()
@@ -455,7 +467,7 @@ class SettingsViewModel @Inject constructor(
             try {
                 _isVerifyingDeleteVault.value = true
                 withContext(NonCancellable) {
-                    when (authRepository.unlockWithPassword(password)) {
+                    when (val checked = authRepository.unlockWithPassword(password)) {
                         is AppResult.Success -> {
                             deleteVaultAttempts = 0
                             when (val result = resetVaultUseCase()) {
@@ -466,6 +478,11 @@ class SettingsViewModel @Inject constructor(
                             }
                         }
                         is AppResult.Error -> {
+                            // Only a wrong password counts, as in enableBiometricWithVerification.
+                            if (!checked.exception.isWrongCredential()) {
+                                _event.emit(SettingsEvent.Error(checked.message ?: "Failed to delete vault"))
+                                return@withContext
+                            }
                             deleteVaultAttempts++
                             if (deleteVaultAttempts >= MAX_BIOMETRIC_ATTEMPTS) {
                                 deleteVaultAttempts = 0
@@ -579,7 +596,7 @@ class SettingsViewModel @Inject constructor(
                 // Argon2id derivation lets us short-circuit wrong-password
                 // attempts cleanly through the attempt counter / lockout path
                 // without burning an Argon2id derivation under the new params.
-                when (authRepository.verifyMasterPassword(verifyCopy)) {
+                when (val checked = authRepository.verifyMasterPassword(verifyCopy)) {
                     is AppResult.Success -> {
                         authAttemptsStore.resetBiometricEnable()
                         when (val res = kdfMigrator.migrateTo(params, preset, password)) {
@@ -601,6 +618,13 @@ class SettingsViewModel @Inject constructor(
                         }
                     }
                     is AppResult.Error -> {
+                        // Only a wrong password counts, as in enableBiometricWithVerification.
+                        if (!checked.exception.isWrongCredential()) {
+                            _event.emit(
+                                SettingsEvent.Error(checked.message ?: "Could not change encryption strength")
+                            )
+                            return@launch
+                        }
                         val attempts = authAttemptsStore.incrementBiometricEnable()
                         if (attempts >= MAX_BIOMETRIC_ATTEMPTS) {
                             authAttemptsStore.resetBiometricEnable()

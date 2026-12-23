@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.Preferences
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
 import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState.Idle
@@ -165,7 +166,7 @@ class AuthViewModelUnlockStateTest {
     @Test fun a_lock_leaves_the_error_alone_that_comes_with_it() = withViewModel { vm ->
         vm.unlockWithPassword(password())
         assertNext(Loading, Unlocked)
-        vault.answer = { AppResult.Error(IllegalArgumentException(), "Wrong PIN") }
+        vault.answer = { AppResult.Error(AuthFailure.WrongPin(), "Wrong PIN") }
         repeat(2) {
             vm.unlockWithPin(pin())
             assertNext(Loading)
@@ -205,7 +206,7 @@ class AuthViewModelUnlockStateTest {
         vault.open.value = false
 
         assertStays()
-        answer.complete(AppResult.Error(IllegalArgumentException(), "Wrong PIN"))
+        answer.complete(AppResult.Error(AuthFailure.WrongPin(), "Wrong PIN"))
         assertError("Wrong PIN")
     }
 
