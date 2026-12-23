@@ -1,0 +1,974 @@
+package com.roufsyed.onekey.core.data.repository
+
+import android.app.Application
+import android.content.Context
+import android.os.Build
+import android.util.Base64
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import com.roufsyed.onekey.core.domain.model.AppResult
+import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.core.domain.model.isWrongCredential
+import com.roufsyed.onekey.core.security.AuthStoreGuard
+import com.roufsyed.onekey.core.security.BrokenReason
+import com.roufsyed.onekey.core.security.CopyOpen
+import com.roufsyed.onekey.core.security.EncryptedData
+import com.roufsyed.onekey.core.security.KDF_LEGACY_ARGON2ID
+import com.roufsyed.onekey.core.security.KDF_LEGACY_PBKDF2
+import com.roufsyed.onekey.core.security.KDF_V3_CUSTOM
+import com.roufsyed.onekey.core.security.KDF_V3_HARDENED
+import com.roufsyed.onekey.core.security.KDF_V3_MAXIMUM
+import com.roufsyed.onekey.core.security.KDF_V3_STANDARD
+import com.roufsyed.onekey.core.security.KDF_V3_STANDARD_PLUS
+import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V1
+import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V2
+import com.roufsyed.onekey.core.security.KdfMigrator
+import com.roufsyed.onekey.core.security.KdfParams
+import com.roufsyed.onekey.core.security.PasswordCopyProof
+import com.roufsyed.onekey.core.security.PasswordCopyProofException
+import com.roufsyed.onekey.core.security.PasswordCopySpec
+import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_M
+import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_T
+import com.roufsyed.onekey.core.security.SP_KDF_VERSION
+import com.roufsyed.onekey.core.security.SP_KEYSTORE_UPGRADED
+import com.roufsyed.onekey.core.security.SP_PASSWORD_VERIFIER
+import com.roufsyed.onekey.core.security.SP_SECRET_KEY_ENABLED
+import com.roufsyed.onekey.core.security.SP_SECRET_KEY_WRAPPED
+import com.roufsyed.onekey.core.security.SP_SETUP_COMPLETE
+import com.roufsyed.onekey.core.security.SP_SK_ACTIVE_ALIAS_VERSION
+import com.roufsyed.onekey.core.security.SP_VK_PW_COPY
+import com.roufsyed.onekey.core.security.SP_VK_PW_SINCE
+import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT
+import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT_V2
+import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_IV
+import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_IV_V2
+import com.roufsyed.onekey.core.security.SecretKeyHolder
+import com.roufsyed.onekey.core.security.VaultKeyCopies
+import com.roufsyed.onekey.core.security.VaultKeyHolder
+import com.roufsyed.onekey.core.security.VaultVersionTracker
+import com.roufsyed.onekey.core.security.kdfParamsForStoredVersion
+import com.roufsyed.onekey.testing.FakeBootStamp
+import com.roufsyed.onekey.testing.FixedCapacity
+import com.roufsyed.onekey.testing.InMemorySkWrapper
+import com.roufsyed.onekey.testing.KeepingSync
+import com.roufsyed.onekey.testing.SimulatedDiskPrefs
+import com.roufsyed.onekey.testing.TestCrypto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
+import java.io.File
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * The master password change with the two stored copies of the vault key: the password copy
+ * (vk_pw_copy), which K from the master password, and from the Secret Key when the vault has
+ * one, opens, and the quick copy, which a Keystore key opens. The change checks the old password
+ * first, with its one read of the Secret Key, then takes the vault key from the password copy,
+ * else the quick copy, else the key held, and stops with nothing saved when any two of these
+ * disagree or none is there. Then one guarded save stores the new password check and a new
+ * password copy, both from one derivation of K from the new password, with the kdf_version, and
+ * with the boot stamp of that save (vk_pw_since) when the vault key did not come from the
+ * password copy. The vault version moves only after that save. After a change, the new password
+ * opens the vault through the password copy alone.
+ *
+ * Runs the real repository and the real [VaultKeyCopies] on [SimulatedDiskPrefs], which keeps
+ * memory and disk apart and counts the saves, with [FlowsCrypto], a [TestCrypto] whose K depends
+ * on the Argon2id parameters, for the Keystore keys and Argon2id, [InMemorySkWrapper] for the
+ * Secret Key wrap, [FakeBootStamp] for the boot stamps and [KeepingSync] for the sync. Each vault
+ * is stored the way the version of 1Key that made it left it, and 1Key is then started on it. A
+ * restart of the phone is a higher boot count and a clock that starts again, and it starts 1Key
+ * anew.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class AuthRepositoryPasswordCopyFlowsTest {
+
+    @get:Rule val tempFolder = TemporaryFolder()
+
+    private lateinit var context: Context
+    private val scopes = mutableListOf<CoroutineScope>()
+    private var devices = 0
+
+    // One device; newDevice() replaces them all.
+    private lateinit var prefs: SimulatedDiskPrefs
+    private lateinit var crypto: FlowsCrypto
+    private lateinit var dataStore: DataStore<Preferences>
+    private lateinit var bootStamp: FakeBootStamp
+
+    /** The Secret Key that the Keystore of the device keeps wrapped, across restarts; null when none. */
+    private var keystoreSecretKey: ByteArray? = null
+
+    // One process on that device; startProcess() replaces them all.
+    private lateinit var guard: AuthStoreGuard
+    private lateinit var skWrapper: InMemorySkWrapper
+    private lateinit var copies: VaultKeyCopies
+    private lateinit var keyHolder: VaultKeyHolder
+    private lateinit var skHolder: SecretKeyHolder
+    private lateinit var sync: KeepingSync
+    private lateinit var repo: AuthRepositoryImpl
+
+    private val password = "correct horse battery"
+    private val newPassword = "staple battery horse"
+    private val wrongPassword = "correct horse battery staple"
+    private val secretKey = ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it * 7 + 3).toByte() }
+
+    /** Which pairs of the quick copy a stored vault has. */
+    private enum class Quick(val label: String) {
+        NONE("no quick copy"),
+        V1("the quick copy on the legacy Keystore key"),
+        V2("the quick copy on the upgraded Keystore key"),
+    }
+
+    /**
+     * A vault as a version of 1Key left it in the auth store.
+     *
+     * @property kdfVersion the stored kdf_version. [KDF_LEGACY_PBKDF2] is the PBKDF2 check of the
+     *   oldest versions, which never comes with a Secret Key or a password copy;
+     *   [KDF_V3_CUSTOM] comes with the custom values of [CUSTOM_PARAMS].
+     * @property withPasswordCopy whether the vault has a password copy, with the boot stamp of
+     *   the moment it is stored. Vaults made before the password copy have none.
+     */
+    private data class Vault(
+        val kdfVersion: Int = KDF_LEGACY_ARGON2ID,
+        val withSecretKey: Boolean = false,
+        val quick: Quick = Quick.V2,
+        val withPasswordCopy: Boolean = true,
+    ) {
+        val label: String
+            get() = "kdf_version $kdfVersion, " +
+                (if (withSecretKey) "with a Secret Key, " else "without a Secret Key, ") +
+                "${quick.label}, " +
+                (if (withPasswordCopy) "with a password copy" else "without a password copy")
+    }
+
+    @Before fun setUp() {
+        context = RuntimeEnvironment.getApplication()
+        runBlocking { newDevice() }
+    }
+
+    @After fun tearDown() {
+        scopes.forEach { it.cancel() }
+    }
+
+    // -- The change locks the password copy with the new password -----------------------
+
+    @Test fun changePassword_relocksInSameCommit() = runBlocking {
+        // A locked vault with both copies, from an earlier boot.
+        val vaultKey = storeVault(Vault())
+        nextBoot()
+        val oldK = kOf(password)
+        val stamp = prefs.onDisk()[SP_VK_PW_SINCE]
+        val before = seen()
+        val version = vaultVersion()
+
+        assertSuccess("the change", changePassword())
+
+        assertEquals("One save", before.saves + 1, prefs.commitCount)
+        assertEquals(
+            "The new check and the new password copy, both in that save",
+            setOf(SP_PASSWORD_VERIFIER, SP_VK_PW_COPY),
+            changedKeys(before.disk, prefs.onDisk()),
+        )
+        assertEquals(
+            "The vault key came from the password copy, so its boot stamp stays",
+            stamp,
+            prefs.onDisk()[SP_VK_PW_SINCE],
+        )
+        assertEquals(
+            "The quick copy stays as it was",
+            before.disk.filterKeys { it in QUICK_COPY_KEYS },
+            quickCopyOnDisk(),
+        )
+        assertNoKeystoreWork("the change", before)
+        assertEquals("The vault version moves once", version + 1, vaultVersion())
+        assertFalse("The change does not open the vault", keyHolder.isUnlocked())
+
+        // With the quick copy gone and no key held, the new password opens the vault through
+        // the password copy alone, and the old password is wrong.
+        removeTheQuickCopy()
+        assertOpened("the new password, through the password copy alone", unlock(newPassword), vaultKey)
+        assertSuccess("lock", repo.lock())
+        assertFailure("the old password", unlock(password), AuthFailure.WrongMasterPassword())
+
+        assertTrue("The new check opens with K from the new password", checkOpens(kOf(newPassword)))
+        assertPasswordCopyOpensTo("the new password copy", vaultKey, newPassword)
+        assertEquals(
+            "K from the old password opens the password copy no more",
+            CopyOpen.Broken(clearly = true, BrokenReason.TAG),
+            copies.openPasswordCopy(oldK),
+        )
+    }
+
+    @Test fun changePasswordCommitFails_oldPasswordOpens_noCount() = runBlocking {
+        // AE3, CE4: the save of the change does not reach storage.
+        val vaultKey = storeVault(Vault())
+        val stored = prefs.onDisk()
+        val version = vaultVersion()
+        prefs.failNextCommit()
+
+        val result = changePassword()
+
+        assertFailure("the change", result, AuthFailure.AuthStorageWrite())
+        assertFalse("Not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+        assertTrue("The guard latches", guard.latched)
+        assertEquals("The disk as it was", stored, prefs.onDisk())
+        assertEquals("Memory put back", stored, prefs.all)
+        assertEquals("The vault version does not move", version, vaultVersion())
+
+        // The old password still opens the vault, and the new one is wrong.
+        assertPasswordCopyOpensTo("the password copy", vaultKey, password)
+        assertFailure("the new password", unlock(newPassword), AuthFailure.WrongMasterPassword())
+        assertOpened("the old password", unlock(password), vaultKey)
+
+        // Also through the password copy alone, after a restart.
+        removeTheQuickCopy()
+        assertOpened("the old password, through the password copy alone", unlock(password), vaultKey)
+    }
+
+    @Test fun changePassword_legacy_writesFirstCopy() = runBlocking {
+        // Edge case 44: vaults from before the password copy, with a PBKDF2 check on the legacy
+        // Keystore key and with an Argon2id check on the upgraded one, locked; and the second one
+        // open, as a PIN or biometric unlock leaves it: such an unlock opens the vault from the
+        // quick copy and seals no password copy.
+        class Case(val vault: Vault, val open: Boolean)
+        val cases = listOf(
+            Case(Vault(kdfVersion = KDF_LEGACY_PBKDF2, quick = Quick.V1, withPasswordCopy = false), open = false),
+            Case(Vault(kdfVersion = KDF_LEGACY_ARGON2ID, withPasswordCopy = false), open = false),
+            Case(Vault(kdfVersion = KDF_LEGACY_ARGON2ID, withPasswordCopy = false), open = true),
+        )
+        for (case in cases) {
+            val vault = case.vault
+            val what = "${vault.label}, ${if (case.open) "open" else "locked"}"
+            newDevice()
+            val vaultKey = storeVault(vault)
+            nextBoot()
+            if (case.open) keyHolder.setKey(SecretKeySpec(vaultKey, "AES"))
+            val held = if (case.open) keyHolder.requireKey() else null
+            val before = seen()
+            val version = vaultVersion()
+
+            assertSuccess(what, changePassword())
+
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            val kdfVersionMoves = vault.kdfVersion == KDF_LEGACY_PBKDF2
+            assertEquals(
+                "$what: the new check, its kdf_version when it moves, the first password copy and its boot stamp",
+                setOf(SP_PASSWORD_VERIFIER, SP_VK_PW_COPY, SP_VK_PW_SINCE) +
+                    (if (kdfVersionMoves) setOf(SP_KDF_VERSION) else emptySet()),
+                changedKeys(before.disk, prefs.onDisk()),
+            )
+            assertEquals("$what: the Argon2id check", KDF_LEGACY_ARGON2ID, prefs.onDisk()[SP_KDF_VERSION])
+            assertEquals("$what: the boot stamp of that save", bootStamp.now(), prefs.onDisk()[SP_VK_PW_SINCE])
+            assertTrue("$what: the new check opens with K from the new password", checkOpens(kOf(newPassword)))
+            assertPasswordCopyOpensTo(what, vaultKey, newPassword)
+            assertEquals(
+                "$what: the quick copy stays as it was",
+                before.disk.filterKeys { it in QUICK_COPY_KEYS },
+                quickCopyOnDisk(),
+            )
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: the vault version moves once", version + 1, vaultVersion())
+            if (held == null) {
+                assertFalse("$what: the change does not open the vault", keyHolder.isUnlocked())
+            } else {
+                assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+            }
+
+            removeTheQuickCopy()
+            assertOpened("$what: the new password, through the password copy alone", unlock(newPassword), vaultKey)
+        }
+    }
+
+    @Test fun changePassword_secretKey_newCopyOpensOnlyWithTheNewPasswordAndTheSecretKey() = runBlocking {
+        val vaultKey = storeVault(Vault(withSecretKey = true))
+        val oldK = kOf(password)
+        val reads = skWrapper.unwrapped.size
+
+        assertSuccess("the change", changePassword())
+
+        assertEquals("The Secret Key is read once", reads + 1, skWrapper.unwrapped.size)
+        assertTrue("And zeroed", skWrapper.unwrapped.all { copy -> copy.all { it == 0.toByte() } })
+        assertTrue("The new check opens with K from the new password and the Secret Key", checkOpens(kOf(newPassword)))
+        assertFalse("Not without the Secret Key", checkOpens(kOf(newPassword, withTheSecretKey = false)))
+        assertPasswordCopyOpensTo("the new password copy", vaultKey, newPassword)
+        val tagFails = CopyOpen.Broken(clearly = true, BrokenReason.TAG)
+        assertEquals(
+            "Not with K from the new password alone",
+            tagFails,
+            copies.openPasswordCopy(kOf(newPassword, withTheSecretKey = false)),
+        )
+        assertEquals("Not with K from the old password", tagFails, copies.openPasswordCopy(oldK))
+
+        removeTheQuickCopy()
+        assertOpened(
+            "the new password, through the password copy alone",
+            unlock(newPassword),
+            vaultKey,
+            withSecretKey = true,
+        )
+    }
+
+    @Test fun changePassword_keepsTheEncryptionStrength() = runBlocking {
+        // The four presets, and a custom strength with values above every preset's.
+        val kdfVersions = listOf(KDF_V3_STANDARD, KDF_V3_STANDARD_PLUS, KDF_V3_HARDENED, KDF_V3_MAXIMUM, KDF_V3_CUSTOM)
+        for (kdfVersion in kdfVersions) {
+            val what = "kdf_version $kdfVersion"
+            newDevice()
+            val vaultKey = storeVault(Vault(kdfVersion = kdfVersion))
+            val before = seen()
+
+            assertSuccess(what, changePassword())
+
+            assertEquals("$what: kept", kdfVersion, prefs.onDisk()[SP_KDF_VERSION])
+            val expectedCustomValues = if (kdfVersion == KDF_V3_CUSTOM) {
+                mapOf(SP_KDF_CUSTOM_M to CUSTOM_PARAMS.mCostKiB / 1024, SP_KDF_CUSTOM_T to CUSTOM_PARAMS.tCost)
+            } else {
+                emptyMap()
+            }
+            assertEquals("$what: the custom values as they were", expectedCustomValues, customValuesOnDisk())
+            assertEquals(
+                "$what: only the check and the password copy are saved",
+                setOf(SP_PASSWORD_VERIFIER, SP_VK_PW_COPY),
+                changedKeys(before.disk, prefs.onDisk()),
+            )
+            // K depends on the parameters, so these open only when the change used those of
+            // the stored kdf_version and custom values.
+            assertTrue("$what: the new check opens with K from the new password", checkOpens(kOf(newPassword)))
+            assertPasswordCopyOpensTo(what, vaultKey, newPassword)
+
+            removeTheQuickCopy()
+            assertOpened("$what: the new password, through the password copy alone", unlock(newPassword), vaultKey)
+        }
+    }
+
+    // -- Where the vault key came from ------------------------------------------------------
+
+    @Test fun changePassword_bootStampOnlyWhenTheKeyDidNotComeFromThePasswordCopy() = runBlocking {
+        // From the password copy, on a locked vault with and without the quick copy, and on an
+        // open vault: the boot stamp stays.
+        class FromPasswordCopy(val what: String, val vault: Vault, val open: Boolean)
+        val fromPasswordCopy = listOf(
+            FromPasswordCopy("both copies, locked", Vault(), open = false),
+            FromPasswordCopy("the password copy alone, locked", Vault(quick = Quick.NONE), open = false),
+            FromPasswordCopy("both copies, open", Vault(), open = true),
+        )
+        for (case in fromPasswordCopy) {
+            val what = "from the password copy, ${case.what}"
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            if (case.open) assertOpened("$what: the unlock", unlock(password), vaultKey)
+            val stamp = prefs.onDisk()[SP_VK_PW_SINCE]
+            // Later in this boot, without a restart, so that an open vault stays open.
+            bootStamp.stamp = "7:3660000"
+
+            assertSuccess(what, changePassword())
+
+            assertEquals("$what: the boot stamp stays", stamp, prefs.onDisk()[SP_VK_PW_SINCE])
+            assertNotEquals("$what: not the stamp of this moment", bootStamp.now(), prefs.onDisk()[SP_VK_PW_SINCE])
+            assertPasswordCopyOpensTo(what, vaultKey, newPassword)
+        }
+
+        // From the quick copy: a password copy whose tag fails.
+        newDevice()
+        var vaultKey = storeVault(Vault())
+        breakThePasswordCopy()
+        nextBoot()
+        assertSuccess("from the quick copy", changePassword())
+        assertEquals("From the quick copy: the boot stamp of the save", bootStamp.now(), prefs.onDisk()[SP_VK_PW_SINCE])
+        assertPasswordCopyOpensTo("from the quick copy", vaultKey, newPassword)
+
+        // From the quick copy: a password copy that fails to open for a reason that may pass,
+        // which the change replaces all the same.
+        newDevice()
+        vaultKey = storeVault(Vault())
+        nextBoot()
+        val quickCopyBefore = quickCopyOnDisk()
+        crypto.nextPasswordCopyOpenError = IllegalStateException("Simulated: the copy cannot be opened now")
+        val notClearly = "from the quick copy, the password copy not clearly broken"
+        assertSuccess(notClearly, changePassword())
+        assertNull("$notClearly: the change's open of the password copy failed", crypto.nextPasswordCopyOpenError)
+        assertEquals("$notClearly: the boot stamp of the save", bootStamp.now(), prefs.onDisk()[SP_VK_PW_SINCE])
+        assertPasswordCopyOpensTo(notClearly, vaultKey, newPassword)
+        assertEquals("$notClearly: the quick copy stays as it was", quickCopyBefore, quickCopyOnDisk())
+
+        // From the key held: an open vault whose two copies both fail to open.
+        newDevice()
+        vaultKey = storeVault(Vault())
+        assertOpened("the unlock", unlock(password), vaultKey)
+        val held = keyHolder.requireKey()
+        breakThePasswordCopy()
+        crypto.loseAlias(KEYSTORE_ALIAS_V2)
+        bootStamp.stamp = "7:3660000"
+        assertSuccess("from the key held", changePassword())
+        assertTrue(
+            "From the key held: its log line, got ${repositoryLogs()}",
+            repositoryLogs().contains("No stored copy of the vault key opened: the password change uses the key held"),
+        )
+        assertSame("The open vault keeps the key it holds", held, keyHolder.requireKey())
+        assertEquals("From the key held: the boot stamp of the save", bootStamp.now(), prefs.onDisk()[SP_VK_PW_SINCE])
+        assertPasswordCopyOpensTo("from the key held", vaultKey, newPassword)
+    }
+
+    @Test fun changePassword_copiesDisagree_storedCopyMismatch_nothingSaved() = runBlocking {
+        class Case(val what: String, val vault: Vault, val passwordCopyDiffers: Boolean, val held: Held)
+        val cases = listOf(
+            Case("the two copies disagree, locked", Vault(), passwordCopyDiffers = true, held = Held.NONE),
+            Case(
+                "the two copies disagree, open with the quick copy's key",
+                Vault(),
+                passwordCopyDiffers = true,
+                held = Held.THE_VAULT_KEY,
+            ),
+            Case(
+                "the two copies disagree, open with the password copy's key",
+                Vault(),
+                passwordCopyDiffers = true,
+                held = Held.THE_PASSWORD_COPY_KEY,
+            ),
+            Case(
+                "both copies and the key held disagree",
+                Vault(),
+                passwordCopyDiffers = false,
+                held = Held.ANOTHER_KEY,
+            ),
+            Case(
+                "the password copy alone and the key held disagree",
+                Vault(quick = Quick.NONE),
+                passwordCopyDiffers = false,
+                held = Held.ANOTHER_KEY,
+            ),
+            Case(
+                "the quick copy alone and the key held disagree",
+                Vault(withPasswordCopy = false),
+                passwordCopyDiffers = false,
+                held = Held.ANOTHER_KEY,
+            ),
+        )
+        for (case in cases) {
+            val what = case.what
+            newDevice()
+            val vaultKey = newVaultKey()
+            val passwordCopyKey = if (case.passwordCopyDiffers) newVaultKey() else vaultKey
+            storeVault(case.vault, vaultKey = vaultKey, passwordCopyKey = passwordCopyKey)
+            when (case.held) {
+                Held.NONE -> Unit
+                // The unlock goes on with the quick copy's key when the copies disagree.
+                Held.THE_VAULT_KEY -> assertOpened("$what: the unlock", unlock(password), vaultKey)
+                Held.THE_PASSWORD_COPY_KEY -> keyHolder.setKey(SecretKeySpec(passwordCopyKey, "AES"))
+                Held.ANOTHER_KEY -> keyHolder.setKey(SecretKeySpec(newVaultKey(), "AES"))
+            }
+            val heldBefore = if (case.held == Held.NONE) null else keyHolder.requireKey()
+            val before = seen()
+            val version = vaultVersion()
+
+            val result = changePassword()
+
+            assertFailure(what, result, AuthFailure.StoredCopyMismatch())
+            assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: the vault version does not move", version, vaultVersion())
+            if (heldBefore == null) {
+                assertFalse("$what: the vault stays locked", keyHolder.isUnlocked())
+            } else {
+                assertSame("$what: the open vault keeps the key it holds", heldBefore, keyHolder.requireKey())
+            }
+        }
+
+        // Nothing changed: the old password still opens the vault whose copies disagree, with the
+        // quick copy's key, and the new password is wrong.
+        newDevice()
+        val vaultKey = storeVault(Vault(), passwordCopyKey = newVaultKey())
+        assertFailure("the change", changePassword(), AuthFailure.StoredCopyMismatch())
+        assertFailure("the new password", unlock(newPassword), AuthFailure.WrongMasterPassword())
+        assertOpened("the old password", unlock(password), vaultKey)
+    }
+
+    @Test fun changePassword_lockedVaultNoCopyOpens_failsAsTheUnlockDoes_nothingSaved() = runBlocking {
+        val upgradedKeyLost = "V2 Keystore key not found - vault may need repair"
+        val legacyKeyLost = "Keystore key not found - vault may need repair"
+        class Case(val vault: Vault, val lostAlias: String, val text: String)
+        val cases = listOf(
+            Case(Vault(), KEYSTORE_ALIAS_V2, upgradedKeyLost),
+            Case(Vault(withSecretKey = true), KEYSTORE_ALIAS_V2, upgradedKeyLost),
+            Case(Vault(quick = Quick.V1), KEYSTORE_ALIAS_V1, legacyKeyLost),
+            Case(Vault(withPasswordCopy = false), KEYSTORE_ALIAS_V2, upgradedKeyLost),
+            Case(
+                Vault(kdfVersion = KDF_LEGACY_PBKDF2, quick = Quick.V1, withPasswordCopy = false),
+                KEYSTORE_ALIAS_V1,
+                legacyKeyLost,
+            ),
+        )
+        for (case in cases) {
+            val what = case.vault.label
+            newDevice()
+            storeVault(case.vault)
+            if (case.vault.withPasswordCopy) breakThePasswordCopy()
+            crypto.loseAlias(case.lostAlias)
+            val before = seen()
+            val version = vaultVersion()
+
+            val result = changePassword()
+
+            assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+            assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+            assertEquals("$what: the text of the unlock", case.text, result.message)
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: the vault version does not move", version, vaultVersion())
+            assertFalse("$what: the vault stays locked", keyHolder.isUnlocked())
+
+            // The unlock in the same state fails with the same text.
+            val unlockResult = unlock(password)
+            assertTrue("$what: the unlock fails too, got $unlockResult", unlockResult is AppResult.Error)
+            assertEquals(
+                "$what: the same text as the unlock",
+                (unlockResult as AppResult.Error).message,
+                result.message,
+            )
+        }
+    }
+
+    @Test fun changePassword_newCheckAndCopyFail_nothingSaved_oldPasswordWorks() = runBlocking {
+        class Case(val what: String, val vault: Vault, val text: String, val fail: () -> Unit)
+        val cases = listOf(
+            Case(
+                "the derivation of K from the new password throws",
+                Vault(),
+                "Simulated: Argon2id failed",
+                fail = {
+                    crypto.onDerivation = { input ->
+                        if (String(input) == newPassword) throw IllegalStateException("Simulated: Argon2id failed")
+                    }
+                },
+            ),
+            Case(
+                "the new password copy fails its reopen proof",
+                Vault(withPasswordCopy = false),
+                PasswordCopyProofException(PasswordCopyProof.REOPEN).message!!,
+                fail = {
+                    crypto.passwordCopyOpenError = IllegalStateException("Simulated: the copy cannot be opened now")
+                },
+            ),
+        )
+        for (case in cases) {
+            val what = case.what
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            case.fail()
+            val before = seen()
+            val version = vaultVersion()
+
+            val result = changePassword()
+
+            assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+            assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+            assertEquals("$what: the text", case.text, result.message)
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: the vault version does not move", version, vaultVersion())
+
+            crypto.onDerivation = null
+            crypto.passwordCopyOpenError = null
+            assertFailure("$what: the new password", unlock(newPassword), AuthFailure.WrongMasterPassword())
+            assertOpened("$what: the old password", unlock(password), vaultKey)
+        }
+    }
+
+    @Test fun changePassword_wrongOldPassword_nothingSaved() = runBlocking {
+        val vaults = listOf(
+            Vault(),
+            Vault(withSecretKey = true),
+            Vault(kdfVersion = KDF_LEGACY_PBKDF2, quick = Quick.V1, withPasswordCopy = false),
+        )
+        for (vault in vaults) {
+            val what = vault.label
+            newDevice()
+            storeVault(vault)
+            val before = seen()
+            val version = vaultVersion()
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+            val reads = skWrapper.unwrapped.size
+
+            val result = changePassword(oldPassword = wrongPassword)
+
+            assertFailure(what, result, AuthFailure.WrongMasterPassword())
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: the vault version does not move", version, vaultVersion())
+            assertEquals(
+                "$what: only the derivation of the check",
+                derivations + 1,
+                crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get(),
+            )
+            assertEquals(
+                "$what: the Secret Key is read once, for the check, when the vault has one",
+                reads + if (vault.withSecretKey) 1 else 0,
+                skWrapper.unwrapped.size,
+            )
+            assertTrue("$what: and zeroed", skWrapper.unwrapped.all { copy -> copy.all { it == 0.toByte() } })
+        }
+    }
+
+    // -- Helpers ----------------------------------------------------------------------------
+
+    /** What a password change finds held when it starts. */
+    private enum class Held { NONE, THE_VAULT_KEY, THE_PASSWORD_COPY_KEY, ANOTHER_KEY }
+
+    /**
+     * Changes the master password from [oldPassword] to [newPassword], each in an array of its
+     * own, which the change must zero whatever it returns.
+     */
+    private suspend fun changePassword(oldPassword: String = password): AppResult<Unit> {
+        val old = oldPassword.toCharArray()
+        val new = newPassword.toCharArray()
+        val result = repo.changePassword(old, new)
+        assertTrue("Both passwords must be zeroed", old.all { it == ' ' } && new.all { it == ' ' })
+        return result
+    }
+
+    private suspend fun unlock(typed: String): AppResult<Unit> = repo.unlockWithPassword(typed.toCharArray())
+
+    private suspend fun vaultVersion(): Int = VaultVersionTracker(dataStore).getVersion()
+
+    /**
+     * Stores [vault] with the vault key [vaultKey], the way the version of 1Key that made it
+     * left it, then starts 1Key on it. A password copy holds [passwordCopyKey], which only a
+     * test of copies that disagree sets apart from [vaultKey]. Returns [vaultKey].
+     */
+    private suspend fun storeVault(
+        vault: Vault,
+        vaultKey: ByteArray = newVaultKey(),
+        passwordCopyKey: ByteArray = vaultKey,
+    ): ByteArray {
+        require(vault.kdfVersion != KDF_LEGACY_PBKDF2 || (!vault.withSecretKey && !vault.withPasswordCopy)) {
+            "No vault has a Secret Key or a password copy beside a PBKDF2 check"
+        }
+        if (vault.withSecretKey) keystoreSecretKey = secretKey.copyOf()
+        val salt = crypto.generateSalt()
+        val k = keyOfTheCheck(vault.kdfVersion, salt, if (vault.withSecretKey) secretKey else null)
+        val sealed = crypto.encryptString("VALID", k)
+        val verifier = encode(salt, sealed.ciphertext, sealed.iv)
+        val edit = prefs.edit()
+            .putBoolean(SP_SETUP_COMPLETE, true)
+            .putString(SP_PASSWORD_VERIFIER, verifier)
+            .putInt(SP_KDF_VERSION, vault.kdfVersion)
+        if (vault.kdfVersion == KDF_V3_CUSTOM) {
+            edit.putInt(SP_KDF_CUSTOM_M, CUSTOM_PARAMS.mCostKiB / 1024).putInt(SP_KDF_CUSTOM_T, CUSTOM_PARAMS.tCost)
+        }
+        val key = SecretKeySpec(vaultKey, "AES")
+        if (vault.quick == Quick.V1) {
+            val wrapped = crypto.wrapKey(key, crypto.getOrCreateLegacyKeystoreKey())
+            edit.putString(SP_WRAPPED_KEY_CT, encode(wrapped.ciphertext))
+                .putString(SP_WRAPPED_KEY_IV, encode(wrapped.iv))
+        }
+        if (vault.quick == Quick.V2) {
+            val wrapped = crypto.wrapKey(key, crypto.createUpgradedKeystoreKey())
+            edit.putString(SP_WRAPPED_KEY_CT_V2, encode(wrapped.ciphertext))
+                .putString(SP_WRAPPED_KEY_IV_V2, encode(wrapped.iv))
+                .putBoolean(SP_KEYSTORE_UPGRADED, true)
+        }
+        if (vault.withPasswordCopy) {
+            val spec = PasswordCopySpec.forParams(vault.kdfVersion, paramsOf(vault.kdfVersion))
+            val passwordCopy = copies.sealPasswordCopyOnly(k, verifier, spec, SecretKeySpec(passwordCopyKey, "AES"))
+            edit.putString(SP_VK_PW_COPY, passwordCopy).putString(SP_VK_PW_SINCE, bootStamp.now())
+        }
+        if (vault.withSecretKey) {
+            edit.putBoolean(SP_SECRET_KEY_ENABLED, true)
+                .putString(SP_SECRET_KEY_WRAPPED, skWrapper.wrap(secretKey.copyOf(), 1))
+                .putInt(SP_SK_ACTIVE_ALIAS_VERSION, 1)
+        }
+        assertTrue("The vault must reach the disk", edit.commit())
+        restart()
+        return vaultKey
+    }
+
+    /** K of a password check of [kdfVersion] with [salt]: PBKDF2's for [KDF_LEGACY_PBKDF2], otherwise Argon2id's. */
+    private fun keyOfTheCheck(kdfVersion: Int, salt: ByteArray, secretKey: ByteArray?): SecretKey = when {
+        kdfVersion == KDF_LEGACY_PBKDF2 -> crypto.deriveKeyFromPassword(password.toCharArray(), salt)
+        secretKey != null -> crypto.deriveKeyFromPasswordWithSecretKeyArgon2id(
+            password.toCharArray(),
+            secretKey,
+            salt,
+            paramsOf(kdfVersion),
+        )
+        else -> crypto.deriveKeyFromPasswordArgon2id(password.toCharArray(), salt, paramsOf(kdfVersion))
+    }
+
+    /** The Argon2id parameters of [kdfVersion], with [CUSTOM_PARAMS] for [KDF_V3_CUSTOM]. */
+    private fun paramsOf(kdfVersion: Int): KdfParams =
+        kdfParamsForStoredVersion(kdfVersion) { CUSTOM_PARAMS.mCostKiB / 1024 to CUSTOM_PARAMS.tCost }
+
+    /**
+     * K as an unlock derives it from the stored state for [typed]: with the salt of the stored
+     * check, the Argon2id parameters of the stored kdf_version and custom values, and the Secret
+     * Key when [withTheSecretKey].
+     */
+    private fun kOf(
+        typed: String,
+        withTheSecretKey: Boolean = prefs.getBoolean(SP_SECRET_KEY_ENABLED, false),
+    ): SecretKey {
+        val salt = Base64.decode(storedCheck()[0], Base64.NO_WRAP)
+        val params = kdfParamsForStoredVersion(prefs.getInt(SP_KDF_VERSION, KDF_LEGACY_PBKDF2)) {
+            prefs.getInt(SP_KDF_CUSTOM_M, -1) to prefs.getInt(SP_KDF_CUSTOM_T, -1)
+        }
+        return if (withTheSecretKey) {
+            val keystoreSecretKey = checkNotNull(keystoreSecretKey) { "The Keystore wraps no Secret Key" }
+            crypto.deriveKeyFromPasswordWithSecretKeyArgon2id(typed.toCharArray(), keystoreSecretKey, salt, params)
+        } else {
+            crypto.deriveKeyFromPasswordArgon2id(typed.toCharArray(), salt, params)
+        }
+    }
+
+    /** Whether the stored password check opens to "VALID" under [k]. */
+    private fun checkOpens(k: SecretKey): Boolean {
+        val (_, ciphertext, iv) = storedCheck()
+        val sealed = EncryptedData(Base64.decode(ciphertext, Base64.NO_WRAP), Base64.decode(iv, Base64.NO_WRAP))
+        return runCatching { crypto.decryptString(sealed, k) }.getOrNull() == "VALID"
+    }
+
+    /** The three parts of the stored password check: salt, ciphertext and IV. */
+    private fun storedCheck(): List<String> =
+        checkNotNull(prefs.getString(SP_PASSWORD_VERIFIER, null)) { "No password check stored" }.split(":")
+            .also { check(it.size == 3) { "The password check is not in three parts" } }
+
+    /** Changes the last byte of the stored password copy, inside its tag, so that its tag fails. */
+    private fun breakThePasswordCopy() {
+        val blob = Base64.decode(checkNotNull(prefs.getString(SP_VK_PW_COPY, null)), Base64.NO_WRAP)
+        blob[blob.size - 1] = (blob[blob.size - 1].toInt() xor 1).toByte()
+        assertTrue(prefs.edit().putString(SP_VK_PW_COPY, Base64.encodeToString(blob, Base64.NO_WRAP)).commit())
+    }
+
+    /**
+     * Removes the quick copy, both pairs and ks_upgraded, from the auth store, and restarts 1Key,
+     * so that no key is held and only the password copy is left to open the vault.
+     */
+    private suspend fun removeTheQuickCopy() {
+        val edit = prefs.edit()
+        QUICK_COPY_KEYS.forEach { edit.remove(it) }
+        assertTrue("The quick copy must be gone from the disk", edit.commit())
+        restart()
+        assertEquals("No quick copy", emptyMap<String, Any>(), quickCopyOnDisk())
+    }
+
+    private fun newVaultKey(): ByteArray = ByteArray(32).also(SecureRandom()::nextBytes)
+
+    /** Each part as Base64 (NO_WRAP), joined with ':'. */
+    private fun encode(vararg parts: ByteArray): String =
+        parts.joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
+
+    /** The five keys of the quick copy that the disk holds: both pairs and ks_upgraded. */
+    private fun quickCopyOnDisk(): Map<String, Any> = prefs.onDisk().filterKeys { it in QUICK_COPY_KEYS }
+
+    /** The custom KDF values that the disk holds. */
+    private fun customValuesOnDisk(): Map<String, Any> =
+        prefs.onDisk().filterKeys { it == SP_KDF_CUSTOM_M || it == SP_KDF_CUSTOM_T }
+
+    /** The keys whose values differ between [before] and [after], removed or added ones among them. */
+    private fun changedKeys(before: Map<String, Any>, after: Map<String, Any>): Set<String> =
+        (before.keys + after.keys).filterTo(HashSet()) { before[it] != after[it] }
+
+    /** What the doubles held at one moment. */
+    private class Seen(
+        val disk: Map<String, Any>,
+        val saves: Int,
+        val keysCreated: List<String>,
+        val keysDeleted: List<String>,
+    )
+
+    private fun seen() = Seen(prefs.onDisk(), prefs.commitCount, crypto.keysCreated, crypto.keysDeleted)
+
+    /** No save since [seen], and memory holds what the disk holds. */
+    private fun assertNothingSaved(what: String, seen: Seen) {
+        assertEquals("$what: no save", seen.saves, prefs.commitCount)
+        assertEquals("$what: the disk as it was", seen.disk, prefs.onDisk())
+        assertEquals("$what: memory as the disk", prefs.onDisk(), prefs.all)
+    }
+
+    /** No Keystore key made or deleted since [seen]. */
+    private fun assertNoKeystoreWork(what: String, seen: Seen) {
+        assertEquals("$what: no Keystore key made", seen.keysCreated, crypto.keysCreated)
+        assertEquals("$what: no Keystore key deleted", seen.keysDeleted, crypto.keysDeleted)
+    }
+
+    private fun assertOpened(
+        what: String,
+        result: AppResult<Unit>,
+        vaultKey: ByteArray,
+        withSecretKey: Boolean = false,
+    ) {
+        assertTrue("$what: expected success, got $result", result is AppResult.Success)
+        assertTrue("$what: the vault must be open", keyHolder.isUnlocked())
+        assertArrayEquals("$what: with its own key", vaultKey, keyHolder.requireKey().encoded)
+        if (withSecretKey) {
+            assertArrayEquals("$what: the Secret Key must be held", secretKey, skHolder.withBytes { it.copyOf() })
+        } else {
+            assertFalse("$what: no Secret Key may be held", skHolder.isPresent())
+        }
+    }
+
+    /** The call failed as [expected] does: an [AuthFailure] of its class, with its text. */
+    private fun assertFailure(what: String, result: AppResult<Unit>, expected: AuthFailure) {
+        assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+        val failure = (result as AppResult.Error).exception
+        assertEquals("$what: the failure", expected.javaClass, failure.javaClass)
+        assertEquals("$what: the text", expected.message, result.message)
+    }
+
+    private fun assertSuccess(what: String, result: AppResult<*>) {
+        assertTrue("$what: expected success, got $result", result is AppResult.Success)
+    }
+
+    /** The stored password copy opens with K from [typed] to [vaultKey]. */
+    private fun assertPasswordCopyOpensTo(what: String, vaultKey: ByteArray, typed: String) {
+        assertTrue("$what: a password copy on disk", prefs.onDisk().containsKey(SP_VK_PW_COPY))
+        val opened = copies.openPasswordCopy(kOf(typed))
+        assertTrue("$what: the password copy must open, got $opened", opened is CopyOpen.Opened)
+        assertArrayEquals("$what: to the vault key", vaultKey, (opened as CopyOpen.Opened).key.encoded)
+    }
+
+    private fun repositoryLogs(): List<String> = ShadowLog.getLogsForTag("AuthRepositoryImpl").map { it.msg }
+
+    /** A new device with nothing stored, an empty Keystore, and 1Key started on it. Its logs start empty. */
+    private suspend fun newDevice() {
+        ShadowLog.clear()
+        prefs = SimulatedDiskPrefs()
+        crypto = FlowsCrypto()
+        bootStamp = FakeBootStamp(context)
+        keystoreSecretKey = null
+        // DataStore creates the file on first write, so it must not exist yet.
+        val file = File(tempFolder.root, "password_copy_flows_${devices++}.preferences_pb")
+        dataStore = PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file })
+        startProcess()
+    }
+
+    /** Restarts 1Key on the device: memory is read again from the disk. */
+    private suspend fun restart() {
+        prefs.restart()
+        startProcess()
+    }
+
+    /** The device restarts: the next boot count, a clock that starts again, and 1Key started anew. */
+    private suspend fun nextBoot() {
+        bootStamp.stamp = "${bootStamp.stamp.substringBefore(':').toInt() + 1}:60000"
+        restart()
+    }
+
+    /**
+     * Starts a process on the device as it is: a new guard, repository and in-memory state, with
+     * the Secret Key that the Keystore keeps. Waits for its start-up work.
+     */
+    private suspend fun startProcess() {
+        guard = AuthStoreGuard(prefs)
+        skWrapper = InMemorySkWrapper(prefs, guard)
+        keystoreSecretKey?.let { skWrapper.wrap(it, 1) }
+        copies = VaultKeyCopies(prefs, crypto, Build.VERSION.SDK_INT) { true }
+        keyHolder = VaultKeyHolder()
+        skHolder = SecretKeyHolder()
+        sync = KeepingSync()
+        val appScope = newScope()
+        repo = AuthRepositoryImpl(
+            dataStore = dataStore,
+            authPrefs = prefs,
+            guard = guard,
+            crypto = crypto,
+            vaultKeyCopies = copies,
+            bootStamp = bootStamp,
+            keyHolder = keyHolder,
+            vaultVersionTracker = VaultVersionTracker(dataStore),
+            syncEngine = sync,
+            kdfMigrator = KdfMigrator(prefs, crypto, FixedCapacity(context), skWrapper, guard),
+            secretKeyWrapper = skWrapper,
+            secretKeyHolder = skHolder,
+            appScope = appScope,
+        )
+        appScope.coroutineContext.job.children.toList().forEach { it.join() }
+    }
+
+    private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scopes += it }
+
+    /**
+     * [TestCrypto] with a K that depends on the Argon2id parameters, as in
+     * AuthRepositoryPasswordUnlockTest: the two derivations that take them also hash every field
+     * of the [KdfParams] into K, so a check or copy made with other parameters than those that
+     * the stored kdf_version stands for opens neither in an unlock nor with [kOf].
+     *
+     * While [passwordCopyOpenError] is set, each decryption with an AAD, which only a password
+     * copy has, throws it: a failure that is not a tag failure. [nextPasswordCopyOpenError] is
+     * thrown by the next such decryption only, which then clears it.
+     */
+    private class FlowsCrypto : TestCrypto() {
+        @Volatile var passwordCopyOpenError: Exception? = null
+        @Volatile var nextPasswordCopyOpenError: Exception? = null
+
+        override fun deriveKeyFromPasswordArgon2id(password: CharArray, salt: ByteArray, params: KdfParams): SecretKey =
+            withParams(super.deriveKeyFromPasswordArgon2id(password, salt, params), params)
+
+        override fun deriveKeyFromPasswordWithSecretKeyArgon2id(
+            password: CharArray,
+            secretKey: ByteArray,
+            salt: ByteArray,
+            params: KdfParams,
+        ): SecretKey =
+            withParams(super.deriveKeyFromPasswordWithSecretKeyArgon2id(password, secretKey, salt, params), params)
+
+        override fun decrypt(data: EncryptedData, key: SecretKey, aad: ByteArray?): ByteArray {
+            if (aad != null) {
+                passwordCopyOpenError?.let { throw it }
+                nextPasswordCopyOpenError?.let {
+                    nextPasswordCopyOpenError = null
+                    throw it
+                }
+            }
+            return super.decrypt(data, key, aad)
+        }
+
+        /** A key made with SHA-256 from [key]'s bytes and every field of [params]. */
+        private fun withParams(key: SecretKey, params: KdfParams): SecretKey {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(key.encoded)
+            for (field in intArrayOf(params.mCostKiB, params.tCost, params.parallelism, params.hashLengthBytes)) {
+                digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(field).array())
+            }
+            return SecretKeySpec(digest.digest(), "AES")
+        }
+    }
+
+    private companion object {
+        /** The custom strength of the vaults of [KDF_V3_CUSTOM]: 1 GiB and 16 iterations, above every preset. */
+        val CUSTOM_PARAMS = KdfParams(mCostKiB = 1024 * 1024, tCost = 16, parallelism = 1)
+
+        val QUICK_COPY_KEYS = setOf(
+            SP_WRAPPED_KEY_CT,
+            SP_WRAPPED_KEY_IV,
+            SP_WRAPPED_KEY_CT_V2,
+            SP_WRAPPED_KEY_IV_V2,
+            SP_KEYSTORE_UPGRADED,
+        )
+    }
+}

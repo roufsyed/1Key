@@ -51,9 +51,11 @@ sealed class AuthFailure(message: String) : IllegalStateException(message) {
     )
 
     /**
-     * An unlock ran while the vault was open, and the stored vault key opened to another key
-     * than the one the open vault holds. The vault stays open with the key it holds, and the
-     * unlock saved, deleted and replaced nothing.
+     * An unlock that ran while the vault was open, or a password change, found that the stored
+     * vault key opened to another key than the one the open vault holds; or a password change
+     * found that the two stored copies of the vault key opened to different keys. An open vault
+     * stays open with the key it holds, and the unlock or change saved, deleted and replaced
+     * nothing.
      */
     class StoredCopyMismatch : AuthFailure(
         "1Key found a problem with a stored copy of your vault key. " +
