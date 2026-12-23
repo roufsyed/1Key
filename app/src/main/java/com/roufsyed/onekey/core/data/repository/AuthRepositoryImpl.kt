@@ -51,6 +51,7 @@ import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
+import com.roufsyed.onekey.core.security.kdfParamsForStoredVersion
 import com.roufsyed.onekey.feature.sync.domain.SyncEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -1208,18 +1209,12 @@ class AuthRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun paramsForKdfVersion(kdfVersion: Int): KdfParams = when (kdfVersion) {
-        KDF_LEGACY_ARGON2ID, KDF_V3_STANDARD -> KdfPreset.STANDARD.toKdfParams()
-        KDF_V3_STANDARD_PLUS -> KdfPreset.STANDARD_PLUS.toKdfParams()
-        KDF_V3_HARDENED -> KdfPreset.HARDENED.toKdfParams()
-        KDF_V3_MAXIMUM -> KdfPreset.MAXIMUM.toKdfParams()
-        KDF_V3_CUSTOM -> {
-            val mMiB = authPrefs.getInt(SP_KDF_CUSTOM_M, 64)
-            val tCost = authPrefs.getInt(SP_KDF_CUSTOM_T, 3)
-            KdfParams(mCostKiB = mMiB * 1024, tCost = tCost, parallelism = 1)
+    // Through the resolver that VaultKeyCopies checks a password copy's stored values with,
+    // so the two cannot drift apart. The custom (m, t) are read only for KDF_V3_CUSTOM.
+    private fun paramsForKdfVersion(kdfVersion: Int): KdfParams =
+        kdfParamsForStoredVersion(kdfVersion) {
+            authPrefs.getInt(SP_KDF_CUSTOM_M, 64) to authPrefs.getInt(SP_KDF_CUSTOM_T, 3)
         }
-        else -> error("Unknown KDF version: $kdfVersion")
-    }
 
     /** The stored PIN check: the salt of its key, the text sealed with that key, and its KDF. */
     private class StoredPinCheck(val salt: ByteArray, val sealed: EncryptedData, val kdfVersion: Int)

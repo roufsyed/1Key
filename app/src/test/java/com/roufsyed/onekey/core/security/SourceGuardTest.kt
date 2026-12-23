@@ -19,8 +19,10 @@ import java.io.File
  * parts of the Lock screen's rules that it has to put in place (see
  * [theNavigationGraphPutsTheLockScreenRulesInPlace]), and for the ways to the Secret Key scanner
  * (see [theSecretKeyScannerOpensOnlyThroughOpenSecretKeyScanner]). And it scans the vault key
- * holder for how it compares a key with the key it holds, whose timing no test can measure (see
- * [theHeldKeyComparisonNeverStopsAtTheFirstDifference]).
+ * holder for how it compares a key with the key it holds, and VaultKeyCopies for how it compares a
+ * new copy's key with the vault key, whose timing no test can measure (see
+ * [theHeldKeyComparisonNeverStopsAtTheFirstDifference] and
+ * [theNewCopyComparisonNeverStopsAtTheFirstDifference]).
  * A plain JVM test: unit tests run in the app module's directory, and from the project
  * directory the sources are under app/. Comments are left out of the scan, so a comment
  * that names a call is not taken for the call.
@@ -199,6 +201,28 @@ class SourceGuardTest {
             problems += "constantTimeEquals has ${loops.size} for loops, not 1"
         }
         assertEquals("How VaultKeyHolder compares a key with the key it holds", emptyList<String>(), problems)
+    }
+
+    /**
+     * VaultKeyCopies.sameKey, with which a new copy of the vault key proves that it opens to the
+     * vault key, compares the two the same way: through constantTimeEquals, whose loop
+     * [theHeldKeyComparisonNeverStopsAtTheFirstDifference] pins, reading no byte of a key itself
+     * and calling no library comparison. As there, no test can measure the time, and these rules
+     * complement a review of that code. VaultKeyCopiesTest checks what sameKey answers.
+     */
+    @Test fun theNewCopyComparisonNeverStopsAtTheFirstDifference() {
+        val compare = functionBody(codeOf(VAULT_KEY_COPIES), "sameKey")
+        val problems = mutableListOf<String>()
+        if (!CALLS_CONSTANT_TIME_EQUALS.containsMatchIn(compare)) {
+            problems += "sameKey does not call constantTimeEquals"
+        }
+        if (READS_ONE_BYTE.containsMatchIn(compare)) {
+            problems += "sameKey reads a byte of a key itself"
+        }
+        for ((rule, what) in EARLY_EXIT_COMPARISONS) {
+            if (rule.containsMatchIn(compare)) problems += "sameKey: $what"
+        }
+        assertEquals("How VaultKeyCopies compares two keys", emptyList<String>(), problems)
     }
 
     private class Source(val path: String, val code: String)
@@ -395,14 +419,17 @@ class SourceGuardTest {
 
         const val VAULT_KEY_HOLDER = "main/java/com/roufsyed/onekey/core/security/VaultKeyHolder.kt"
 
+        const val VAULT_KEY_COPIES = "main/java/com/roufsyed/onekey/core/security/VaultKeyCopies.kt"
+
         val CALLS_CONSTANT_TIME_EQUALS = Regex("""\bconstantTimeEquals\s*\(""")
 
         /** A read of one element of an array, as in `bytes[0]` or `bytes.get(0)`. */
         val READS_ONE_BYTE = Regex("""\[|\.\s*get\s*\(""")
 
         /**
-         * Comparisons that the two functions must not make: each can stop at the first difference,
-         * or, for MessageDigest.isEqual, was not checked on every API level that 1Key runs on.
+         * Comparisons that the key comparisons scanned here must not make: each can stop at the
+         * first difference, or, for MessageDigest.isEqual, was not checked on every API level that
+         * 1Key runs on.
          */
         val EARLY_EXIT_COMPARISONS = listOf(
             Regex("""\bcontent(?:Deep)?Equals\b""") to "an array comparison (contentEquals)",

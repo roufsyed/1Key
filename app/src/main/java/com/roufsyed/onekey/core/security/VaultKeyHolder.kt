@@ -211,9 +211,9 @@ class VaultKeyHolder @Inject constructor() {
  * difference into one value, which is read only once the loop is done. A local loop rather
  * than MessageDigest.isEqual: Android's sources of isEqual for API 30 to 35 never stop at the
  * first byte that differs, but those for API 26 to 29, which 1Key runs on too, were not
- * checked.
+ * checked. VaultKeyCopies.sameKey uses it too.
  */
-private fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
+internal fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
     var difference = a.size xor b.size
     for (i in 0 until maxOf(a.size, b.size)) {
         val x = if (i < a.size) a[i].toInt() else 0

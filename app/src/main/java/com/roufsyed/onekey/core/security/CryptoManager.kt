@@ -36,6 +36,11 @@ private const val TAG_CRYPTO = "CryptoManager"
 private const val AES_GCM = "AES/GCM/NoPadding"
 private const val GCM_TAG_LENGTH = 128
 
+// The IV length that encryptWithIv takes: 96 bits, the length GCM uses as it is, without
+// hashing it with GHASH first (NIST SP 800-38D section 7.1, Algorithm 4, step 2). Section
+// 5.2.1.1 recommends 96-bit IVs, and section 8.2.2 asks for at least 96 random bits.
+private const val GCM_IV_BYTES = 12
+
 // PBKDF2 - kept only to read old data: verifiers and PINs from before Argon2id
 // (kdf_version=0 rows) and V1/V2 backup files. Vault keys made by older versions
 // also came from it; new vault keys are random (see generateVaultKey).
@@ -110,6 +115,8 @@ open class CryptoManager @Inject constructor() {
      *    starts the vault on the V1 key, and the migration call site
      *    ([AuthRepositoryImpl.migrateKeystoreKey]) catches it and keeps the V1
      *    key for that boot, retrying on the next master-password unlock.
+     *    [VaultKeyCopies.sealQuickCopy] catches it too, and seals on the V1 key
+     *    only where its mode allows.
      *
      * On API < 28 the StrongBox block is skipped entirely (the
      * `setIsStrongBoxBacked` builder method and `StrongBoxUnavailableException`
@@ -121,7 +128,8 @@ open class CryptoManager @Inject constructor() {
      * because re-generating the wrapping key would destroy the user's vault.
      *
      * Never for opening a stored key: this function is for code that means to
-     * create a key. Sign-up and the silent Keystore migration reach it through
+     * create a key. Sign-up, the silent Keystore migration and
+     * [VaultKeyCopies.sealQuickCopy] reach it through
      * [getOrCreateLegacyKeystoreKey] and [createUpgradedKeystoreKey];
      * [getOrCreateSecretKeyWrappingKey] is its only other caller. The early
      * return does not make it safe for a key that must already exist. On API
@@ -190,9 +198,10 @@ open class CryptoManager @Inject constructor() {
         return keyGenerator.generateKey()
     }
 
-    // Returns the legacy (v1) key, creating it if absent. For sign-up only: it wraps new
-    // vaults on API < 28 (or when the upgraded key cannot be made). A vault still
-    // waiting for the one-time upgrade migration is read with loadKeystoreKey, never
+    // Returns the legacy (v1) key, creating it if absent. Only for sealing a vault key, never
+    // for opening one: sign-up wraps new vaults with it on API < 28 (or when the upgraded key
+    // cannot be made), and VaultKeyCopies.sealQuickCopy uses it where its mode allows. A vault
+    // still waiting for the one-time upgrade migration is read with loadKeystoreKey, never
     // with this: see "Never for opening a stored key" on getOrCreateKeystoreKey.
     // `open` so the sign-up tests can supply a software key: Robolectric has no
     // AndroidKeyStore.
@@ -200,8 +209,9 @@ open class CryptoManager @Inject constructor() {
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_V1, unlockedDeviceRequired = false)
 
     // Returns the upgraded (v2) key with setUnlockedDeviceRequired=true, creating it if
-    // absent. Wraps every new vault key on API >= 28 and is the target of the silent
-    // Keystore migration. `open` for the same reason as getOrCreateLegacyKeystoreKey.
+    // absent. Wraps every new vault key on API >= 28, is the target of the silent Keystore
+    // migration, and is the key VaultKeyCopies.sealQuickCopy tries first on API >= 28.
+    // `open` for the same reason as getOrCreateLegacyKeystoreKey.
     @RequiresApi(Build.VERSION_CODES.P)
     open fun createUpgradedKeystoreKey(): SecretKey =
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_V2, unlockedDeviceRequired = true)
@@ -429,7 +439,26 @@ open class CryptoManager @Inject constructor() {
         return EncryptedData(cipher.doFinal(plaintext), cipher.iv)
     }
 
-    fun decrypt(data: EncryptedData, key: SecretKey, aad: ByteArray? = null): ByteArray {
+    /**
+     * AES-GCM with an IV that the caller chose, for a software key such as a [SecretKeySpec]:
+     * the AndroidKeyStore refuses an IV from the caller for its own keys unless the key was
+     * made to allow it, and 1Key makes none that way. [iv] must be 12 bytes from
+     * SecureRandom and new for every call, because GCM loses its protection when an IV
+     * repeats under one key. Returns the ciphertext, which ends with the 16-byte tag, and a
+     * copy of [iv]. [decrypt] opens it: it takes the IV from the [EncryptedData] for every
+     * kind of key.
+     */
+    fun encryptWithIv(plaintext: ByteArray, key: SecretKey, iv: ByteArray, aad: ByteArray? = null): EncryptedData {
+        require(iv.size == GCM_IV_BYTES) { "encryptWithIv takes a 12-byte IV" }
+        val cipher = Cipher.getInstance(AES_GCM)
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH, iv))
+        if (aad != null) cipher.updateAAD(aad)
+        return EncryptedData(cipher.doFinal(plaintext), iv.copyOf())
+    }
+
+    // `open` so the tests of VaultKeyCopies can see the plaintext it hands out, which that
+    // code must zero once it is done with it.
+    open fun decrypt(data: EncryptedData, key: SecretKey, aad: ByteArray? = null): ByteArray {
         val cipher = Cipher.getInstance(AES_GCM)
         val spec = GCMParameterSpec(GCM_TAG_LENGTH, data.iv)
         cipher.init(Cipher.DECRYPT_MODE, key, spec)
@@ -453,8 +482,15 @@ open class CryptoManager @Inject constructor() {
         return key
     }
 
-    fun wrapKey(vaultKey: SecretKey, keystoreKey: SecretKey): EncryptedData =
-        encrypt(vaultKey.encoded, keystoreKey)
+    /** Seals [vaultKey] with [keystoreKey], and zeroes the copy of the key's bytes it read. */
+    fun wrapKey(vaultKey: SecretKey, keystoreKey: SecretKey): EncryptedData {
+        val raw: ByteArray = vaultKey.encoded
+        try {
+            return encrypt(raw, keystoreKey)
+        } finally {
+            raw.fill(0)
+        }
+    }
 
     fun unwrapKey(wrappedKey: EncryptedData, keystoreKey: SecretKey): SecretKey {
         val raw = decrypt(wrappedKey, keystoreKey)
@@ -568,9 +604,16 @@ open class CryptoManager @Inject constructor() {
     // explicitly allows skipping it when the input is already uniform.
     // We emit a single 32-byte block via T(1) = HMAC(masterKey, info || 0x01).
 
+    // Zeroes the copy of masterKey's bytes that it reads, once the HMAC key made from that
+    // copy holds its own (SecretKeySpec copies the bytes it is given).
     fun deriveSubkey(masterKey: SecretKey, info: String): SecretKey {
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(masterKey.encoded, "HmacSHA256"))
+        val masterBytes: ByteArray = masterKey.encoded
+        try {
+            mac.init(SecretKeySpec(masterBytes, "HmacSHA256"))
+        } finally {
+            masterBytes.fill(0)
+        }
         val infoBytes = info.toByteArray(Charsets.UTF_8)
         val data = ByteArray(infoBytes.size + 1)
         System.arraycopy(infoBytes, 0, data, 0, infoBytes.size)

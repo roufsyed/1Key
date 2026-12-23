@@ -28,6 +28,15 @@ internal const val SP_KEYSTORE_UPGRADED = "ks_upgraded"
 internal const val SP_WRAPPED_KEY_CT_V2 = "wrapped_key_ct_v2"
 internal const val SP_WRAPPED_KEY_IV_V2 = "wrapped_key_iv_v2"
 
+// ── Password copy of the vault key ────────────────────────────────────────
+//
+// The vault key sealed with a key that comes from the master password (and the
+// Secret Key while it is on), in the format that VaultKeyCopies writes and
+// reads. Unlike the two wrapped pairs above, it is not sealed with a Keystore
+// key of its own; like every value here, the auth store's encryption covers it.
+
+internal const val SP_VK_PW_COPY        = "vk_pw_copy"
+
 // ── Custom KDF parameters ─────────────────────────────────────────────────
 //
 // The (m in MiB, t) pair of the Custom preset (KDF_V3_CUSTOM), which the
