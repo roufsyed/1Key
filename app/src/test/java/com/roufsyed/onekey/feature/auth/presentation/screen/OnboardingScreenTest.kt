@@ -89,6 +89,7 @@ import com.roufsyed.onekey.feature.settings.presentation.viewmodel.KitSecretKeyP
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsViewModel
 import com.roufsyed.onekey.testing.ComposedActivity
 import com.roufsyed.onekey.testing.ComposedActivity.Companion.FRAME_MILLIS
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FakeUnlockSettings
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
@@ -97,6 +98,7 @@ import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
 import com.roufsyed.onekey.testing.newAuthViewModel
 import com.roufsyed.onekey.testing.unused
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -1527,6 +1529,8 @@ class OnboardingScreenTest {
             authPrefs = device.prefs,
             guard = device.guard,
             crypto = device.crypto,
+            vaultKeyCopies = vaultKeyCopiesOn(device.prefs, device.crypto),
+            bootStamp = FakeBootStamp(device.context),
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(device.settings),
             syncEngine = NoSync,

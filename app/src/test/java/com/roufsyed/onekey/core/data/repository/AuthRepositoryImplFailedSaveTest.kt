@@ -27,17 +27,18 @@ import com.roufsyed.onekey.core.security.SP_PIN_SALT
 import com.roufsyed.onekey.core.security.SP_SALT
 import com.roufsyed.onekey.core.security.SP_SETUP_COMPLETE
 import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
-import com.roufsyed.onekey.core.security.SP_SK_OPTED_OUT
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.feature.sync.domain.SyncEngine
 import com.roufsyed.onekey.feature.sync.domain.SyncState
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.InMemorySkWrapper.KeystoreCall
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -159,20 +160,6 @@ class AuthRepositoryImplFailedSaveTest {
                 assertTrue(name, repo.unlockWithPassword(password.toCharArray()) is AppResult.Error)
             }
         }
-
-    @Test fun sign_up_whose_opt_out_save_fails_still_opens_the_new_vault() = runBlocking {
-        failTheSaveAfterTheOneThatWrites(SP_SETUP_COMPLETE)
-
-        val result = repo.setupMasterPasswordOptingOutOfSecretKey(password.toCharArray())
-
-        assertSuccess(result)
-        assertTrue("The vault was made and opened", keyHolder.isUnlocked())
-        assertTrue(repo.isSetupComplete().first())
-        assertTrue(guard.latched)
-        assertFalse("The flag save must be undone", prefs.contains(SP_SK_OPTED_OUT))
-        assertEquals(prefs.all, prefs.onDisk())
-        assertTrue(repositoryLogs().contains("Secret Key opt-out not saved: the save did not reach storage"))
-    }
 
     // -- Unlock ----------------------------------------------------------------
 
@@ -604,6 +591,8 @@ class AuthRepositoryImplFailedSaveTest {
             authPrefs = prefs,
             guard = guard,
             crypto = crypto,
+            vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
+            bootStamp = FakeBootStamp(context),
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,
@@ -641,17 +630,6 @@ class AuthRepositoryImplFailedSaveTest {
         prefs.throwOnNextCommit(IllegalStateException("simulated write error"))
         assertFalse(guard.commit(AuthChanges().putLong(SP_SK_LAST_KIT_DOWNLOAD_AT, 1L)))
         assertTrue(guard.failedClosed)
-    }
-
-    /** Fails the first save after the one that changes [key]. */
-    private fun failTheSaveAfterTheOneThatWrites(key: String) {
-        var armed = true
-        prefs.registerOnSharedPreferenceChangeListener { _, changed ->
-            if (armed && changed == key) {
-                armed = false
-                prefs.failNextCommit()
-            }
-        }
     }
 
     /** Swaps the password check for the PBKDF2 one that older versions saved. */

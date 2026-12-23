@@ -27,11 +27,13 @@ import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.KeepingSync
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -1681,6 +1683,8 @@ class AuthRepositoryImplUnlockTest {
             authPrefs = prefs,
             guard = guard,
             crypto = crypto,
+            vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
+            bootStamp = FakeBootStamp(context),
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,

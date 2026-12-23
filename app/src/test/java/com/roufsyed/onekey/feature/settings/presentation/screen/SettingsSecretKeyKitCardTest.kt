@@ -39,12 +39,14 @@ import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySett
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SecretKeySettingsViewModel
 import com.roufsyed.onekey.testing.ComposedActivity
 import com.roufsyed.onekey.testing.ComposedActivity.Companion.FRAME_MILLIS
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FakeUnlockSettings
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.NoSync
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -380,6 +382,8 @@ class SettingsSecretKeyKitCardTest {
                 authPrefs = prefs,
                 guard = guard,
                 crypto = crypto,
+                vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
+                bootStamp = FakeBootStamp(context),
                 keyHolder = keyHolder,
                 vaultVersionTracker = VaultVersionTracker(settings),
                 syncEngine = NoSync,

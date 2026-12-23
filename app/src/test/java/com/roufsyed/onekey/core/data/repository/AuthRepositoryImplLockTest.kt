@@ -33,7 +33,6 @@ import com.roufsyed.onekey.core.security.SP_PIN_SALT
 import com.roufsyed.onekey.core.security.SP_SALT
 import com.roufsyed.onekey.core.security.SP_SECRET_KEY_ENABLED
 import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
-import com.roufsyed.onekey.core.security.SP_SK_OPTED_OUT
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_ALIAS_VERSION
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_DIGEST
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_ENABLED
@@ -51,12 +50,14 @@ import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.feature.sync.domain.SyncEngine
 import com.roufsyed.onekey.feature.sync.domain.SyncState
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.Gate
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.InMemorySkWrapper.KeystoreCall
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -611,32 +612,6 @@ class AuthRepositoryImplLockTest {
         }
     }
 
-    @Test fun the_opt_out_sign_up_holds_the_lock_for_both_of_its_saves() {
-        // This sign-up saves the vault and then, in a save of its own, the opt-out flag. It is
-        // held in that second save, with the new vault already saved and open.
-        newPhone()
-        val atTheFlagSave = Gate("the save of the opt-out flag")
-        prefs.registerOnSharedPreferenceChangeListener { _, key -> if (key == SP_SK_OPTED_OUT) atTheFlagSave.pass() }
-        atTheFlagSave.holdNext()
-        val signUp = callers.async { repo.setupMasterPasswordOptingOutOfSecretKey(password.toCharArray()) }
-        atTheFlagSave.awaitHeld()
-        assertTrue("The sign-up must have saved and opened the vault", keyHolder.isUnlocked())
-        val read = try {
-            val before = workDone()
-            startUndispatched { repo.isSecretKeyEnabled() }.also {
-                assertFalse("A read must wait until the sign-up has made both saves", it.isCompleted)
-                assertEquals("The read must not have started", before, workDone())
-                assertTrue("The sign-up must hold the auth lock", guard.mutex.isLocked)
-            }
-        } finally {
-            atTheFlagSave.release()
-        }
-        assertSuccess("sign-up", resultsOf("the sign-up", signUp).single())
-        assertEquals("The vault has no Secret Key", false, resultsOf("the read", read).single())
-        assertEquals("The flag must be saved", true, prefs.onDisk()[SP_SK_OPTED_OUT])
-        assertFalse("The lock must be free again", guard.mutex.isLocked)
-    }
-
     @Test fun an_entry_point_that_goes_on_to_the_data_store_holds_the_lock_until_that_save_is_done() {
         // A password change moves the vault version, and a reset and a clear of everything
         // clear the DataStore and lock the vault, after their work on the auth store. Each is
@@ -1105,6 +1080,8 @@ class AuthRepositoryImplLockTest {
             authPrefs = prefs,
             guard = guard,
             crypto = crypto,
+            vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
+            bootStamp = FakeBootStamp(context),
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,

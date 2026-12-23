@@ -12,6 +12,7 @@ import com.roufsyed.onekey.core.domain.model.runCatchingResult
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthChanges
 import com.roufsyed.onekey.core.security.AuthStoreGuard
+import com.roufsyed.onekey.core.security.BootStamp
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.EncryptedData
 import com.roufsyed.onekey.core.security.HeldKeyComparison
@@ -27,6 +28,10 @@ import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V2
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.KdfPreset
+import com.roufsyed.onekey.core.security.PasswordCopyProof
+import com.roufsyed.onekey.core.security.PasswordCopyProofException
+import com.roufsyed.onekey.core.security.PasswordCopySpec
+import com.roufsyed.onekey.core.security.QuickSealMode
 import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_M
 import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_T
 import com.roufsyed.onekey.core.security.SP_KDF_VERSION
@@ -43,12 +48,16 @@ import com.roufsyed.onekey.core.security.SP_SK_ACTIVE_ALIAS_VERSION
 import com.roufsyed.onekey.core.security.SP_SK_GENERATED_AT
 import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
 import com.roufsyed.onekey.core.security.SP_SK_OPTED_OUT
+import com.roufsyed.onekey.core.security.SP_VK_PW_COPY
+import com.roufsyed.onekey.core.security.SP_VK_PW_SINCE
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT_V2
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_IV
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_IV_V2
+import com.roufsyed.onekey.core.security.SealedQuickCopy
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
+import com.roufsyed.onekey.core.security.VaultKeyCopies
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.core.security.kdfParamsForStoredVersion
@@ -132,6 +141,10 @@ class AuthRepositoryImpl @Inject constructor(
     // then deletes no Keystore key and starts no sync.
     private val guard: AuthStoreGuard,
     private val crypto: CryptoManager,
+    // The stored copies of the vault key, and the boot stamp that a save keeps with a new
+    // password copy.
+    private val vaultKeyCopies: VaultKeyCopies,
+    private val bootStamp: BootStamp,
     private val keyHolder: VaultKeyHolder,
     private val vaultVersionTracker: VaultVersionTracker,
     private val syncEngine: SyncEngine,
@@ -299,45 +312,90 @@ class AuthRepositoryImpl @Inject constructor(
         if (authPrefs.contains(SP_SALT)) guard.commit(AuthChanges().remove(SP_SALT))
     }
 
-    /** A new vault key's wrapped bytes, and which Keystore key wrapped them. */
-    private class WrappedVaultKey(val data: EncryptedData, val upgradedKeystore: Boolean)
+    /**
+     * The key of a new vault and what its save stores of it.
+     *
+     * @property vaultKey the vault key.
+     * @property quickCopy the quick copy, proven by [VaultKeyCopies.sealQuickCopy].
+     * @property verifier the password check, for password_verifier.
+     * @property passwordCopy the password copy, for vk_pw_copy; null when it failed its
+     *   reopen proof and the vault is made without it.
+     */
+    private class NewVault(
+        val vaultKey: javax.crypto.SecretKey,
+        val quickCopy: SealedQuickCopy,
+        val verifier: String,
+        val passwordCopy: String?,
+    )
 
     /**
-     * Makes the key for a new vault and wraps it with a Keystore key. The key is
-     * random ([CryptoManager.generateVaultKey]), not derived from the master password,
-     * so sign-up stores no salt. On API 28+ the wrap uses the upgraded key, which only
-     * works while the phone is unlocked, so a new vault never waits on the legacy key
-     * (no unlocked-device flag) for its first master-password unlock. If the upgraded
-     * key cannot be made, the vault starts on the legacy key, the same tolerance as
-     * [migrateKeystoreKey], and that unlock tries the upgrade again. One function for
-     * every sign-up path, so they cannot drift apart.
+     * Makes the key for a new vault, its quick copy, its password check and its password
+     * copy. One function for every sign-up path, so they cannot drift apart.
+     *
+     * The key is random ([CryptoManager.generateVaultKey]), not derived from the master
+     * password, so sign-up stores no salt for it. The quick copy comes from
+     * [VaultKeyCopies.sealQuickCopy] in [QuickSealMode.SIGN_UP], which proves it by opening
+     * it as an unlock does. On API 28+ it is under the upgraded key, which only works while
+     * the phone is unlocked, so a new vault never waits on the legacy key (no unlocked-device
+     * flag) for its first master-password unlock. If no proven copy can be made under the
+     * upgraded key, the vault starts on the legacy key, the same tolerance as
+     * [migrateKeystoreKey], and that unlock tries the upgrade again. If no proven copy can be
+     * made at all, this throws.
+     *
+     * The password check and the password copy come from one Argon2id derivation of K with a
+     * new salt and the Standard parameters, which kdf_version 1 stands for
+     * ([VaultKeyCopies.buildPasswordMaterial]): K from [password] and, when it is not null,
+     * [secretKey]. When the copy failed its reopen proof ([PasswordCopyProof.REOPEN]), the
+     * vault is made without the copy, as vaults were made before it, and the check alone is
+     * made again with a new salt: one more Argon2id run. Any other failure throws.
+     *
+     * Saves nothing and zeroes neither array: their owners do.
      */
-    private fun newWrappedVaultKey(): Pair<javax.crypto.SecretKey, WrappedVaultKey> {
+    private fun newVault(password: CharArray, secretKey: ByteArray?): NewVault {
         val vaultKey = crypto.generateVaultKey()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            try {
-                val data = crypto.wrapKey(vaultKey, crypto.createUpgradedKeystoreKey())
-                return vaultKey to WrappedVaultKey(data, upgradedKeystore = true)
-            } catch (_: Exception) {
-                // Fall through to the legacy key; see the KDoc.
-            }
+        val quickCopy = vaultKeyCopies.sealQuickCopy(vaultKey, QuickSealMode.SIGN_UP)
+        val spec = PasswordCopySpec.forParams(KDF_ARGON2ID, KdfPreset.STANDARD.toKdfParams())
+        return try {
+            val material = vaultKeyCopies.buildPasswordMaterial(password, secretKey, spec, vaultKey)
+            NewVault(vaultKey, quickCopy, material.verifier, material.passwordCopy)
+        } catch (e: PasswordCopyProofException) {
+            if (e.proof != PasswordCopyProof.REOPEN) throw e
+            Log.w(TAG, "The new vault is made without its password copy: ${e.javaClass.simpleName}")
+            NewVault(vaultKey, quickCopy, passwordCheckAlone(password, secretKey), passwordCopy = null)
         }
-        val data = crypto.wrapKey(vaultKey, crypto.getOrCreateLegacyKeystoreKey())
-        return vaultKey to WrappedVaultKey(data, upgradedKeystore = false)
     }
 
-    /** Puts [wrapped] where [unwrapStoredKey] looks for the Keystore key that made it. */
-    private fun AuthChanges.putWrappedVaultKey(wrapped: WrappedVaultKey): AuthChanges {
-        val ct = wrapped.data.ciphertext.encodeBase64()
-        val iv = wrapped.data.iv.encodeBase64()
-        if (wrapped.upgradedKeystore) {
-            putString(SP_WRAPPED_KEY_CT_V2, ct)
-            putString(SP_WRAPPED_KEY_IV_V2, iv)
+    /**
+     * A password check alone, as vaults were made before the password copy: "VALID" sealed
+     * with K from [password] and, when it is not null, [secretKey], a new salt and the
+     * parameters of kdf_version 1, derived as an unlock derives it ([deriveVerifierKey]).
+     */
+    private fun passwordCheckAlone(password: CharArray, secretKey: ByteArray?): String {
+        val salt = crypto.generateSalt()
+        val key = deriveVerifierKey(password, salt, KDF_ARGON2ID, secretKey)
+        return encodeVerifier(salt, crypto.encryptString("VALID", key))
+    }
+
+    /**
+     * Puts what every new vault's save stores: setup complete, the quick copy with
+     * ks_upgraded naming its pair, the password check with its KDF version and, when [vault]
+     * has one, the password copy with the boot stamp of this save. When it has none, the save
+     * removes any password copy and boot stamp that an earlier vault on this phone left, as a
+     * second try of a restore finds them, so the new vault has no password copy at all.
+     */
+    private fun AuthChanges.putNewVault(vault: NewVault): AuthChanges {
+        putBoolean(SP_SETUP_COMPLETE, true)
+        vaultKeyCopies.putQuickCopy(this, vault.quickCopy)
+        putString(SP_PASSWORD_VERIFIER, vault.verifier)
+        putInt(SP_KDF_VERSION, KDF_ARGON2ID)
+        if (vault.passwordCopy != null) {
+            vaultKeyCopies.putPasswordCopy(this, vault.passwordCopy)
+            putString(SP_VK_PW_SINCE, bootStamp.now())
         } else {
-            putString(SP_WRAPPED_KEY_CT, ct)
-            putString(SP_WRAPPED_KEY_IV, iv)
+            remove(SP_VK_PW_COPY)
+            remove(SP_VK_PW_SINCE)
         }
-        return putBoolean(SP_KEYSTORE_UPGRADED, wrapped.upgradedKeystore)
+        return this
     }
 
     /**
@@ -365,35 +423,28 @@ class AuthRepositoryImpl @Inject constructor(
     override suspend fun setupMasterPassword(password: CharArray): AppResult<Unit> =
         runCatchingResult {
             migrationComplete.await()
-            guard.mutex.withLock { createPasswordOnlyVault(password) }
+            guard.mutex.withLock { createPasswordOnlyVault(password, optedOut = false) }
         }
 
     /**
      * Creates and opens a vault that the master password alone protects: all that
-     * [setupMasterPassword] does, and what [setupMasterPasswordOptingOutOfSecretKey]
-     * does first. It does not take the auth lock: its caller holds it.
+     * [setupMasterPassword] does and, with [optedOut], all that
+     * [setupMasterPasswordOptingOutOfSecretKey] does, whose opt-out flag goes in the same
+     * save as the vault. It does not take the auth lock: its caller holds it.
      */
-    private fun createPasswordOnlyVault(password: CharArray) {
+    private fun createPasswordOnlyVault(password: CharArray, optedOut: Boolean) {
         guard.requireWritable()
 
-        val (vaultKey, wrapped) = newWrappedVaultKey()
-
-        val verifierSalt = crypto.generateSalt()
-        val verifierKey = crypto.deriveKeyFromPasswordArgon2id(password, verifierSalt)
-        val verifier = crypto.encryptString("VALID", verifierKey)
+        val vault = newVault(password, secretKey = null)
 
         // The vault opens only after this save reached storage. A save that failed
         // was undone in memory, so setup stays incomplete and the vault stays locked.
-        save(
-            AuthChanges()
-                .putBoolean(SP_SETUP_COMPLETE, true)
-                .putWrappedVaultKey(wrapped)
-                .putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
-                .putInt(SP_KDF_VERSION, KDF_ARGON2ID),
-        )
+        val changes = AuthChanges().putNewVault(vault)
+        if (optedOut) changes.putBoolean(SP_SK_OPTED_OUT, true)
+        save(changes)
 
         password.fill(' ')
-        keyHolder.setKey(vaultKey)
+        keyHolder.setKey(vault.vaultKey)
     }
 
     override suspend fun setupMasterPasswordWithSecretKey(
@@ -408,24 +459,17 @@ class AuthRepositoryImpl @Inject constructor(
             }
 
             // The vault key is random and comes from neither the password nor the
-            // SK; the SK mixes into the verifier only. The wrap is the same as for
-            // every other vault (newWrappedVaultKey), so the unlock path is shared.
-            val (vaultKey, wrapped) = newWrappedVaultKey()
-
-            // Verifier IS SK-aware. K_verifier = Argon2id(MP || SK, salt, Standard
-            // params). New installs land on Argon2id Standard which uses the
+            // SK; the SK mixes into the verifier and the password copy only. The
+            // vault is made as every other vault is (newVault), so the unlock path
+            // is shared.
+            //
+            // Verifier and password copy ARE SK-aware: K = Argon2id(MP || SK, salt,
+            // Standard params). New installs land on Argon2id Standard which uses the
             // KDF_ARGON2ID legacy code in the version int - the SK feature gates
             // off SP_SECRET_KEY_ENABLED rather than off a new KDF version code,
             // so existing recovery and migration paths stay valid (the SK status
             // is a separate dimension from the KDF version dimension).
-            val verifierSalt = crypto.generateSalt()
-            val verifierKey = crypto.deriveKeyFromPasswordWithSecretKeyArgon2id(
-                password = password,
-                secretKey = secretKey,
-                salt = verifierSalt,
-                params = KdfPreset.STANDARD.toKdfParams(),
-            )
-            val verifier = crypto.encryptString("VALID", verifierKey)
+            val vault = newVault(password, secretKey)
 
             // Wrap the SK under a fresh Keystore alias (v1, this being the
             // first SK ever installed on this device) BEFORE committing the
@@ -443,10 +487,7 @@ class AuthRepositoryImpl @Inject constructor(
             // storage.
             save(
                 AuthChanges()
-                    .putBoolean(SP_SETUP_COMPLETE, true)
-                    .putWrappedVaultKey(wrapped)
-                    .putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
-                    .putInt(SP_KDF_VERSION, KDF_ARGON2ID)
+                    .putNewVault(vault)
                     .putBoolean(SP_SECRET_KEY_ENABLED, true)
                     .putString(SP_SECRET_KEY_WRAPPED, wrappedSkBlob)
                     .putInt(SP_SK_ACTIVE_ALIAS_VERSION, skAliasVersion)
@@ -470,7 +511,7 @@ class AuthRepositoryImpl @Inject constructor(
             // vault that opens in the background, then clears it too. Its length
             // check cannot fail here: the length was checked above.
             secretKeyHolder.setBytes(secretKey)
-            keyHolder.setKey(vaultKey)
+            keyHolder.setKey(vault.vaultKey)
         }
     }
 
@@ -478,37 +519,18 @@ class AuthRepositoryImpl @Inject constructor(
         password: CharArray,
     ): AppResult<Unit> = runCatchingResult {
         migrationComplete.await()
-        // One hold of the lock for both saves: the lock is not reentrant, so this
-        // shares createPasswordOnlyVault with setupMasterPassword and does not
-        // call that function.
+        // The lock is not reentrant, so this shares createPasswordOnlyVault with
+        // setupMasterPassword and does not call that function.
         guard.mutex.withLock {
-            // The regular MP-only setup: SETUP_COMPLETE, wrapped vault key, and
-            // verifier in one save. When it fails, it throws, and no opt-out flag
-            // is saved. A separate save then stamps the flag.
-            createPasswordOnlyVault(password)
-            // We do NOT touch SP_SECRET_KEY_ENABLED (left at its default false).
-            // sk_opted_out is metadata-only - it controls the Settings screen
-            // "you opted out" surface and nothing else. A future Enable from
+            // The regular MP-only setup, with the opt-out flag in its one save:
+            // when that save fails, it throws, and neither the vault nor the flag
+            // is saved. We do NOT touch SP_SECRET_KEY_ENABLED (left at its default
+            // false). sk_opted_out is metadata-only - it controls the Settings
+            // screen "you opted out" surface and nothing else. A future Enable from
             // Settings clears this flag (SecretKeySettingsViewModel.enable
             // already does the remove() in its post-success commit).
-            saveSecretKeyOptOut()
+            createPasswordOnlyVault(password, optedOut = true)
         }
-    }
-
-    /**
-     * Saves the opt-out flag after the vault it describes was created and opened. A save
-     * that fails or is refused is logged by class name and does not fail the sign-up: the
-     * guard has then undone it in memory and latched, and Settings shows the Secret Key
-     * as off rather than opted out.
-     */
-    private fun saveSecretKeyOptOut() {
-        val saved = try {
-            guard.commit(AuthChanges().putBoolean(SP_SK_OPTED_OUT, true))
-        } catch (e: AuthFailure) {
-            Log.w(TAG, "Secret Key opt-out not saved: ${e.javaClass.simpleName}")
-            return
-        }
-        if (!saved) Log.w(TAG, "Secret Key opt-out not saved: the save did not reach storage")
     }
 
     override suspend fun setupWithSecretKeyFromBackup(
@@ -522,28 +544,20 @@ class AuthRepositoryImpl @Inject constructor(
                 "Secret Key must be ${SecretKeyHolder.SECRET_KEY_RAW_LENGTH} bytes, was ${secretKey.size}"
             }
 
-            // A new random vault key, wrapped exactly as in
-            // setupMasterPasswordWithSecretKey - SK does not mix into the vault
-            // key, only the verifier. We MUST take the wrap step here (not via
-            // setupMasterPassword) so the wrapped key and verifier are committed
-            // in a single save - the regular setupMasterPassword would write
-            // its own MP-only verifier that the SK-aware unlock path would then
-            // fail to validate against.
-            val (vaultKey, wrapped) = newWrappedVaultKey()
-
-            // SK-aware verifier derivation under Argon2id Standard, matching the
-            // shape produced by setupMasterPasswordWithSecretKey. The backup's
-            // own KDF params have already been used to DECRYPT the backup file;
-            // those params do not need to match this device's verifier params -
-            // the verifier is local to this device.
-            val verifierSalt = crypto.generateSalt()
-            val verifierKey = crypto.deriveKeyFromPasswordWithSecretKeyArgon2id(
-                password = password,
-                secretKey = secretKey,
-                salt = verifierSalt,
-                params = KdfPreset.STANDARD.toKdfParams(),
-            )
-            val verifier = crypto.encryptString("VALID", verifierKey)
+            // A new random vault key, made exactly as in
+            // setupMasterPasswordWithSecretKey (newVault) - SK does not mix into
+            // the vault key, only the verifier and the password copy. We MUST make
+            // the vault here (not via setupMasterPassword) so the wrapped key,
+            // verifier and password copy are committed in a single save - the
+            // regular setupMasterPassword would write its own MP-only verifier
+            // that the SK-aware unlock path would then fail to validate against.
+            //
+            // SK-aware, under Argon2id Standard, matching the shape produced by
+            // setupMasterPasswordWithSecretKey. The backup's own KDF params have
+            // already been used to DECRYPT the backup file; those params do not
+            // need to match this device's verifier params - the verifier is local
+            // to this device.
+            val vault = newVault(password, secretKey)
 
             // Wrap the SK under a fresh local Keystore alias (v1, this being
             // the first SK ever installed on THIS device for THIS vault;
@@ -566,10 +580,7 @@ class AuthRepositoryImpl @Inject constructor(
             // replaces it.
             save(
                 AuthChanges()
-                    .putBoolean(SP_SETUP_COMPLETE, true)
-                    .putWrappedVaultKey(wrapped)
-                    .putString(SP_PASSWORD_VERIFIER, encodeVerifier(verifierSalt, verifier))
-                    .putInt(SP_KDF_VERSION, KDF_ARGON2ID)
+                    .putNewVault(vault)
                     .putBoolean(SP_SECRET_KEY_ENABLED, true)
                     .putString(SP_SECRET_KEY_WRAPPED, wrappedSkBlob)
                     .putInt(SP_SK_ACTIVE_ALIAS_VERSION, skAliasVersion)
@@ -588,7 +599,7 @@ class AuthRepositoryImpl @Inject constructor(
             // can write fresh V5 backups and render the Emergency Kit without a
             // re-unlock. Before setKey, as in setupMasterPasswordWithSecretKey.
             secretKeyHolder.setBytes(secretKey)
-            keyHolder.setKey(vaultKey)
+            keyHolder.setKey(vault.vaultKey)
         }
     }
 
@@ -1298,7 +1309,7 @@ class AuthRepositoryImpl @Inject constructor(
 
     // ── Silent Keystore migration (API >= 28) ─────────────────────────────────
     // For vaults still on the legacy key: made before sign-up switched to the
-    // upgraded key, or whose upgraded key could not be made at sign-up.
+    // upgraded key, or whose upgraded key could not be made or used at sign-up.
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
     private suspend fun migrateKeystoreKey(vaultKey: javax.crypto.SecretKey) {
@@ -1334,8 +1345,8 @@ class AuthRepositoryImpl @Inject constructor(
      * load could destroy the only key that opens the vault. When the load finds no
      * key, this throws and the unlock fails; each unlock calls it before its first
      * save, so nothing has been created, saved or deleted. Only sign-up
-     * ([newWrappedVaultKey]) and the Keystore upgrade ([migrateKeystoreKey]) create
-     * the Keystore keys that wrap the vault key.
+     * ([VaultKeyCopies.sealQuickCopy]) and the Keystore upgrade ([migrateKeystoreKey])
+     * create the Keystore keys that wrap the vault key.
      */
     private fun unwrapStoredKey(): javax.crypto.SecretKey {
         val keystoreUpgraded = authPrefs.getBoolean(SP_KEYSTORE_UPGRADED, false)

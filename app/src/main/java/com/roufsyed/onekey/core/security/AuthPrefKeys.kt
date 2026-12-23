@@ -36,6 +36,8 @@ internal const val SP_WRAPPED_KEY_IV_V2 = "wrapped_key_iv_v2"
 // key of its own; like every value here, the auth store's encryption covers it.
 
 internal const val SP_VK_PW_COPY        = "vk_pw_copy"
+// The boot stamp (BootStamp) of the save that first stored the password copy.
+internal const val SP_VK_PW_SINCE       = "vk_pw_since"
 
 // ── Custom KDF parameters ─────────────────────────────────────────────────
 //

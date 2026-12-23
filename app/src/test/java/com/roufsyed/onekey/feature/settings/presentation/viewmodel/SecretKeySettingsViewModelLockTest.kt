@@ -36,6 +36,7 @@ import com.roufsyed.onekey.feature.secretkey.domain.SecretKeyRotateUseCase
 import com.roufsyed.onekey.feature.secretkey.pdf.EmergencyKitPdfGenerator
 import com.roufsyed.onekey.feature.secretkey.scan.bytesToCanonicalSk
 import com.roufsyed.onekey.feature.secretkey.scan.formatCanonicalSkForPrint
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FakeUnlockSettings
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.Gate
@@ -43,6 +44,7 @@ import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.NoSync
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -521,6 +523,8 @@ class SecretKeySettingsViewModelLockTest {
                 authPrefs = prefs,
                 guard = guard,
                 crypto = crypto,
+                vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
+                bootStamp = FakeBootStamp(context),
                 keyHolder = keyHolder,
                 vaultVersionTracker = VaultVersionTracker(dataStore),
                 syncEngine = NoSync,

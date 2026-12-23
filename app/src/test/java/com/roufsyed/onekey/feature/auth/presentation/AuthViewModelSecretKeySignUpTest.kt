@@ -20,6 +20,7 @@ import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthUiState
 import com.roufsyed.onekey.feature.auth.presentation.viewmodel.AuthViewModel
 import com.roufsyed.onekey.feature.secretkey.scan.canonicalSkToBytes
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FakeUnlockSettings
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.Gate
@@ -29,6 +30,7 @@ import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
 import com.roufsyed.onekey.testing.newAuthViewModel
 import com.roufsyed.onekey.testing.unused
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -348,6 +350,8 @@ class AuthViewModelSecretKeySignUpTest {
             authPrefs = prefs,
             guard = guard,
             crypto = crypto,
+            vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
+            bootStamp = FakeBootStamp(context),
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = NoSync,

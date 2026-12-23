@@ -22,7 +22,7 @@ import javax.inject.Singleton
 private const val ANDROID_KEYSTORE = "AndroidKeyStore"
 
 // Legacy alias - no setUnlockedDeviceRequired. New vaults use it only on API < 28, or
-// when the upgraded key cannot be made at sign-up. Vaults made on it by older versions
+// when the upgraded key cannot be made or used at sign-up. Vaults made on it by older versions
 // move to the upgraded alias at their first master-password unlock on API >= 28.
 internal const val KEYSTORE_ALIAS_V1 = "onekey_master"
 
@@ -111,12 +111,11 @@ open class CryptoManager @Inject constructor() {
      *    propagates to the caller. [AuthRepositoryImpl] wraps the call sites
      *    so the user lands on a setup-failed flow rather than a crash.
      *  - If BOTH attempts fail, the second exception bubbles up. For the V2
-     *    alias, sign-up ([AuthRepositoryImpl.newWrappedVaultKey]) catches it and
-     *    starts the vault on the V1 key, and the migration call site
-     *    ([AuthRepositoryImpl.migrateKeystoreKey]) catches it and keeps the V1
-     *    key for that boot, retrying on the next master-password unlock.
-     *    [VaultKeyCopies.sealQuickCopy] catches it too, and seals on the V1 key
-     *    only where its mode allows.
+     *    alias, [VaultKeyCopies.sealQuickCopy] catches it and seals on the V1
+     *    key only where its mode allows, which at sign-up it always does, and
+     *    the migration call site ([AuthRepositoryImpl.migrateKeystoreKey])
+     *    catches it and keeps the V1 key for that boot, retrying on the next
+     *    master-password unlock.
      *
      * On API < 28 the StrongBox block is skipped entirely (the
      * `setIsStrongBoxBacked` builder method and `StrongBoxUnavailableException`
@@ -200,7 +199,7 @@ open class CryptoManager @Inject constructor() {
 
     // Returns the legacy (v1) key, creating it if absent. Only for sealing a vault key, never
     // for opening one: sign-up wraps new vaults with it on API < 28 (or when the upgraded key
-    // cannot be made), and VaultKeyCopies.sealQuickCopy uses it where its mode allows. A vault
+    // cannot be made or used), and VaultKeyCopies.sealQuickCopy uses it where its mode allows. A vault
     // still waiting for the one-time upgrade migration is read with loadKeystoreKey, never
     // with this: see "Never for opening a stored key" on getOrCreateKeystoreKey.
     // `open` so the sign-up tests can supply a software key: Robolectric has no
@@ -470,9 +469,9 @@ open class CryptoManager @Inject constructor() {
 
     /**
      * A new vault key: 256 random bits. It is never derived from the master password
-     * or the Secret Key, so no salt is kept and nothing on the device lets anyone test
-     * password guesses against it. It only ever rests wrapped by a Keystore key
-     * ([wrapKey]); the master password is checked separately, with Argon2id.
+     * or the Secret Key, so no salt is kept for it. It is stored only in locked copies
+     * ([VaultKeyCopies]): the password copy needs the master password (and the Secret
+     * Key while it is on), and the quick copy opens with a Keystore key alone ([wrapKey]).
      */
     fun generateVaultKey(): SecretKey {
         val raw = ByteArray(VAULT_KEY_BYTES)

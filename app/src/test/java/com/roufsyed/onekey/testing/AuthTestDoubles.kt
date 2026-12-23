@@ -2,7 +2,9 @@ package com.roufsyed.onekey.testing
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import com.roufsyed.onekey.core.security.AuthStoreGuard
+import com.roufsyed.onekey.core.security.BootStamp
 import com.roufsyed.onekey.core.security.CapacitySnapshot
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.DeviceCapacityDetector
@@ -11,6 +13,7 @@ import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V2
 import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.KdfPreset
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
+import com.roufsyed.onekey.core.security.VaultKeyCopies
 import com.roufsyed.onekey.feature.sync.domain.SyncEngine
 import com.roufsyed.onekey.feature.sync.domain.SyncState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,7 +34,8 @@ import javax.crypto.spec.SecretKeySpec
  * file so those tests can share them. Robolectric has no AndroidKeyStore, and
  * Argon2id needs a native library the host JVM lacks, so these stand in for the
  * Keystore keys, the Secret Key wrap and Argon2id. The file also holds a fixed
- * device capacity, two sync engines that never sync (one zeroes what it is
+ * device capacity, a boot stamp that a test sets, the stored copies of the vault
+ * key on those doubles, two sync engines that never sync (one zeroes what it is
  * handed, one keeps it), SharedPreferences whose writes to disk can be made to
  * fail, and a gate that holds a caller part-way through a double.
  */
@@ -135,9 +139,10 @@ internal class Gate(private val place: String) {
  *    moves the alias to the new key and marks the old key unreferenced (`rebind_alias`
  *    in its database.rs).
  *
- * Tests read [keysCreated] and [keyUnder] to see what was done to the keys.
+ * Tests read [keysCreated] and [keyUnder] to see what was done to the keys. Open so that a
+ * test can add a fault of its own.
  */
-internal class TestCrypto : CryptoManager() {
+internal open class TestCrypto : CryptoManager() {
     val pbkdf2Calls = AtomicInteger()
     val argon2idCalls = AtomicInteger()
 
@@ -353,6 +358,22 @@ internal class FixedCapacity(context: Context) : DeviceCapacityDetector(context)
         enabledPresets = setOf(KdfPreset.STANDARD),
     )
 }
+
+/** A boot stamp that a test sets in place of the phone's boot count and clock. */
+internal class FakeBootStamp(context: Context) : BootStamp(context) {
+
+    /** What [now] gives. */
+    @Volatile var stamp: String = "7:3600000"
+
+    override fun now(): String = stamp
+}
+
+/**
+ * The real [VaultKeyCopies] on [prefs] and [crypto], with the API level that the test runs
+ * on, for a phone that has a secure lock screen.
+ */
+internal fun vaultKeyCopiesOn(prefs: SharedPreferences, crypto: CryptoManager): VaultKeyCopies =
+    VaultKeyCopies(prefs, crypto, Build.VERSION.SDK_INT) { true }
 
 internal object NoSync : SyncEngine {
     override val state: StateFlow<SyncState> = MutableStateFlow(SyncState.Idle)

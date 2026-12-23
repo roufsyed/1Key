@@ -38,6 +38,7 @@ internal object AuthKeys {
         SP_WRAPPED_KEY_CT_V2 to AuthKeyType.STRING,
         SP_WRAPPED_KEY_IV_V2 to AuthKeyType.STRING,
         SP_VK_PW_COPY to AuthKeyType.STRING,
+        SP_VK_PW_SINCE to AuthKeyType.STRING,
         SP_KDF_CUSTOM_M to AuthKeyType.INT,
         SP_KDF_CUSTOM_T to AuthKeyType.INT,
         SP_KDF_PENDING_VERSION to AuthKeyType.INT,

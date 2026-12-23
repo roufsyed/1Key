@@ -42,6 +42,7 @@ import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SettingsSearc
 import com.roufsyed.onekey.feature.settings.presentation.viewmodel.SettingsViewModel
 import com.roufsyed.onekey.testing.ComposedActivity
 import com.roufsyed.onekey.testing.ComposedActivity.Companion.FRAME_MILLIS
+import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FakeUnlockSettings
 import com.roufsyed.onekey.testing.FixedCapacity
 import com.roufsyed.onekey.testing.InMemorySkWrapper
@@ -51,6 +52,7 @@ import com.roufsyed.onekey.testing.TestCrypto
 import com.roufsyed.onekey.testing.VaultEntries
 import com.roufsyed.onekey.testing.newAuthViewModel
 import com.roufsyed.onekey.testing.newSettingsViewModel
+import com.roufsyed.onekey.testing.vaultKeyCopiesOn
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -355,6 +357,8 @@ class SettingsDeleteVaultTest {
             authPrefs = prefs,
             guard = guard,
             crypto = crypto,
+            vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
+            bootStamp = FakeBootStamp(context),
             keyHolder = VaultKeyHolder(),
             vaultVersionTracker = VaultVersionTracker(settings),
             syncEngine = NoSync,
