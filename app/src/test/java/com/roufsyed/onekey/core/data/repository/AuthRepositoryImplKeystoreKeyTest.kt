@@ -16,6 +16,8 @@ import com.roufsyed.onekey.core.security.SP_PASSWORD_VERIFIER
 import com.roufsyed.onekey.core.security.SP_PIN_HASH
 import com.roufsyed.onekey.core.security.SP_PIN_KDF_VERSION
 import com.roufsyed.onekey.core.security.SP_PIN_SALT
+import com.roufsyed.onekey.core.security.SP_VK_PW_COPY
+import com.roufsyed.onekey.core.security.SP_VK_PW_SINCE
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT_V2
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_IV
@@ -66,8 +68,13 @@ import java.io.File
  * reads as "no such key". So an unlock that made the key it could not load would, after
  * one temporary Keystore failure, destroy the only key that opens the vault. Instead, an
  * unlock whose Keystore key cannot be loaded fails, and creates, saves and deletes
- * nothing. Sign-up and the move from the legacy key to the upgraded key still create
- * their keys: they are meant to.
+ * nothing. Sign-up, the move from the legacy key to the upgraded key, and the repair of a
+ * quick copy in a master-password unlock whose password copy opened still create their
+ * keys: they are meant to.
+ *
+ * The vaults here have no password copy, as vaults made before it had none, unless a test
+ * says otherwise: a password unlock that opens its password copy does not need the Keystore
+ * key (AuthRepositoryPasswordUnlockTest).
  *
  * Runs the real [AuthRepositoryImpl] on [SimulatedDiskPrefs], which shows the auth store
  * in memory and on disk and counts its saves. Robolectric has no AndroidKeyStore, so
@@ -92,6 +99,7 @@ class AuthRepositoryImplKeystoreKeyTest {
     private lateinit var crypto: TestCrypto
     private lateinit var guard: AuthStoreGuard
     private lateinit var keyHolder: VaultKeyHolder
+    private lateinit var bootStamp: FakeBootStamp
     private lateinit var repo: AuthRepositoryImpl
 
     private val password = "correct horse battery"
@@ -259,9 +267,9 @@ class AuthRepositoryImplKeystoreKeyTest {
         for (vault in Vault.entries) {
             val what = "${vault.label}, ${unlock.label}"
             val vaultKey = newVault(vault)
-            // A password unlock of a vault on the legacy key goes on to the Keystore
-            // upgrade, which is meant to make a key. Here the phone still cannot make the
-            // upgraded key, so any key made would come from opening the vault key.
+            // A password unlock of a vault on the legacy key can go on to move it to the
+            // upgraded key, which is meant to make a key. Here the phone still cannot make
+            // the upgraded key, so any key made would come from opening the vault key.
             crypto.failUpgradedKey = vault.onTheLegacyKey
 
             assertSuccess(what, unlock.attempt())
@@ -291,7 +299,10 @@ class AuthRepositoryImplKeystoreKeyTest {
 
     @Test fun password_unlock_of_a_vault_on_the_legacy_key_still_creates_the_upgraded_key_and_moves_the_vault_to_it() =
         runBlocking {
-            val vaultKey = newVault(Vault.ON_THE_LEGACY_KEY)
+            // The vault has a PIN and its password copy, and the phone has restarted since
+            // the save of that copy: the move waits for both.
+            val vaultKey = newVault(Vault.ON_THE_LEGACY_KEY, withThePasswordCopy = true)
+            bootStamp.stamp = "8:1000"
 
             assertSuccess("password unlock", repo.unlockWithPassword(password.toCharArray()))
 
@@ -302,15 +313,17 @@ class AuthRepositoryImplKeystoreKeyTest {
                 crypto.keysCreated,
             )
             assertStoredVaultKeyOpensWith("after the upgrade", Vault.ON_THE_UPGRADED_KEY)
+            assertFalse("The same save removes the legacy pair", prefs.onDisk().containsKey(SP_WRAPPED_KEY_CT))
+            assertFalse(prefs.onDisk().containsKey(SP_WRAPPED_KEY_IV))
 
-            // The upgrade then deletes the legacy key. That delete goes to the real
-            // AndroidKeyStore, which Robolectric does not have, so it throws and the
-            // repository logs that. The check also shows that keystoreDeletes() sees such
-            // a delete, which the tests of unlocks that must delete nothing rely on.
+            // The upgrade then deletes the legacy key. TestCrypto records that delete and
+            // hands it on to the real AndroidKeyStore, which Robolectric does not have, so
+            // it throws and the repository logs that.
+            assertEquals("The upgrade must try to delete the legacy key", listOf(KEYSTORE_ALIAS_V1), keystoreDeletes())
             assertEquals(
-                "The upgrade must try to delete the legacy key",
+                "and logs the failed delete by its class name",
                 listOf("Legacy vault key delete failed: KeyStoreException"),
-                keystoreDeletes(),
+                ShadowLog.getLogsForTag("AuthRepositoryImpl").map { it.msg }.filter { "delete" in it },
             )
             // The double still holds the key: lose it by hand.
             crypto.loseAlias(KEYSTORE_ALIAS_V1)
@@ -343,10 +356,12 @@ class AuthRepositoryImplKeystoreKeyTest {
      * A new phone with a locked vault of the given kind that has a PIN. Returns the vault
      * key. A vault starts on the legacy key when the upgraded key cannot be made at
      * sign-up. Afterwards the phone can make it, so an unlock that went on to the
-     * Keystore upgrade would show as a key created. The store of the vault from an older
-     * version is then rewritten to what such a version left.
+     * Keystore upgrade would show as a key created. Unless [withThePasswordCopy], the
+     * password copy and its boot stamp are removed, as vaults made before it had none. The
+     * store of the vault from an older version is then rewritten to what such a version
+     * left.
      */
-    private suspend fun newVault(vault: Vault): ByteArray {
+    private suspend fun newVault(vault: Vault, withThePasswordCopy: Boolean = false): ByteArray {
         newPhone()
         crypto.failUpgradedKey = vault.onTheLegacyKey
         assertSuccess("sign-up", repo.setupMasterPassword(password.toCharArray()))
@@ -354,6 +369,12 @@ class AuthRepositoryImplKeystoreKeyTest {
         assertSuccess("PIN setup", repo.setupPin(pin.toCharArray()))
         val vaultKey = keyHolder.requireKey().encoded
         assertSuccess("lock", repo.lock())
+        if (!withThePasswordCopy) {
+            assertTrue(
+                "The removal of the password copy must reach the disk",
+                prefs.edit().remove(SP_VK_PW_COPY).remove(SP_VK_PW_SINCE).commit(),
+            )
+        }
         if (vault == Vault.FROM_AN_OLDER_VERSION) storeAsTheOldestVersionsLeftIt()
         assertEquals("Sign-up must make the one key of a ${vault.label}", listOf(vault.alias), crypto.keysCreated)
         assertEquals(
@@ -402,6 +423,7 @@ class AuthRepositoryImplKeystoreKeyTest {
         crypto = TestCrypto()
         guard = AuthStoreGuard(prefs)
         keyHolder = VaultKeyHolder()
+        bootStamp = FakeBootStamp(context)
         // DataStore creates the file on first write, so it must not exist yet.
         val file = File(tempFolder.root, "keystore_key_test_${phones++}.preferences_pb")
         val dataStore = PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file })
@@ -413,7 +435,7 @@ class AuthRepositoryImplKeystoreKeyTest {
             guard = guard,
             crypto = crypto,
             vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
-            bootStamp = FakeBootStamp(context),
+            bootStamp = bootStamp,
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = NoSync,
@@ -445,14 +467,11 @@ class AuthRepositoryImplKeystoreKeyTest {
     }
 
     /**
-     * What the repository logged about deleting a Keystore key. Robolectric has no
-     * AndroidKeyStore, so a delete that runs throws KeyStoreException, and the repository
-     * logs that it failed. Only a delete that the repository logs shows here: [TestCrypto]
-     * cannot record deletes, because CryptoManager.deleteKeystoreKey is not open. The
-     * Keystore upgrade test checks that such a delete does show.
+     * The alias of every Keystore key delete that the code asked for, as [TestCrypto]
+     * records it, whether or not the delete then failed. The Keystore upgrade test checks
+     * that such a delete does show.
      */
-    private fun keystoreDeletes(): List<String> =
-        ShadowLog.getLogsForTag("AuthRepositoryImpl").map { it.msg }.filter { "delete" in it }
+    private fun keystoreDeletes(): List<String> = crypto.keysDeleted
 
     private fun assertKeystoreKeyNotFound(what: String, result: AppResult<*>, vault: Vault) {
         val error = result as AppResult.Error

@@ -159,11 +159,18 @@ enum class QuickSealMode {
     SIGN_UP,
 
     /**
-     * Every seal after sign-up: the upgraded alias on API 28+, and the legacy alias only below
-     * API 28, or when the phone has no secure lock screen and the upgraded alias failed.
-     * Otherwise the seal fails.
+     * Every seal after sign-up but the move off the legacy alias ([UPGRADE]): the upgraded
+     * alias on API 28+, and the legacy alias only below API 28, or when the phone has no
+     * secure lock screen and the upgraded alias failed. Otherwise the seal fails.
      */
     STRICT,
+
+    /**
+     * The move of a quick copy from the legacy alias to the upgraded alias: the upgraded alias
+     * only, never the legacy alias, whose key the copy being moved still needs. The seal fails
+     * when the upgraded alias gives no proven copy, and below API 28.
+     */
+    UPGRADE,
 }
 
 /** A quick copy sealed and proven by [VaultKeyCopies.sealQuickCopy], in Base64 (NO_WRAP), for [VaultKeyCopies.putQuickCopy]. */
@@ -470,8 +477,9 @@ class VaultKeyCopies internal constructor(
      * Opens the quick copy without ever creating a Keystore key: it only calls
      * [CryptoManager.loadKeystoreKey], never a get-or-create, which would destroy a key that
      * the Keystore had only failed to report. First the pair that ks_upgraded names; when that
-     * one does not open, the other pair, read-only as well. The vault key never changes, so a
-     * pair left from before holds the same key.
+     * one does not open, the other pair, read-only as well. The vault key never changes, and
+     * each set-up removes the pair it does not write, so a pair left from before holds the
+     * same key.
      *
      * For each pair: no ciphertext and no IV is [CopyOpen.Absent]; one without the other, or
      * one that is not Base64, is clearly broken; a GCM tag failure is clearly broken; no key
@@ -542,14 +550,19 @@ class VaultKeyCopies internal constructor(
      *
      * @return the proven copy, for [putQuickCopy].
      * @throws Exception what the last attempt threw, when no alias that [mode] allows gave a
-     *   proven copy.
+     *   proven copy; [IllegalStateException] for [QuickSealMode.UPGRADE] below API 28, where
+     *   it allows none.
      */
     fun sealQuickCopy(vaultKey: SecretKey, mode: QuickSealMode): SealedQuickCopy {
         if (upgradedKeyPossible()) {
             try {
                 return provenQuickCopy(QuickPair.V2, vaultKey, crypto.createUpgradedKeystoreKey())
             } catch (e: Exception) {
-                val legacyAllowed = mode == QuickSealMode.SIGN_UP || !deviceSecure()
+                val legacyAllowed = when (mode) {
+                    QuickSealMode.SIGN_UP -> true
+                    QuickSealMode.STRICT -> !deviceSecure()
+                    QuickSealMode.UPGRADE -> false
+                }
                 Log.w(
                     TAG,
                     "The upgraded quick copy could not be made: ${e.javaClass.simpleName}; " +
@@ -558,6 +571,7 @@ class VaultKeyCopies internal constructor(
                 if (!legacyAllowed) throw e
             }
         }
+        check(mode != QuickSealMode.UPGRADE) { "The upgraded quick copy cannot be made below API 28" }
         return provenQuickCopy(QuickPair.V1, vaultKey, crypto.getOrCreateLegacyKeystoreKey())
     }
 

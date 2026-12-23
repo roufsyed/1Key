@@ -32,7 +32,6 @@ private val KEY_CREDENTIAL_SORT_ORDER = stringPreferencesKey("credential_sort_or
 private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
 private val KEY_SHOW_FAVOURITES = booleanPreferencesKey("show_favourites")
 private val KEY_SHOW_PASSKEYS = booleanPreferencesKey("show_passkeys")
-private val KEY_BIOMETRIC_ENABLED = booleanPreferencesKey("biometric_enabled")
 private val KEY_SCREENSHOTS_ENABLED = booleanPreferencesKey("screenshots_enabled")
 private val KEY_LOCK_TIMEOUT = stringPreferencesKey("lock_timeout") // legacy (read-only for migration)
 private val KEY_BACKGROUND_LOCK_TIMEOUT = stringPreferencesKey("background_lock_timeout")

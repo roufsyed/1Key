@@ -16,7 +16,6 @@ import com.roufsyed.onekey.core.security.AuthChanges
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.KDF_LEGACY_ARGON2ID
 import com.roufsyed.onekey.core.security.KDF_LEGACY_PBKDF2
-import com.roufsyed.onekey.core.security.KEYSTORE_ALIAS_V2
 import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.SP_KDF_VERSION
 import com.roufsyed.onekey.core.security.SP_KEYSTORE_UPGRADED
@@ -52,7 +51,6 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -95,6 +93,7 @@ class AuthRepositoryImplFailedSaveTest {
     private lateinit var prefs: SimulatedDiskPrefs
     private lateinit var crypto: TestCrypto
     private lateinit var dataStore: DataStore<Preferences>
+    private lateinit var bootStamp: FakeBootStamp
     private val scopes = mutableListOf<CoroutineScope>()
 
     // One process; startProcess() replaces them all.
@@ -121,6 +120,7 @@ class AuthRepositoryImplFailedSaveTest {
         context = RuntimeEnvironment.getApplication()
         prefs = SimulatedDiskPrefs()
         crypto = TestCrypto()
+        bootStamp = FakeBootStamp(context)
         val file = File(tempFolder.root, "auth_failed_save_test.preferences_pb")
         dataStore = PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file })
         runBlocking { startProcess() }
@@ -191,7 +191,7 @@ class AuthRepositoryImplFailedSaveTest {
 
     @Test fun unlock_while_latched_opens_the_vault_but_upgrades_nothing() = runBlocking {
         // A vault on the legacy Keystore key with a PBKDF2 password check: an unlock
-        // would normally upgrade both.
+        // would normally upgrade the check.
         crypto.failUpgradedKey = true
         assertSuccess(repo.setupMasterPassword(password.toCharArray()))
         val vaultKey = keyHolder.requireKey().encoded
@@ -207,7 +207,6 @@ class AuthRepositoryImplFailedSaveTest {
         assertArrayEquals(vaultKey, keyHolder.requireKey().encoded)
         assertEquals("Nothing may be saved while the guard is latched", before, prefs.all)
         assertEquals("No Argon2id work for the password check upgrade", argon2idCalls, crypto.argon2idCalls.get())
-        assertNull("No upgraded Keystore key may be made", crypto.loadKeystoreKey(KEYSTORE_ALIAS_V2))
         assertTrue("No sync", sync.calls.isEmpty())
     }
 
@@ -268,6 +267,7 @@ class AuthRepositoryImplFailedSaveTest {
         val vaultKey = keyHolder.requireKey().encoded
         crypto.failUpgradedKey = false
         assertSuccess(repo.lock())
+        readyForTheMove()
         val before = prefs.all
         prefs.failNextCommit()
 
@@ -295,6 +295,7 @@ class AuthRepositoryImplFailedSaveTest {
         assertSuccess(repo.setupMasterPassword(password.toCharArray()))
         crypto.failUpgradedKey = false
         assertSuccess(repo.lock())
+        readyForTheMove()
         // Stands in for another thread whose save fails after the upgrade save reached
         // storage and before the legacy key delete.
         var armed = true
@@ -592,7 +593,7 @@ class AuthRepositoryImplFailedSaveTest {
             guard = guard,
             crypto = crypto,
             vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
-            bootStamp = FakeBootStamp(context),
+            bootStamp = bootStamp,
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,
@@ -602,6 +603,16 @@ class AuthRepositoryImplFailedSaveTest {
             appScope = appScope,
         )
         appScope.coroutineContext.job.children.toList().forEach { it.join() }
+    }
+
+    /**
+     * Readies a vault on the legacy Keystore key for the move to the upgraded key at its next
+     * password unlock: biometric unlock on, and a later boot than the save of its password
+     * copy.
+     */
+    private suspend fun readyForTheMove() {
+        dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = true }
+        bootStamp.stamp = "8:1000"
     }
 
     /** Restarts the process: memory is read again from the disk. */

@@ -40,6 +40,8 @@ import com.roufsyed.onekey.core.security.SP_SK_PENDING_STARTED_AT
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_TRANSITION_TYPE
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_VERIFIER
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_WRAPPED
+import com.roufsyed.onekey.core.security.SP_VK_PW_COPY
+import com.roufsyed.onekey.core.security.SP_VK_PW_SINCE
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT_V2
 import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_IV
@@ -139,6 +141,7 @@ class AuthRepositoryImplLockTest {
     private lateinit var prefs: SimulatedDiskPrefs
     private lateinit var crypto: TestCrypto
     private lateinit var dataStore: DataStore<Preferences>
+    private lateinit var bootStamp: FakeBootStamp
 
     /** Holds a caller at its read of [dataStore]: the first thing the repository's start-up work does. */
     private lateinit var dataStoreReads: Gate
@@ -236,9 +239,16 @@ class AuthRepositoryImplLockTest {
 
         /**
          * On the legacy Keystore key, with PBKDF2 checks and the vault salt that older versions
-         * kept: the start-up work and every upgrade inside an unlock have something to save.
+         * kept: the start-up work and the upgrades of the password check and the PIN check
+         * inside an unlock have something to save.
          */
         FROM_AN_OLDER_VERSION("vault from an older version"),
+
+        /**
+         * On the legacy Keystore key with its password copy, in a later boot than the save of
+         * that copy: the password unlock moves it to the upgraded key, as the vault has a PIN.
+         */
+        ON_THE_LEGACY_KEY("vault on the legacy Keystore key"),
 
         /** Started with what an interrupted change left staged, so the start has it to roll back. */
         WITH_AN_INTERRUPTED_CHANGE("vault with an interrupted change"),
@@ -354,11 +364,13 @@ class AuthRepositoryImplLockTest {
         // The doubles saw each kind of step, among them the upgrades that an unlock of an older
         // vault saves after its check.
         val older = Vault.FROM_AN_OLDER_VERSION.label
+        val onTheLegacyKey = Vault.ON_THE_LEGACY_KEY.label
         val passwordOnly = Vault.PASSWORD_ONLY.label
         val stepsThatMustHaveRun = listOf(
             "$older: unlockWithPassword: a save of $SP_PASSWORD_VERIFIER",
-            "$older: unlockWithPassword: a Keystore key created under $KEYSTORE_ALIAS_V2",
-            "$older: unlockWithPassword: a save of $SP_KEYSTORE_UPGRADED",
+            "$older: unlockWithPassword: a save of $SP_VK_PW_COPY",
+            "$onTheLegacyKey: unlockWithPassword: a Keystore key created under $KEYSTORE_ALIAS_V2",
+            "$onTheLegacyKey: unlockWithPassword: a save of $SP_KEYSTORE_UPGRADED",
             "$older: unlockWithPin: a save of $SP_PIN_HASH",
             "$passwordOnly: changePassword: a save to the DataStore",
             "$passwordOnly: resetVault: a clear of the auth store",
@@ -581,15 +593,15 @@ class AuthRepositoryImplLockTest {
     }
 
     @Test fun a_strength_change_and_an_unlock_never_overlap_in_either_order() {
-        // A password unlock of a vault that is still on the legacy Keystore key has a save of
-        // its own to make: it moves the vault to the upgraded key. That save must not land
-        // between the two saves of a strength change, and the saves of a strength change must
-        // not land around it. So the first of the two is held twice, each time on a new such
-        // vault: in its key derivation, where it has taken the lock, and in its last save,
-        // where it must still have it. Held either way, the second must wait with none of its
-        // work done, and both must finish once the first is let go.
+        // A password unlock of a vault that has no password copy yet has a save of its own to
+        // make: it seals one. That save must not land between the two saves of a strength
+        // change, and the saves of a strength change must not land around it. So the first of
+        // the two is held twice, each time on a new such vault: in its key derivation, where
+        // it has taken the lock, and in its last save, where it must still have it. Held
+        // either way, the second must wait with none of its work done, and both must finish
+        // once the first is let go.
         val lastSaveOf = mapOf(
-            EntryPoint.PASSWORD_UNLOCK to SP_KEYSTORE_UPGRADED,
+            EntryPoint.PASSWORD_UNLOCK to SP_VK_PW_COPY,
             // Of the two saves of a strength change, only the second saves the strength.
             EntryPoint.STRENGTH_CHANGE to SP_KDF_VERSION,
         )
@@ -598,11 +610,13 @@ class AuthRepositoryImplLockTest {
             EntryPoint.PASSWORD_UNLOCK to EntryPoint.STRENGTH_CHANGE,
         )
         for ((first, second) in orders) {
-            newVault(onTheLegacyKey = true)
+            newVault()
+            removeThePasswordCopy()
             assertTheSecondWaitsUntilTheFirstHasFinished(first, second)
             assertBothHaveDoneTheirWork("${first.label}, held in its key derivation, then ${second.label}")
 
-            newVault(onTheLegacyKey = true)
+            newVault()
+            removeThePasswordCopy()
             val atItsLastSave = Gate("the last save of the ${first.label}")
             prefs.registerOnSharedPreferenceChangeListener { _, key ->
                 if (key == lastSaveOf.getValue(first)) atItsLastSave.pass()
@@ -843,13 +857,13 @@ class AuthRepositoryImplLockTest {
     }
 
     /**
-     * After a strength change and a password unlock of a vault on the legacy Keystore key have
-     * both finished: the new strength is saved, the vault is on the upgraded key, and nothing
+     * After a strength change and a password unlock of a vault without a password copy have
+     * both finished: the new strength is saved, the vault has a password copy, and nothing
      * stays staged.
      */
     private fun assertBothHaveDoneTheirWork(what: String) {
         assertEquals("$what: the new strength", KDF_V3_CUSTOM, prefs.onDisk()[SP_KDF_VERSION])
-        assertEquals("$what: the vault must be on the upgraded key", true, prefs.onDisk()[SP_KEYSTORE_UPGRADED])
+        assertTrue("$what: the vault must have a password copy", prefs.onDisk().containsKey(SP_VK_PW_COPY))
         assertEquals("$what: nothing may stay staged", emptySet<String>(), prefs.onDisk().keys intersect PENDING_AUTH_KEYS)
     }
 
@@ -950,7 +964,7 @@ class AuthRepositoryImplLockTest {
             Vault.FROM_A_BACKUP -> succeeds("setupWithSecretKeyFromBackup") {
                 repo.setupWithSecretKeyFromBackup(password.toCharArray(), secretKey.copyOf())
             }
-            Vault.FROM_AN_OLDER_VERSION -> {
+            Vault.FROM_AN_OLDER_VERSION, Vault.ON_THE_LEGACY_KEY -> {
                 crypto.failUpgradedKey = true
                 succeeds("setupMasterPassword") { repo.setupMasterPassword(password.toCharArray()) }
                 crypto.failUpgradedKey = false
@@ -969,6 +983,7 @@ class AuthRepositoryImplLockTest {
                 // Not waited for: the recovery of this start runs beside the first calls.
                 restart(waitForStartUp = false)
             }
+            Vault.ON_THE_LEGACY_KEY -> bootStamp.stamp = "8:1000" // the phone restarted
             else -> Unit
         }
     }
@@ -1019,19 +1034,17 @@ class AuthRepositoryImplLockTest {
         }
     }
 
-    /**
-     * A new phone with a locked password-only vault that has a PIN, and 1Key running on it.
-     * With [onTheLegacyKey] the vault is on the legacy Keystore key, as sign-up leaves it on a
-     * phone that cannot make the upgraded key; the phone can make that key afterwards, so the
-     * next password unlock moves the vault to it.
-     */
-    private fun newVault(onTheLegacyKey: Boolean = false) {
+    /** A new phone with a locked password-only vault that has a PIN, and 1Key running on it. */
+    private fun newVault() {
         newPhone()
-        crypto.failUpgradedKey = onTheLegacyKey
         assertSuccess("sign-up", finishes("sign-up") { repo.setupMasterPassword(password.toCharArray()) })
-        crypto.failUpgradedKey = false
         assertSuccess("PIN setup", finishes("PIN setup") { repo.setupPin(pin.toCharArray()) })
         assertSuccess("lock", finishes("lock") { repo.lock() })
+    }
+
+    /** Removes the password copy and its boot stamp, as a vault made before the password copy has neither. */
+    private fun removeThePasswordCopy() {
+        assertTrue(prefs.edit().remove(SP_VK_PW_COPY).remove(SP_VK_PW_SINCE).commit())
     }
 
     /** A new phone, with nothing stored and an empty Keystore, and 1Key started on it. */
@@ -1039,6 +1052,7 @@ class AuthRepositoryImplLockTest {
         prefs = SimulatedDiskPrefs()
         crypto = TestCrypto()
         crypto.onKeyGenerated = { alias -> noteWork("a Keystore key created under $alias") }
+        bootStamp = FakeBootStamp(context)
         // DataStore creates the file on first write, so it must not exist yet.
         val file = File(tempFolder.root, "auth_lock_test_${phones++}.preferences_pb")
         dataStoreReads = Gate("a read of the DataStore")
@@ -1081,7 +1095,7 @@ class AuthRepositoryImplLockTest {
             guard = guard,
             crypto = crypto,
             vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
-            bootStamp = FakeBootStamp(context),
+            bootStamp = bootStamp,
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,

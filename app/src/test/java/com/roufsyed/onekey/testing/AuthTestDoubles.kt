@@ -139,8 +139,8 @@ internal class Gate(private val place: String) {
  *    moves the alias to the new key and marks the old key unreferenced (`rebind_alias`
  *    in its database.rs).
  *
- * Tests read [keysCreated] and [keyUnder] to see what was done to the keys. Open so that a
- * test can add a fault of its own.
+ * Tests read [keysCreated], [keysDeleted] and [keyUnder] to see what was done to the keys.
+ * Open so that a test can add a fault of its own.
  */
 internal open class TestCrypto : CryptoManager() {
     val pbkdf2Calls = AtomicInteger()
@@ -184,9 +184,18 @@ internal open class TestCrypto : CryptoManager() {
     private val keys = HashMap<String, SecretKey>()
     private val falselyMissing = HashSet<String>()
     private val created = ArrayList<String>()
+    private val deleted = ArrayList<String>()
 
     /** The alias of every Keystore key generated so far, in order. */
     val keysCreated: List<String> get() = synchronized(keystoreLock) { created.toList() }
+
+    /**
+     * The alias of every Keystore key delete asked for so far, in order. Each delete then goes
+     * on to [CryptoManager.deleteKeystoreKey], which throws KeyStoreException here, as
+     * Robolectric has no AndroidKeyStore: the caller sees a delete that failed, and the key
+     * stays under its alias.
+     */
+    val keysDeleted: List<String> get() = synchronized(keystoreLock) { deleted.toList() }
 
     /** The key that [alias] holds, whatever a load would report; null when it holds none. */
     fun keyUnder(alias: String): SecretKey? = synchronized(keystoreLock) { keys[alias] }
@@ -215,6 +224,11 @@ internal open class TestCrypto : CryptoManager() {
     }
 
     override fun loadKeystoreKey(alias: String): SecretKey? = synchronized(keystoreLock) { reportedKey(alias) }
+
+    override fun deleteKeystoreKey(alias: String) {
+        synchronized(keystoreLock) { deleted += alias }
+        super.deleteKeystoreKey(alias)
+    }
 
     /**
      * Returns the key that a load of [alias] reports, and generates one when the load
@@ -359,7 +373,10 @@ internal class FixedCapacity(context: Context) : DeviceCapacityDetector(context)
     )
 }
 
-/** A boot stamp that a test sets in place of the phone's boot count and clock. */
+/**
+ * A boot stamp that a test sets in place of the phone's boot count and clock.
+ * [BootStamp.isLaterBoot] compares with it too, as it reads this moment through [now].
+ */
 internal class FakeBootStamp(context: Context) : BootStamp(context) {
 
     /** What [now] gives. */

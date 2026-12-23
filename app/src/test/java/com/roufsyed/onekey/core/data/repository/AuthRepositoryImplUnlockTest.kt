@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.model.isWrongCredential
@@ -24,6 +25,8 @@ import com.roufsyed.onekey.core.security.SP_PIN_HASH
 import com.roufsyed.onekey.core.security.SP_PIN_KDF_VERSION
 import com.roufsyed.onekey.core.security.SP_PIN_SALT
 import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
+import com.roufsyed.onekey.core.security.SP_VK_PW_COPY
+import com.roufsyed.onekey.core.security.SP_VK_PW_SINCE
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
@@ -71,8 +74,9 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * A master-password unlock opens the vault only after every step that can fail has run: the
- * password check, the open of the stored vault key, and the upgrades of an older vault, whose
- * failure never fails the unlock. Then the Secret Key holder gets the Secret Key and the key
+ * password check, the open of the stored copies of the vault key, and the one save of the
+ * upgrades of an older vault, whose failure never fails the unlock. Then the Secret Key holder
+ * gets the Secret Key and the key
  * holder the vault key. So the result and the vault agree: the unlock either succeeds with the
  * vault open, or fails with nothing open. Nothing that comes after the vault opens can fail it,
  * the start of the sync included.
@@ -126,6 +130,7 @@ class AuthRepositoryImplUnlockTest {
     private lateinit var prefs: SimulatedDiskPrefs
     private lateinit var crypto: TestCrypto
     private lateinit var dataStore: DataStore<Preferences>
+    private lateinit var bootStamp: FakeBootStamp
     private val scopes = mutableListOf<CoroutineScope>()
     private var devices = 0
 
@@ -259,14 +264,17 @@ class AuthRepositoryImplUnlockTest {
         for (withASecretKey in listOf(false, true)) {
             val what = if (withASecretKey) "vault with a Secret Key" else "password-only vault"
             newDevice()
-            // Both on the legacy Keystore key, and the password-only one also with the PBKDF2
-            // password check of older versions: its unlock has both upgrades to make, and the
-            // unlock of the other the Keystore one.
+            // Both on the legacy Keystore key, ready for the move to the upgraded key. The
+            // password-only one also has the PBKDF2 password check of older versions: its
+            // unlock upgrades that check, with a new password copy, and leaves the move to a
+            // later unlock, as no password copy opened in this one. The unlock of the other
+            // makes the move.
             val vaultKey = if (withASecretKey) {
                 lockedVaultWithASecretKey(onTheLegacyKey = true)
             } else {
                 lockedPasswordOnlyVault(onTheLegacyKey = true, withAPbkdf2Check = true)
             }
+            readyForTheMove()
             val steps = CopyOnWriteArrayList<String>()
             fun note(step: String) {
                 steps += "$step: vault open ${keyHolder.isUnlocked()}, Secret Key held ${skHolder.isPresent()}"
@@ -279,13 +287,21 @@ class AuthRepositoryImplUnlockTest {
             val result = repo.unlockWithPassword(password.toCharArray())
 
             assertOpened(what, result, vaultKey, withASecretKey)
-            val expected = buildList {
-                if (!withASecretKey) add("a save of $SP_PASSWORD_VERIFIER: vault open false, Secret Key held false")
-                add("a Keystore key created under $KEYSTORE_ALIAS_V2: vault open false, Secret Key held false")
-                add("a save of $SP_KEYSTORE_UPGRADED: vault open false, Secret Key held false")
+            val expected = if (withASecretKey) {
+                listOf(
+                    "a Keystore key created under $KEYSTORE_ALIAS_V2: vault open false, Secret Key held false",
+                    "a save of $SP_KEYSTORE_UPGRADED: vault open false, Secret Key held false",
+                )
+            } else {
+                listOf("a save of $SP_PASSWORD_VERIFIER: vault open false, Secret Key held false")
             }
             assertEquals("$what: the upgrades must run before the vault opens", expected, steps)
-            assertEquals("$what: the upgrades must be saved", true, prefs.onDisk()[SP_KEYSTORE_UPGRADED])
+            if (withASecretKey) {
+                assertEquals("$what: the move must be saved", true, prefs.onDisk()[SP_KEYSTORE_UPGRADED])
+            } else {
+                // KDF_LEGACY_ARGON2ID is the code the upgrade saves for an Argon2id check.
+                assertEquals("$what: the upgrade must be saved", KDF_LEGACY_ARGON2ID, prefs.onDisk()[SP_KDF_VERSION])
+            }
         }
     }
 
@@ -303,22 +319,33 @@ class AuthRepositoryImplUnlockTest {
                 lockedPasswordOnlyVault(withAPbkdf2Check = true).also { prefs.failNextCommit() }
             },
             Case("the save of the Keystore upgrade fails", withASecretKey = false, aSaveFails = true) {
-                lockedPasswordOnlyVault(onTheLegacyKey = true).also { prefs.failNextCommit() }
+                lockedPasswordOnlyVault(onTheLegacyKey = true).also {
+                    readyForTheMove()
+                    prefs.failNextCommit()
+                }
             },
             Case(
                 "the save of the Keystore upgrade fails on a vault with a Secret Key",
                 withASecretKey = true,
                 aSaveFails = true,
             ) {
-                lockedVaultWithASecretKey(onTheLegacyKey = true).also { prefs.failNextCommit() }
+                lockedVaultWithASecretKey(onTheLegacyKey = true).also {
+                    readyForTheMove()
+                    prefs.failNextCommit()
+                }
             },
-            // The first save fails, and the guard then refuses the second upgrade.
-            Case("both upgrades fail", withASecretKey = false, aSaveFails = true) {
-                lockedPasswordOnlyVault(onTheLegacyKey = true, withAPbkdf2Check = true)
-                    .also { prefs.failNextCommit() }
+            // A vault from before the password copy, whose unlock seals one.
+            Case("the save of a new password copy fails", withASecretKey = false, aSaveFails = true) {
+                lockedPasswordOnlyVault().also {
+                    assertTrue(prefs.edit().remove(SP_VK_PW_COPY).remove(SP_VK_PW_SINCE).commit())
+                    prefs.failNextCommit()
+                }
             },
             Case("no upgraded Keystore key can be made", withASecretKey = false, aSaveFails = false) {
-                lockedPasswordOnlyVault(onTheLegacyKey = true).also { crypto.failUpgradedKey = true }
+                lockedPasswordOnlyVault(onTheLegacyKey = true).also {
+                    readyForTheMove()
+                    crypto.failUpgradedKey = true
+                }
             },
         )
         for (case in cases) {
@@ -458,11 +485,12 @@ class AuthRepositoryImplUnlockTest {
                     crypto.onDerivation = { throw IllegalStateException("Argon2id failed") }
                 },
                 Case(
-                    "the stored vault key cannot be opened",
+                    "no stored copy of the vault key opens",
                     "V2 Keystore key not found - vault may need repair",
                     secretKeyReads = 1,
                     theReadThrows = false,
                 ) {
+                    assertTrue(prefs.edit().remove(SP_VK_PW_COPY).remove(SP_VK_PW_SINCE).commit())
                     crypto.loseAlias(KEYSTORE_ALIAS_V2)
                 },
             )
@@ -904,20 +932,22 @@ class AuthRepositoryImplUnlockTest {
             val lockedVault: suspend () -> ByteArray,
         )
         val cases = listOf(
-            // Both upgrades of an older vault are due: the PBKDF2 password check, and the legacy
-            // Keystore key, for which the upgrade makes a new Keystore key and deletes the old one.
+            // The upgrade of the PBKDF2 password check is due, with a new password copy.
             Case("an older password-only vault", withASecretKey = false) {
                 lockedPasswordOnlyVault(onTheLegacyKey = true, withAPbkdf2Check = true)
             },
-            // The Keystore upgrade is due, and the password check reads the Secret Key, which
-            // must then not go into its holder.
+            // The move off the legacy Keystore key is due, which makes a new Keystore key and
+            // deletes the old one, and the password check reads the Secret Key, which must then
+            // not go into its holder.
             Case("an older vault with a Secret Key", withASecretKey = true) {
                 lockedVaultWithASecretKey(onTheLegacyKey = true)
             },
         )
         for (case in cases) {
             newDevice()
-            val heldKey = openWithAnotherKey(case.lockedVault())
+            val storedVaultKey = case.lockedVault()
+            readyForTheMove()
+            val heldKey = openWithAnotherKey(storedVaultKey)
             val before = deviceState()
             val typed = password.toCharArray()
 
@@ -962,18 +992,21 @@ class AuthRepositoryImplUnlockTest {
             class Case(
                 val what: String,
                 val withASecretKey: Boolean,
+                /** Whether the unlock moves the vault to the upgraded Keystore key. */
+                val moves: Boolean,
                 /** Makes the locked vault; returns its vault key. */
                 val lockedVault: suspend () -> ByteArray,
             )
             val cases = listOf(
-                // Both upgrades of an older vault are due: the PBKDF2 password check, and the legacy
-                // Keystore key.
-                Case("an older password-only vault", withASecretKey = false) {
+                // The upgrade of the PBKDF2 password check is due. The move off the legacy
+                // Keystore key waits for an unlock whose password copy opened.
+                Case("an older password-only vault", withASecretKey = false, moves = false) {
                     lockedPasswordOnlyVault(onTheLegacyKey = true, withAPbkdf2Check = true)
                 },
-                // The Keystore upgrade is due. The encrypted export checks the master password before
-                // it runs, and needs that check to fill the Secret Key holder.
-                Case("an older vault with a Secret Key", withASecretKey = true) {
+                // The move off the legacy Keystore key is due. The encrypted export checks the
+                // master password before it runs, and needs that check to fill the Secret Key
+                // holder.
+                Case("an older vault with a Secret Key", withASecretKey = true, moves = true) {
                     lockedVaultWithASecretKey(onTheLegacyKey = true)
                 },
             )
@@ -981,6 +1014,7 @@ class AuthRepositoryImplUnlockTest {
                 val what = "${case.what}: a password unlock while the vault is open"
                 newDevice()
                 val vaultKey = case.lockedVault()
+                readyForTheMove()
                 // A biometric unlock opens the vault without any upgrade, and its read of the Secret
                 // Key fails, so the vault is open with an empty Secret Key holder (owner decision
                 // D7-A).
@@ -1001,13 +1035,13 @@ class AuthRepositoryImplUnlockTest {
                     )
                 }
                 assertEquals(
-                    "$what: the Keystore upgrade must still be saved",
-                    true,
+                    "$what: the move to the upgraded Keystore key must still be saved",
+                    case.moves,
                     prefs.onDisk()[SP_KEYSTORE_UPGRADED],
                 )
                 assertEquals(
                     "$what: with the upgraded Keystore key that it made",
-                    listOf(KEYSTORE_ALIAS_V1, KEYSTORE_ALIAS_V2),
+                    if (case.moves) listOf(KEYSTORE_ALIAS_V1, KEYSTORE_ALIAS_V2) else listOf(KEYSTORE_ALIAS_V1),
                     crypto.keysCreated,
                 )
                 val handed = sync.handed.single()
@@ -1050,10 +1084,12 @@ class AuthRepositoryImplUnlockTest {
                 val what = "a ${unlock.label} while the vault is open"
                 newDevice()
                 if (unlock == AnyUnlock.PASSWORD) {
-                    // On the legacy Keystore key, the password unlock makes the Keystore upgrade
-                    // after it compared the stored vault key with the key held and before it fills
-                    // the Secret Key holder. The lock comes as the upgrade makes its Keystore key.
+                    // On the legacy Keystore key and ready for the move, the password unlock
+                    // moves the vault to the upgraded key after it compared the stored copies
+                    // with the key held and before it fills the Secret Key holder. The lock
+                    // comes as the move makes its Keystore key.
                     lockedVaultWithASecretKey(onTheLegacyKey = true)
+                    readyForTheMove()
                     assertTrue("$what: the first unlock", repo.unlockWithBiometric() is AppResult.Success)
                     crypto.onKeyGenerated = { lockDuringTheUnlock() }
                 } else {
@@ -1220,6 +1256,7 @@ class AuthRepositoryImplUnlockTest {
 
     @Test fun a_failure_after_the_right_password_or_pin_matched_is_not_a_wrong_credential() = runBlocking {
         lockedVaultWithAPin()
+        assertTrue(prefs.edit().remove(SP_VK_PW_COPY).remove(SP_VK_PW_SINCE).commit())
         crypto.loseAlias(KEYSTORE_ALIAS_V2)
         val lostKeyText = "V2 Keystore key not found - vault may need repair"
         val unlocks = listOf(
@@ -1227,7 +1264,7 @@ class AuthRepositoryImplUnlockTest {
             Check("PIN unlock") { repo.unlockWithPin(pin.toCharArray()) },
         )
         for (unlock in unlocks) {
-            assertNotAWrongCredential("${unlock.what}, the stored vault key is lost", unlock.attempt(), lostKeyText)
+            assertNotAWrongCredential("${unlock.what}, the stored copies are lost", unlock.attempt(), lostKeyText)
             assertFalse("${unlock.what}: the vault must stay locked", keyHolder.isUnlocked())
         }
 
@@ -1336,7 +1373,7 @@ class AuthRepositoryImplUnlockTest {
      * Signs up a vault with a Secret Key through the repository, locks it and returns its
      * vault key. With [onTheLegacyKey] the vault is on the legacy Keystore key, as sign-up
      * leaves it on a phone that cannot make the upgraded key; the phone can make that key
-     * afterwards, so the next password unlock moves the vault to it.
+     * afterwards, so a password unlock moves the vault to it once [readyForTheMove] has run.
      */
     private suspend fun lockedVaultWithASecretKey(onTheLegacyKey: Boolean = false): ByteArray {
         crypto.failUpgradedKey = onTheLegacyKey
@@ -1374,6 +1411,16 @@ class AuthRepositoryImplUnlockTest {
         assertTrue("PIN setup: expected success, got $pinSetup", pinSetup is AppResult.Success)
         if (withAPbkdf2Pin) usePbkdf2PinCheck()
         return lockForTheTest()
+    }
+
+    /**
+     * Readies a vault on the legacy Keystore key for the move to the upgraded key at its next
+     * password unlock: biometric unlock on, and a later boot than the save of its password
+     * copy.
+     */
+    private suspend fun readyForTheMove() {
+        dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = true }
+        bootStamp.stamp = "8:1000"
     }
 
     /** Locks the vault and returns its key. What the doubles saw so far is forgotten. */
@@ -1655,6 +1702,7 @@ class AuthRepositoryImplUnlockTest {
     private suspend fun newDevice() {
         prefs = SimulatedDiskPrefs()
         crypto = TestCrypto()
+        bootStamp = FakeBootStamp(context)
         // DataStore creates the file on first write, so it must not exist yet.
         val file = File(tempFolder.root, "auth_unlock_test_${devices++}.preferences_pb")
         dataStore = PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file })
@@ -1684,7 +1732,7 @@ class AuthRepositoryImplUnlockTest {
             guard = guard,
             crypto = crypto,
             vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
-            bootStamp = FakeBootStamp(context),
+            bootStamp = bootStamp,
             keyHolder = keyHolder,
             vaultVersionTracker = VaultVersionTracker(dataStore),
             syncEngine = sync,

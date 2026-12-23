@@ -71,6 +71,7 @@ class AuthRepositoryImplVaultKeyTest {
     private lateinit var crypto: TestCrypto
     private lateinit var guard: AuthStoreGuard
     private lateinit var skWrapper: InMemorySkWrapper
+    private lateinit var bootStamp: FakeBootStamp
     private val scopes = mutableListOf<CoroutineScope>()
 
     private val password = "correct horse battery"
@@ -86,6 +87,7 @@ class AuthRepositoryImplVaultKeyTest {
         crypto = TestCrypto()
         guard = AuthStoreGuard(prefs)
         skWrapper = InMemorySkWrapper(prefs, guard)
+        bootStamp = FakeBootStamp(context)
     }
 
     @After fun tearDown() {
@@ -138,6 +140,15 @@ class AuthRepositoryImplVaultKeyTest {
         assertFalse("Starts on the legacy key", prefs.getBoolean("ks_upgraded", true))
         assertTrue(prefs.contains("wrapped_key_ct"))
 
+        // The move to the upgraded key waits for a later boot than the save of the password
+        // copy, and for PIN or biometric unlock to be on.
+        dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = true }
+        crypto.failUpgradedKey = false
+        assertUnlocksToTheSameKey(repo, holder)
+        assertFalse("No move in the boot of the sign-up", prefs.getBoolean("ks_upgraded", true))
+
+        bootStamp.stamp = "8:1000" // the phone restarted
+        crypto.failUpgradedKey = true
         assertUnlocksToTheSameKey(repo, holder) // the upgrade fails again, quietly
         assertFalse(prefs.getBoolean("ks_upgraded", true))
 
@@ -173,7 +184,8 @@ class AuthRepositoryImplVaultKeyTest {
 
     @Test fun an_older_vault_still_unlocks_to_its_own_key_once_the_salt_is_gone() = runBlocking {
         // The vault an older version left: its key made with PBKDF2 from the password,
-        // wrapped by the legacy Keystore key, with the salt kept beside it.
+        // wrapped by the legacy Keystore key, with the salt kept beside it, and no password
+        // copy.
         assertSuccess(repo().setupMasterPassword(password.toCharArray()))
         val salt = crypto.generateSalt()
         val oldKey = CryptoManager().deriveKeyFromPassword(password.toCharArray(), salt)
@@ -185,6 +197,8 @@ class AuthRepositoryImplVaultKeyTest {
             .putBoolean("ks_upgraded", false)
             .remove("wrapped_key_ct_v2")
             .remove("wrapped_key_iv_v2")
+            .remove("vk_pw_copy")
+            .remove("vk_pw_since")
             .commit()
 
         // The app starts again on the new version.
@@ -193,7 +207,14 @@ class AuthRepositoryImplVaultKeyTest {
 
         assertFalse("The salt must be gone", prefs.contains("vault_salt"))
         assertArrayEquals("The vault key must not change", oldKey.encoded, holder.requireKey().encoded)
-        assertTrue("The password unlock moves it to the upgraded key", prefs.getBoolean("ks_upgraded", false))
+        assertTrue("The password unlock adds the password copy", prefs.contains("vk_pw_copy"))
+        assertFalse("and keeps the quick copy on the legacy key", prefs.getBoolean("ks_upgraded", true))
+
+        // The next start opens the vault with that password copy as well.
+        holder.lock()
+        prefs.edit().remove("wrapped_key_ct").remove("wrapped_key_iv").commit()
+        assertSuccess(repo(holder).unlockWithPassword(password.toCharArray()))
+        assertArrayEquals("The password copy holds the same key", oldKey.encoded, holder.requireKey().encoded)
     }
 
     @Test fun a_salt_in_the_oldest_store_is_not_carried_over() = runBlocking {
@@ -237,7 +258,7 @@ class AuthRepositoryImplVaultKeyTest {
         guard = guard,
         crypto = crypto,
         vaultKeyCopies = vaultKeyCopiesOn(prefs, crypto),
-        bootStamp = FakeBootStamp(context),
+        bootStamp = bootStamp,
         keyHolder = holder,
         vaultVersionTracker = VaultVersionTracker(dataStore),
         syncEngine = NoSync,

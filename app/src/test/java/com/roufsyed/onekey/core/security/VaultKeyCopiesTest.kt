@@ -664,7 +664,8 @@ class VaultKeyCopiesTest {
     }
 
     @Test fun sealQuick_usesTheLegacyKeyBelowApi28() {
-        for (mode in QuickSealMode.entries) {
+        // UPGRADE never uses the legacy key: see sealQuick_upgrade_neverUsesTheLegacyKey.
+        for (mode in listOf(QuickSealMode.SIGN_UP, QuickSealMode.STRICT)) {
             val crypto = TestCrypto()
             val sealed = VaultKeyCopies(SimulatedDiskPrefs(), crypto, 27) { true }.sealQuickCopy(vaultKey, mode)
             assertEquals("$mode", QuickPair.V1, sealed.pair)
@@ -690,6 +691,21 @@ class VaultKeyCopiesTest {
         assertEquals(QuickPair.V1, sealed.pair)
         store(sealed)
         assertArrayEquals(vaultKeyBytes, (copies().openQuickCopy().referenced as CopyOpen.Opened).key.encoded)
+    }
+
+    @Test fun sealQuick_upgrade_neverUsesTheLegacyKey() {
+        // No upgraded key can be made, on a phone without a secure lock screen, where a strict
+        // seal would take the legacy key; and below API 28 there is no upgraded key at all.
+        crypto.failUpgradedKey = true
+
+        assertThrows(ProviderException::class.java) {
+            copies(deviceSecure = { false }).sealQuickCopy(vaultKey, QuickSealMode.UPGRADE)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            copies(sdkInt = 27, deviceSecure = { false }).sealQuickCopy(vaultKey, QuickSealMode.UPGRADE)
+        }
+        assertEquals("No legacy key was made", emptyList<String>(), crypto.keysCreated)
+        assertNull(crypto.keyUnder(KEYSTORE_ALIAS_V1))
     }
 
     @Test fun sealQuick_signUp_fallsBackToV1() {

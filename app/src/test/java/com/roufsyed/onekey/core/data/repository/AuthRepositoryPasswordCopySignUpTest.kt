@@ -320,6 +320,38 @@ class AuthRepositoryPasswordCopySignUpTest {
         }
     }
 
+    @Test fun everySignUp_removesTheOtherPair() = runBlocking {
+        // The pair that a sign-up writes, and the other pair, which an earlier vault on this
+        // phone left, as a second try of a restore finds it: the save removes it.
+        class Case(val label: String, val upgraded: Boolean, val written: Set<String>, val leftOver: Set<String>)
+        val legacyPair = setOf(SP_WRAPPED_KEY_CT, SP_WRAPPED_KEY_IV)
+        val upgradedPair = setOf(SP_WRAPPED_KEY_CT_V2, SP_WRAPPED_KEY_IV_V2)
+        val cases = listOf(
+            Case("on the upgraded key", upgraded = true, written = upgradedPair, leftOver = legacyPair),
+            Case("on the legacy key", upgraded = false, written = legacyPair, leftOver = upgradedPair),
+        )
+        for (signUp in SignUp.entries) {
+            for (case in cases) {
+                val what = "${signUp.label}, ${case.label}"
+                newDevice()
+                val earlier = prefs.edit().putBoolean(SP_KEYSTORE_UPGRADED, !case.upgraded)
+                case.leftOver.forEach { earlier.putString(it, "the quick copy of an earlier vault") }
+                assertTrue(earlier.commit())
+                crypto.failUpgradedKey = !case.upgraded
+                val saves = prefs.commitCount
+
+                assertSuccess(what, signUp.run())
+
+                assertEquals("$what: one save", 1, prefs.commitCount - saves)
+                val disk = prefs.onDisk()
+                assertEquals("$what: ks_upgraded names the pair written", case.upgraded, disk[SP_KEYSTORE_UPGRADED])
+                assertTrue("$what: the pair written", disk.keys.containsAll(case.written))
+                assertTrue("$what: the other pair is gone", disk.keys.none { it in case.leftOver })
+                assertNewVaultUnlocks(what)
+            }
+        }
+    }
+
     // -- A save that fails ------------------------------------------------------
 
     @Test fun commitFails_memoryRestored_setupIncomplete() = runBlocking {

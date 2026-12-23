@@ -13,6 +13,7 @@ import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthChanges
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.BootStamp
+import com.roufsyed.onekey.core.security.CopyOpen
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.EncryptedData
 import com.roufsyed.onekey.core.security.HeldKeyComparison
@@ -31,6 +32,9 @@ import com.roufsyed.onekey.core.security.KdfPreset
 import com.roufsyed.onekey.core.security.PasswordCopyProof
 import com.roufsyed.onekey.core.security.PasswordCopyProofException
 import com.roufsyed.onekey.core.security.PasswordCopySpec
+import com.roufsyed.onekey.core.security.PasswordMaterial
+import com.roufsyed.onekey.core.security.QuickCopyOpen
+import com.roufsyed.onekey.core.security.QuickPair
 import com.roufsyed.onekey.core.security.QuickSealMode
 import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_M
 import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_T
@@ -59,9 +63,11 @@ import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.SecretKeyKeystoreWrapper
 import com.roufsyed.onekey.core.security.VaultKeyCopies
 import com.roufsyed.onekey.core.security.VaultKeyHolder
+import com.roufsyed.onekey.core.security.VaultLockedException
 import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.core.security.kdfParamsForStoredVersion
 import com.roufsyed.onekey.feature.sync.domain.SyncEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -142,7 +148,7 @@ class AuthRepositoryImpl @Inject constructor(
     private val guard: AuthStoreGuard,
     private val crypto: CryptoManager,
     // The stored copies of the vault key, and the boot stamp that a save keeps with a new
-    // password copy.
+    // password copy, which a later unlock compares with this boot.
     private val vaultKeyCopies: VaultKeyCopies,
     private val bootStamp: BootStamp,
     private val keyHolder: VaultKeyHolder,
@@ -338,9 +344,9 @@ class AuthRepositoryImpl @Inject constructor(
      * it as an unlock does. On API 28+ it is under the upgraded key, which only works while
      * the phone is unlocked, so a new vault never waits on the legacy key (no unlocked-device
      * flag) for its first master-password unlock. If no proven copy can be made under the
-     * upgraded key, the vault starts on the legacy key, the same tolerance as
-     * [migrateKeystoreKey], and that unlock tries the upgrade again. If no proven copy can be
-     * made at all, this throws.
+     * upgraded key, the vault starts on the legacy key, and a master-password unlock in a later
+     * boot tries the upgraded key again while PIN or biometric unlock is on
+     * ([unlockWithPassword]). If no proven copy can be made at all, this throws.
      *
      * The password check and the password copy come from one Argon2id derivation of K with a
      * new salt and the Standard parameters, which kdf_version 1 stands for
@@ -381,11 +387,16 @@ class AuthRepositoryImpl @Inject constructor(
      * ks_upgraded naming its pair, the password check with its KDF version and, when [vault]
      * has one, the password copy with the boot stamp of this save. When it has none, the save
      * removes any password copy and boot stamp that an earlier vault on this phone left, as a
-     * second try of a restore finds them, so the new vault has no password copy at all.
+     * second try of a restore finds them, so the new vault has no password copy at all. The
+     * save also removes the other pair of the quick copy: an earlier vault on this phone may
+     * have left it with its own vault key, as a second try of a restore finds it, and an
+     * unlock reads the other pair when the pair in use fails. No Keystore key is deleted.
      */
     private fun AuthChanges.putNewVault(vault: NewVault): AuthChanges {
         putBoolean(SP_SETUP_COMPLETE, true)
         vaultKeyCopies.putQuickCopy(this, vault.quickCopy)
+        remove(vault.quickCopy.pair.other.ciphertextKey)
+        remove(vault.quickCopy.pair.other.ivKey)
         putString(SP_PASSWORD_VERIFIER, vault.verifier)
         putInt(SP_KDF_VERSION, KDF_ARGON2ID)
         if (vault.passwordCopy != null) {
@@ -607,12 +618,14 @@ class AuthRepositoryImpl @Inject constructor(
 
     /**
      * Opens the vault with the master password. Under the auth lock, in this order: the
-     * password check, which reads the Secret Key once when the vault has one; the open of
-     * the stored vault key, and when the vault is open already its comparison with the key
-     * held ([requireSameKeyIfOpen]); the upgrades of an older vault, whose failure never
-     * fails the unlock; then the vault opens, the Secret Key holder first and
-     * [VaultKeyHolder.setKey] last; and, unless the guard is latched, the copies for the
-     * sync. The sync starts once the lock is given back ([startSync]).
+     * password check, which reads the Secret Key once when the vault has one; the opening of
+     * the two stored copies of the vault key, the password copy with the key of that check
+     * and the quick copy with its Keystore key, neither of which creates a key; the choice of
+     * the vault key from what they gave, which, when the vault is open already, keeps the key
+     * held ([chooseVaultKey]); one save of what an older or damaged vault lacks, whose
+     * failure never fails the unlock ([saveUnlockRepairs]); then the vault opens, the Secret
+     * Key holder first and [VaultKeyHolder.setKey] last; and, unless the guard is latched,
+     * the copies for the sync. The sync starts once the lock is given back ([startSync]).
      *
      * So an unlock of a locked vault either fails with nothing opened, or opens the vault
      * and succeeds: once the vault is open, nothing can turn the result into an error, the
@@ -620,11 +633,11 @@ class AuthRepositoryImpl @Inject constructor(
      * the CancellationException that a caller cancelled meanwhile gets in place of the result.
      *
      * When the vault is open already, as when Settings and Backup check the master password,
-     * it keeps the key it holds and is not opened again ([requireSameKeyIfOpen]); the rest
-     * runs as for a locked vault, and the Secret Key goes into its holder only while the vault
-     * stays open ([putInSecretKeyHolder]). When the stored vault key opens to another key,
-     * the unlock fails with [AuthFailure.StoredCopyMismatch] before it saves, deletes or puts
-     * anything in a holder, and starts no sync.
+     * it keeps the key it holds and is not opened again ([chooseVaultKey]); the rest runs as
+     * for a locked vault, and the Secret Key goes into its holder only while the vault stays
+     * open ([putInSecretKeyHolder]). When a stored copy opens to another key than the one
+     * held, the unlock fails with [AuthFailure.StoredCopyMismatch] before it saves, deletes or
+     * puts anything in a holder, and starts no sync.
      *
      * Zeroes [password] on every path once the lock is held, and every copy it makes: the
      * Secret Key it read, and the copies for the sync unless the sync engine took them. A
@@ -651,32 +664,28 @@ class AuthRepositoryImpl @Inject constructor(
                         val kdfVersion = authPrefs.getInt(SP_KDF_VERSION, KDF_PBKDF2)
                         val verifier = readPasswordVerifier()
                         secretKey = unwrapSecretKeyIfEnabled()
-                        checkMasterPassword(password, kdfVersion, verifier, secretKey)
+                        val passwordCheckKey = checkMasterPassword(password, kdfVersion, verifier, secretKey)
 
-                        val vaultKey = unwrapStoredKey()
-                        // When the vault is open already, it keeps the key it holds. A stored
-                        // vault key that opened to another key stops the unlock here, before
-                        // anything is saved, deleted or put in a holder.
-                        val alreadyOpen = requireSameKeyIfOpen(vaultKey)
-
-                        // The upgrades of an older vault. Each is refused while the guard is
-                        // latched and throws when its save fails, and neither may fail the
-                        // unlock. The check upgrade derives from the caller's password
-                        // array itself: the derivations read it and never zero it.
-                        if (kdfVersion == KDF_PBKDF2) {
-                            try {
-                                migrateVerifierToArgon2id(password)
-                            } catch (_: Exception) {
-                            }
+                        // Both stored copies of the vault key, opened only now that the check
+                        // has passed, so that no failure of theirs can read as a wrong
+                        // password. Neither open creates a Keystore key. A password copy
+                        // beside a PBKDF2 check is not read: only the key of an Argon2id
+                        // check seals one.
+                        val passwordCopy = if (kdfVersion == KDF_PBKDF2) {
+                            null
+                        } else {
+                            vaultKeyCopies.openPasswordCopy(passwordCheckKey)
                         }
+                        val quickCopy = vaultKeyCopies.openQuickCopy()
+                        // When the vault is open already, it keeps the key it holds. A copy
+                        // that opened to another key stops the unlock here, before anything
+                        // is saved, deleted or put in a holder.
+                        val chosen = chooseVaultKey(passwordCopy, quickCopy)
 
-                        val keystoreUpgraded = authPrefs.getBoolean(SP_KEYSTORE_UPGRADED, false)
-                        if (!keystoreUpgraded && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            try {
-                                migrateKeystoreKey(vaultKey)
-                            } catch (_: Exception) {
-                            }
-                        }
+                        // What an older or damaged vault lacks, in one save that never fails
+                        // the unlock. The upgrade of a PBKDF2 check derives from the caller's
+                        // password array itself: the derivations read it and never zero it.
+                        saveUnlockRepairs(password, secretKey, kdfVersion, verifier, passwordCheckKey, chosen)
 
                         // The vault opens only now, after every step that can fail. The
                         // Secret Key holder comes first because it throws on a key of the
@@ -684,15 +693,15 @@ class AuthRepositoryImpl @Inject constructor(
                         // with nothing opened or opens both. The rest of the session reads
                         // the Secret Key from the holder for V5 backups and the Emergency
                         // Kit. A vault that was open already keeps its key.
-                        if (secretKey != null) putInSecretKeyHolder(secretKey, alreadyOpen)
-                        if (!alreadyOpen) keyHolder.setKey(vaultKey)
+                        if (secretKey != null) putInSecretKeyHolder(secretKey, chosen.alreadyOpen)
+                        if (!chosen.alreadyOpen) keyHolder.setKey(chosen.vaultKey)
 
                         // What a sync needs is taken here, while the lock is held: a copy of
                         // the password and a copy of the Secret Key read above. The sync
                         // itself starts only after the lock is released (see startSync).
                         //
                         // Nothing is taken while the guard is latched: a save failed in
-                        // this process, perhaps one of the upgrades above, and the backup a
+                        // this process, perhaps the save of this unlock, and the backup a
                         // sync writes replaces the previous one, so syncing waits for a
                         // restart.
                         if (!guard.latched) {
@@ -803,13 +812,13 @@ class AuthRepositoryImpl @Inject constructor(
 
     /**
      * Whether the vault is open already, and when it is, a check that the key it holds has the
-     * bytes of [vaultKey], the key that the stored vault key has just opened to. An unlock can
-     * run while the vault is open: Settings and Backup check the master password that way, and
-     * the Lock screen and the autofill screens can ask for an unlock while another screen has
-     * opened the vault. Such an unlock keeps the key that is open, which code that reads the
-     * vault may be using, and never replaces it, not even with the same bytes. A stored vault
-     * key that opened to another key can then never take the place of the key that the open
-     * vault reads and saves its entries with.
+     * bytes of [vaultKey], the key that a stored copy of the vault key has just opened to. An
+     * unlock can run while the vault is open: Settings and Backup check the master password
+     * that way, and the Lock screen and the autofill screens can ask for an unlock while
+     * another screen has opened the vault. Such an unlock keeps the key that is open, which
+     * code that reads the vault may be using, and never replaces it, not even with the same
+     * bytes. A stored copy that opened to another key can then never take the place of the
+     * key that the open vault reads and saves its entries with.
      *
      * The keys are compared in a time that depends on their lengths only, and their bytes are
      * not handed out ([VaultKeyHolder.compareWithHeldKey]).
@@ -817,8 +826,8 @@ class AuthRepositoryImpl @Inject constructor(
      * @return true when the vault is open with the bytes of [vaultKey], false when no key is
      *   held.
      * @throws AuthFailure.StoredCopyMismatch when the vault is open with another key. Each
-     *   unlock asks right after the stored vault key opened and before it saves, deletes or
-     *   puts anything in a holder, so an unlock that this stops changes nothing, and the vault
+     *   unlock asks right after a stored copy opened and before it saves, deletes or puts
+     *   anything in a holder, so an unlock that this stops changes nothing, and the vault
      *   stays open with the key it holds.
      */
     private fun requireSameKeyIfOpen(vaultKey: javax.crypto.SecretKey): Boolean =
@@ -882,6 +891,329 @@ class AuthRepositoryImpl @Inject constructor(
             secretKey?.fill(0)
         }
     }
+
+    // ── The copies of the vault key in a master-password unlock ───────────────
+
+    /**
+     * The vault key that a master-password unlock goes on with, and what its copies gave.
+     *
+     * @property vaultKey the vault key; the key held when the vault was open already.
+     * @property alreadyOpen whether the vault was open already, with the bytes of [vaultKey].
+     * @property passwordCopy what the password copy gave; null when it was not read, beside a
+     *   PBKDF2 check.
+     * @property quickCopy what the quick copy gave.
+     * @property passwordCopyMatched whether the password copy opened in this unlock, to
+     *   [vaultKey].
+     * @property copiesDiffer whether the two copies opened to different keys. [vaultKey] is
+     *   then the quick copy's, and the unlock saves nothing.
+     */
+    private class ChosenVaultKey(
+        val vaultKey: javax.crypto.SecretKey,
+        val alreadyOpen: Boolean,
+        val passwordCopy: CopyOpen?,
+        val quickCopy: QuickCopyOpen,
+        val passwordCopyMatched: Boolean,
+        val copiesDiffer: Boolean,
+    )
+
+    /**
+     * Chooses the vault key of a master-password unlock from what [passwordCopy] and
+     * [quickCopy] gave:
+     *  - When the vault is open already, every copy that opened must hold the key it holds,
+     *    which it keeps ([requireSameKeyIfOpen]). When no copy opened, the key held is the
+     *    vault key, so an open vault whose copies all fail to open stays open.
+     *  - Two copies that opened to the same key give that key, and one copy that opened gives
+     *    its key.
+     *  - Two copies that opened to different keys give the quick copy's, the copy that every
+     *    unlock used before the password copy existed, and the unlock saves nothing.
+     *  - When no copy opened and no key is held, the unlock fails with the text it has always
+     *    given when the Keystore key of the quick copy in use is not found: the upgraded
+     *    key's text when ks_upgraded names it, otherwise the legacy key's.
+     *
+     * @throws AuthFailure.StoredCopyMismatch when the vault is open with another key than a
+     *   copy that opened. Nothing has been saved, deleted or put in a holder then.
+     */
+    private fun chooseVaultKey(passwordCopy: CopyOpen?, quickCopy: QuickCopyOpen): ChosenVaultKey {
+        val fromPassword = (passwordCopy as? CopyOpen.Opened)?.key
+        val fromQuick = quickCopy.opened?.key
+        if (fromPassword != null && fromQuick != null && !vaultKeyCopies.sameKey(fromPassword, fromQuick)) {
+            // The key held can be at most one of the two, so an open vault stops here.
+            if (keyHolder.compareWithHeldKey(fromQuick) != HeldKeyComparison.NO_KEY_HELD) {
+                throw AuthFailure.StoredCopyMismatch()
+            }
+            Log.w(TAG, "The password copy and the quick copy opened to different keys: the quick copy's is used")
+            return ChosenVaultKey(
+                vaultKey = fromQuick,
+                alreadyOpen = false,
+                passwordCopy = passwordCopy,
+                quickCopy = quickCopy,
+                passwordCopyMatched = false,
+                copiesDiffer = true,
+            )
+        }
+        val opened = fromPassword ?: fromQuick
+        if (opened != null) {
+            return ChosenVaultKey(
+                vaultKey = opened,
+                alreadyOpen = requireSameKeyIfOpen(opened),
+                passwordCopy = passwordCopy,
+                quickCopy = quickCopy,
+                passwordCopyMatched = fromPassword != null,
+                copiesDiffer = false,
+            )
+        }
+        val held = try {
+            keyHolder.requireKey()
+        } catch (_: VaultLockedException) {
+            null
+        }
+        if (held != null) {
+            Log.w(TAG, "No stored copy of the vault key opened: the open vault keeps the key it holds")
+            return ChosenVaultKey(
+                vaultKey = held,
+                alreadyOpen = true,
+                passwordCopy = passwordCopy,
+                quickCopy = quickCopy,
+                passwordCopyMatched = false,
+                copiesDiffer = false,
+            )
+        }
+        error(
+            if (quickCopy.referencedPair == QuickPair.V2) {
+                "V2 Keystore key not found - vault may need repair"
+            } else {
+                "Keystore key not found - vault may need repair"
+            },
+        )
+    }
+
+    /** What the save of a master-password unlock stores, as its log line names it. */
+    private enum class UnlockRepair {
+        /** A PBKDF2 password check moved to Argon2id, with a new password copy. */
+        PASSWORD_CHECK_UPGRADED,
+
+        /** A password copy sealed again in place of one that was missing or clearly broken. */
+        PASSWORD_COPY_SEALED,
+
+        /** A quick copy sealed again in place of one that was missing or clearly broken. */
+        QUICK_COPY_SEALED,
+
+        /** The quick copy moved from the legacy Keystore key to the upgraded one. */
+        QUICK_COPY_MOVED,
+    }
+
+    /**
+     * Saves, in one guarded save, what [vault] showed that an older or damaged vault lacks.
+     * Plans nothing while the guard is latched, or when the two copies opened to different
+     * keys:
+     *  - A PBKDF2 password check moves to Argon2id, with a new password copy and the boot
+     *    stamp of this save ([upgradedPasswordCheck]).
+     *  - Beside any other check, a password copy that is missing or clearly broken is sealed
+     *    again with [passwordCheckKey], with the boot stamp of this save
+     *    ([resealedPasswordCopy]).
+     *  - The quick copy changes only in an unlock in which the password copy opened to the
+     *    vault key ([planQuickCopy]).
+     *
+     * Never fails the unlock: a step that fails is left out, and logged by its class name. A
+     * save that fails leaves the store as it was, latches the guard and deletes no key, and
+     * the unlock goes on with [vault]'s key. After a save that succeeded, the Keystore alias
+     * that it stopped using is deleted while the guard is clear; a delete that fails is only
+     * logged, and that alias then wraps nothing that the store refers to.
+     *
+     * Nothing suspends after the save, here or in the unlock before the vault opens, so no
+     * cancellation can come between the save, the delete and the open.
+     */
+    private suspend fun saveUnlockRepairs(
+        password: CharArray,
+        secretKey: ByteArray?,
+        kdfVersion: Int,
+        verifier: PasswordVerifier,
+        passwordCheckKey: javax.crypto.SecretKey,
+        vault: ChosenVaultKey,
+    ) {
+        if (guard.latched || vault.copiesDiffer) return
+        val changes = AuthChanges()
+        val repairs = mutableListOf<UnlockRepair>()
+        if (kdfVersion == KDF_PBKDF2) {
+            val material = upgradedPasswordCheck(password, secretKey, vault.vaultKey)
+            if (material != null) {
+                changes.putString(SP_PASSWORD_VERIFIER, material.verifier)
+                    .putInt(SP_KDF_VERSION, KDF_ARGON2ID)
+                    .putString(SP_VK_PW_SINCE, bootStamp.now())
+                vaultKeyCopies.putPasswordCopy(changes, material.passwordCopy)
+                repairs += UnlockRepair.PASSWORD_CHECK_UPGRADED
+            }
+        } else if (vault.passwordCopy?.isAbsentOrClearlyBroken() == true) {
+            val passwordCopy = resealedPasswordCopy(kdfVersion, verifier, passwordCheckKey, vault.vaultKey)
+            if (passwordCopy != null) {
+                vaultKeyCopies.putPasswordCopy(changes, passwordCopy)
+                changes.putString(SP_VK_PW_SINCE, bootStamp.now())
+                repairs += UnlockRepair.PASSWORD_COPY_SEALED
+            }
+        }
+        val retiredAlias = if (vault.passwordCopyMatched) planQuickCopy(vault, changes, repairs) else null
+        if (repairs.isEmpty()) return
+
+        val saved = try {
+            guard.commit(changes)
+        } catch (e: Exception) {
+            Log.w(TAG, "The unlock's save was refused: ${e.javaClass.simpleName}")
+            false
+        }
+        Log.i(TAG, "Unlock save ${if (saved) "done" else "failed"}: ${repairs.joinToString { it.name }}")
+        if (saved && retiredAlias != null && mayDeleteVaultKeys()) {
+            runCatching { crypto.deleteKeystoreKey(retiredAlias) }
+                .onFailure { Log.w(TAG, "Legacy vault key delete failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    /**
+     * A password check for kdf_version 1, made with Argon2id from [password] and, when it is
+     * not null, [secretKey], with a new salt and the Standard parameters, together with a
+     * password copy of [vaultKey] ([VaultKeyCopies.buildPasswordMaterial]); null when that
+     * fails. For a vault whose check is still PBKDF2's, which never has a Secret Key. An
+     * OutOfMemoryError is caught around this derivation only: a phone that cannot run it
+     * keeps the PBKDF2 check and still opens.
+     */
+    private fun upgradedPasswordCheck(
+        password: CharArray,
+        secretKey: ByteArray?,
+        vaultKey: javax.crypto.SecretKey,
+    ): PasswordMaterial? {
+        val spec = PasswordCopySpec.forParams(KDF_ARGON2ID, KdfPreset.STANDARD.toKdfParams())
+        return try {
+            vaultKeyCopies.buildPasswordMaterial(password, secretKey, spec, vaultKey)
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "The password check was not upgraded: ${e.javaClass.simpleName}")
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "The password check was not upgraded: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /**
+     * A new password copy of [vaultKey] for a vault whose check stays as it is: sealed with
+     * [passwordCheckKey], the key that has just opened [verifier], and proven against the KDF
+     * values stored for [kdfVersion] ([VaultKeyCopies.sealPasswordCopyOnly]); null when that
+     * fails.
+     */
+    private fun resealedPasswordCopy(
+        kdfVersion: Int,
+        verifier: PasswordVerifier,
+        passwordCheckKey: javax.crypto.SecretKey,
+        vaultKey: javax.crypto.SecretKey,
+    ): String? = try {
+        val spec = PasswordCopySpec.forParams(kdfVersion, paramsForKdfVersion(kdfVersion))
+        vaultKeyCopies.sealPasswordCopyOnly(passwordCheckKey, verifier.encoded, spec, vaultKey)
+    } catch (e: Exception) {
+        Log.w(TAG, "The password copy was not sealed again: ${e.javaClass.simpleName}")
+        null
+    }
+
+    /**
+     * Puts in [changes] the quick copy that a master-password unlock seals, when it seals one,
+     * and adds what it did to [repairs]. Only for an unlock in which the password copy opened
+     * to [vault]'s key: besides sign-up, only such an operation may generate a Keystore key
+     * under the alias of the quick copy, which destroys any key there. And only while PIN or
+     * biometric unlock is on and neither setting failed to read ([readQuickSignals]):
+     *  - A quick copy that is missing or clearly broken is sealed again
+     *    ([QuickSealMode.STRICT]).
+     *  - A quick copy on the legacy key moves to the upgraded key on API 28+, once the
+     *    password copy is from an earlier boot ([passwordCopyFromAnEarlierBoot]): the upgraded
+     *    pair with ks_upgraded naming it, and the legacy pair removed. The move seals with the
+     *    upgraded key only ([QuickSealMode.UPGRADE]), never with the legacy key, which the
+     *    copy being moved still needs: on API 26-30 a get-or-create of that key can replace
+     *    it. When no upgraded copy can be made, nothing moves.
+     *
+     * The settings are read only when a copy is due, so an unlock whose copies are whole
+     * reads neither.
+     *
+     * @return the alias of the legacy key when the save moves the quick copy off it, for the
+     *   delete after that save; otherwise null.
+     */
+    private suspend fun planQuickCopy(
+        vault: ChosenVaultKey,
+        changes: AuthChanges,
+        repairs: MutableList<UnlockRepair>,
+    ): String? {
+        val quickCopy = vault.quickCopy
+        val pair = quickCopy.referencedPair ?: return null
+        val reseal = quickCopy.referenced.isAbsentOrClearlyBroken()
+        val move = !reseal && pair == QuickPair.V1 &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && passwordCopyFromAnEarlierBoot()
+        if (!reseal && !move) return null
+        if (!readQuickSignals().allowNewQuickCopy) return null
+        val sealed = try {
+            vaultKeyCopies.sealQuickCopy(vault.vaultKey, if (move) QuickSealMode.UPGRADE else QuickSealMode.STRICT)
+        } catch (e: Exception) {
+            Log.w(TAG, "No quick copy was sealed: ${e.javaClass.simpleName}")
+            return null
+        }
+        vaultKeyCopies.putQuickCopy(changes, sealed)
+        if (!move) {
+            repairs += UnlockRepair.QUICK_COPY_SEALED
+            return null
+        }
+        changes.remove(QuickPair.V1.ciphertextKey).remove(QuickPair.V1.ivKey)
+        repairs += UnlockRepair.QUICK_COPY_MOVED
+        return QuickPair.V1.alias
+    }
+
+    /**
+     * Whether the password copy was stored, or last sealed from another copy, in an earlier
+     * boot than this one: its boot stamp, vk_pw_since, against this moment
+     * ([BootStamp.isLaterBoot]). False when there is no stamp or it cannot be read.
+     */
+    private fun passwordCopyFromAnEarlierBoot(): Boolean {
+        val since = try {
+            authPrefs.getString(SP_VK_PW_SINCE, null)
+        } catch (e: Exception) {
+            Log.w(TAG, "The boot stamp of the password copy could not be read: ${e.javaClass.simpleName}")
+            null
+        }
+        return since != null && bootStamp.isLaterBoot(since)
+    }
+
+    /** A quick unlock setting as a master-password unlock read it. */
+    private enum class QuickSignal { ON, OFF, UNKNOWN }
+
+    /** The two quick unlock settings as a master-password unlock read them. */
+    private class QuickSignals(val pin: QuickSignal, val biometric: QuickSignal) {
+        /** Whether a new quick copy may be made: one setting is on, and neither is unknown. */
+        val allowNewQuickCopy: Boolean
+            get() = pin != QuickSignal.UNKNOWN && biometric != QuickSignal.UNKNOWN &&
+                (pin == QuickSignal.ON || biometric == QuickSignal.ON)
+    }
+
+    /**
+     * Reads the two quick unlock settings. PIN unlock is on while the auth store holds a PIN
+     * check. Biometric unlock is on while the DataStore says so, read from the DataStore
+     * itself: the snapshot that AppPreferencesRepositoryImpl keeps starts out empty, which
+     * would read as off. A setting whose read throws is UNKNOWN, and the failure is logged
+     * by its class name.
+     */
+    private suspend fun readQuickSignals(): QuickSignals {
+        val pin = try {
+            if (authPrefs.contains(SP_PIN_HASH)) QuickSignal.ON else QuickSignal.OFF
+        } catch (e: Exception) {
+            Log.w(TAG, "The PIN setting could not be read: ${e.javaClass.simpleName}")
+            QuickSignal.UNKNOWN
+        }
+        val biometric = try {
+            if (dataStore.data.first()[KEY_BIOMETRIC_ENABLED] == true) QuickSignal.ON else QuickSignal.OFF
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "The biometric setting could not be read: ${e.javaClass.simpleName}")
+            QuickSignal.UNKNOWN
+        }
+        return QuickSignals(pin, biometric)
+    }
+
+    /** Whether a copy of the vault key is missing or clearly broken: the only kind that may be sealed again. */
+    private fun CopyOpen.isAbsentOrClearlyBroken(): Boolean =
+        this is CopyOpen.Absent || (this is CopyOpen.Broken && clearly)
 
     // ── Change password ───────────────────────────────────────────────────────
 
@@ -1130,8 +1462,12 @@ class AuthRepositoryImpl @Inject constructor(
         }
     }
 
-    /** The stored password check: the salt its key is derived with, and "VALID" sealed with that key. */
-    private class PasswordVerifier(val salt: ByteArray, val sealed: EncryptedData)
+    /**
+     * The stored password check: the salt its key is derived with, "VALID" sealed with that
+     * key, and the check as the store holds it ([encoded]), which a new password copy is
+     * proven against.
+     */
+    private class PasswordVerifier(val salt: ByteArray, val sealed: EncryptedData, val encoded: String)
 
     /** Reads the stored password check. Throws when there is none or it is not in three parts. */
     private fun readPasswordVerifier(): PasswordVerifier {
@@ -1142,6 +1478,7 @@ class AuthRepositoryImpl @Inject constructor(
         return PasswordVerifier(
             salt = parts[0].decodeBase64(),
             sealed = EncryptedData(ciphertext = parts[1].decodeBase64(), iv = parts[2].decodeBase64()),
+            encoded = verifierStr,
         )
     }
 
@@ -1163,13 +1500,15 @@ class AuthRepositoryImpl @Inject constructor(
      * not open it, or opens it to another text than "VALID": this comparison is the one step
      * here whose result depends on whether [password] is right. Zeroes neither array: their
      * owners do.
+     *
+     * @return the key that opened [verifier], K, which also opens the password copy.
      */
     private fun checkMasterPassword(
         password: CharArray,
         kdfVersion: Int,
         verifier: PasswordVerifier,
         secretKey: ByteArray?,
-    ) {
+    ): javax.crypto.SecretKey {
         val verifierKey = deriveVerifierKey(password, verifier.salt, kdfVersion, secretKey)
         val plainVerifier = try {
             crypto.decryptString(verifier.sealed, verifierKey)
@@ -1177,6 +1516,7 @@ class AuthRepositoryImpl @Inject constructor(
             throw AuthFailure.WrongMasterPassword()
         }
         if (plainVerifier != "VALID") throw AuthFailure.WrongMasterPassword()
+        return verifierKey
     }
 
     /**
@@ -1273,22 +1613,11 @@ class AuthRepositoryImpl @Inject constructor(
         if (result != "PIN_VALID") throw AuthFailure.WrongPin()
     }
 
-    // ── Silent KDF migrations ─────────────────────────────────────────────────
-    // Like the Keystore migration below, each runs inside an unlock that swallows
-    // its failure. Each is refused while the guard is latched, before any key is
-    // derived, and throws when its save does not reach storage.
-
-    private suspend fun migrateVerifierToArgon2id(password: CharArray) {
-        guard.requireWritable()
-        val newVerifierSalt = crypto.generateSalt()
-        val newVerifierKey  = crypto.deriveKeyFromPasswordArgon2id(password, newVerifierSalt)
-        val newVerifier     = crypto.encryptString("VALID", newVerifierKey)
-        save(
-            AuthChanges()
-                .putString(SP_PASSWORD_VERIFIER, encodeVerifier(newVerifierSalt, newVerifier))
-                .putInt(SP_KDF_VERSION, KDF_ARGON2ID),
-        )
-    }
+    // ── Silent KDF migration of the PIN check ─────────────────────────────────
+    // Runs inside a PIN unlock that swallows its failure. Refused while the guard
+    // is latched, before any key is derived, and throws when its save does not
+    // reach storage. The password check moves to Argon2id in the master-password
+    // unlock's own save (saveUnlockRepairs).
 
     private suspend fun migratePinVerifierToArgon2id(pin: CharArray) {
         guard.requireWritable()
@@ -1307,36 +1636,12 @@ class AuthRepositoryImpl @Inject constructor(
         )
     }
 
-    // ── Silent Keystore migration (API >= 28) ─────────────────────────────────
-    // For vaults still on the legacy key: made before sign-up switched to the
-    // upgraded key, or whose upgraded key could not be made or used at sign-up.
-
-    @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
-    private suspend fun migrateKeystoreKey(vaultKey: javax.crypto.SecretKey) {
-        guard.requireWritable()
-        val v2Key      = crypto.createUpgradedKeystoreKey()
-        val newWrapped = crypto.wrapKey(vaultKey, v2Key)
-
-        save(
-            AuthChanges()
-                .putString(SP_WRAPPED_KEY_CT_V2, newWrapped.ciphertext.encodeBase64())
-                .putString(SP_WRAPPED_KEY_IV_V2, newWrapped.iv.encodeBase64())
-                .putBoolean(SP_KEYSTORE_UPGRADED, true),
-        )
-
-        // The legacy key goes only after the save that stopped using it reached
-        // storage, and only while no save has failed in this process.
-        if (mayDeleteVaultKeys()) {
-            runCatching { crypto.deleteKeystoreKey(KEYSTORE_ALIAS_V1) }
-                .onFailure { Log.w(TAG, "Legacy vault key delete failed: ${it.javaClass.simpleName}") }
-        }
-    }
-
     // ── Wrapped key loading ───────────────────────────────────────────────────
 
     /**
-     * Opens the stored vault key with the Keystore key that wrapped it. Every unlock
-     * goes through here: password, PIN and biometric.
+     * Opens the stored vault key with the Keystore key that wrapped it. The PIN and
+     * biometric unlocks go through here; the master-password unlock opens the copies
+     * of the vault key with [VaultKeyCopies] instead.
      *
      * It only loads that Keystore key and never creates one. Making a key under an
      * alias that already holds one destroys the old key, and on API 26-30 the Keystore
@@ -1344,9 +1649,10 @@ class AuthRepositoryImpl @Inject constructor(
      * [CryptoManager.loadKeystoreKey]). So an unlock that made the key it could not
      * load could destroy the only key that opens the vault. When the load finds no
      * key, this throws and the unlock fails; each unlock calls it before its first
-     * save, so nothing has been created, saved or deleted. Only sign-up
-     * ([VaultKeyCopies.sealQuickCopy]) and the Keystore upgrade ([migrateKeystoreKey])
-     * create the Keystore keys that wrap the vault key.
+     * save, so nothing has been created, saved or deleted. Only
+     * [VaultKeyCopies.sealQuickCopy] creates the Keystore keys that wrap the vault
+     * key: at sign-up, and in a master-password unlock whose password copy opened
+     * ([planQuickCopy]).
      */
     private fun unwrapStoredKey(): javax.crypto.SecretKey {
         val keystoreUpgraded = authPrefs.getBoolean(SP_KEYSTORE_UPGRADED, false)

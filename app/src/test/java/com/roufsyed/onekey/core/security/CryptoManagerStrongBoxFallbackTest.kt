@@ -249,8 +249,8 @@ class CryptoManagerStrongBoxFallbackTest {
         val recording = object : CryptoManager() {
             // Robolectric still has no provider, so we can't call super
             // here without throwing. Instead, we record and swallow.
-            // Override via reflection is impossible (it's not `open`), so we
-            // shadow the same name via a public test-only wrapper.
+            // deleteAllVaultKeys is not `open`, so we shadow its name via a
+            // public test-only wrapper.
             fun recordingDeleteAllVaultKeys() {
                 recorded += "onekey_master"
                 recorded += "onekey_master_v2"

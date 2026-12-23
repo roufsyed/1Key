@@ -22,13 +22,14 @@ import javax.inject.Singleton
 private const val ANDROID_KEYSTORE = "AndroidKeyStore"
 
 // Legacy alias - no setUnlockedDeviceRequired. New vaults use it only on API < 28, or
-// when the upgraded key cannot be made or used at sign-up. Vaults made on it by older versions
-// move to the upgraded alias at their first master-password unlock on API >= 28.
+// when the upgraded key cannot be made or used at sign-up. A vault on it moves to the
+// upgraded alias at a master-password unlock on API >= 28, once its password copy is from
+// an earlier boot and while PIN or biometric unlock is on.
 internal const val KEYSTORE_ALIAS_V1 = "onekey_master"
 
 // Upgraded alias - setUnlockedDeviceRequired(true) on API >= 28. New vaults are wrapped
-// under it at sign-up; vaults still on the legacy alias move to it during the one-time
-// silent Keystore migration at their first master-password unlock.
+// under it at sign-up; vaults on the legacy alias move to it at a later master-password
+// unlock (see KEYSTORE_ALIAS_V1).
 internal const val KEYSTORE_ALIAS_V2 = "onekey_master_v2"
 
 private const val TAG_CRYPTO = "CryptoManager"
@@ -112,10 +113,9 @@ open class CryptoManager @Inject constructor() {
      *    so the user lands on a setup-failed flow rather than a crash.
      *  - If BOTH attempts fail, the second exception bubbles up. For the V2
      *    alias, [VaultKeyCopies.sealQuickCopy] catches it and seals on the V1
-     *    key only where its mode allows, which at sign-up it always does, and
-     *    the migration call site ([AuthRepositoryImpl.migrateKeystoreKey])
-     *    catches it and keeps the V1 key for that boot, retrying on the next
-     *    master-password unlock.
+     *    key only where its mode allows, which at sign-up it always does. A
+     *    master-password unlock that would move a vault off the V1 key then
+     *    keeps the V1 key and tries again at a later unlock.
      *
      * On API < 28 the StrongBox block is skipped entirely (the
      * `setIsStrongBoxBacked` builder method and `StrongBoxUnavailableException`
@@ -127,8 +127,8 @@ open class CryptoManager @Inject constructor() {
      * because re-generating the wrapping key would destroy the user's vault.
      *
      * Never for opening a stored key: this function is for code that means to
-     * create a key. Sign-up, the silent Keystore migration and
-     * [VaultKeyCopies.sealQuickCopy] reach it through
+     * create a key. Sign-up and the master-password unlock reach it only
+     * through [VaultKeyCopies.sealQuickCopy], which calls
      * [getOrCreateLegacyKeystoreKey] and [createUpgradedKeystoreKey];
      * [getOrCreateSecretKeyWrappingKey] is its only other caller. The early
      * return does not make it safe for a key that must already exist. On API
@@ -200,24 +200,33 @@ open class CryptoManager @Inject constructor() {
     // Returns the legacy (v1) key, creating it if absent. Only for sealing a vault key, never
     // for opening one: sign-up wraps new vaults with it on API < 28 (or when the upgraded key
     // cannot be made or used), and VaultKeyCopies.sealQuickCopy uses it where its mode allows. A vault
-    // still waiting for the one-time upgrade migration is read with loadKeystoreKey, never
-    // with this: see "Never for opening a stored key" on getOrCreateKeystoreKey.
+    // still on the legacy key is read with loadKeystoreKey, never with this: see "Never for
+    // opening a stored key" on getOrCreateKeystoreKey.
     // `open` so the sign-up tests can supply a software key: Robolectric has no
     // AndroidKeyStore.
     open fun getOrCreateLegacyKeystoreKey(): SecretKey =
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_V1, unlockedDeviceRequired = false)
 
     // Returns the upgraded (v2) key with setUnlockedDeviceRequired=true, creating it if
-    // absent. Wraps every new vault key on API >= 28, is the target of the silent Keystore
-    // migration, and is the key VaultKeyCopies.sealQuickCopy tries first on API >= 28.
+    // absent. Wraps every new vault key on API >= 28, and is the key VaultKeyCopies.sealQuickCopy
+    // tries first on API >= 28, also when a master-password unlock moves a vault off the
+    // legacy key.
     // `open` for the same reason as getOrCreateLegacyKeystoreKey.
     @RequiresApi(Build.VERSION_CODES.P)
     open fun createUpgradedKeystoreKey(): SecretKey =
         getOrCreateKeystoreKey(KEYSTORE_ALIAS_V2, unlockedDeviceRequired = true)
 
-    fun deleteKeystoreKey(alias: String) {
+    // Deletes the Keystore key under [alias]. On API 31+ it calls deleteEntry without asking
+    // containsAlias first: keystore2 returns without an error when the alias holds no key and
+    // throws for any other failure, while containsAlias answers false on any Keystore error,
+    // so a check would skip a delete that failed without a word. Below API 31 the check
+    // stays: how the legacy Keystore's deleteEntry treats an alias that holds no key was not
+    // read. `open` so that tests can record the deletes: Robolectric has no AndroidKeyStore.
+    open fun deleteKeystoreKey(alias: String) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S || keyStore.containsAlias(alias)) {
+            keyStore.deleteEntry(alias)
+        }
     }
 
     // Deletes both aliases. Called from resetVault() to ensure a full wipe.
