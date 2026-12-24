@@ -1,6 +1,7 @@
 package com.roufsyed.onekey.feature.settings.presentation.screen
 
 import android.app.Application
+import android.hardware.biometrics.BiometricManager
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -34,6 +35,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -48,8 +50,11 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowBiometricManager
 import org.robolectric.shadows.ShadowDialog
 import java.io.File
 import java.io.IOException
@@ -64,9 +69,15 @@ import java.util.concurrent.atomic.AtomicInteger
  * leave the dialog with its spinner and nothing to tap. Turning Biometric Unlock off shows the
  * text of a failure in the same way.
  *
+ * It also covers when the screen offers Biometric Unlock (decision D9 of the plan): while the
+ * phone can use a strong biometric, and while biometric unlock is on even when the phone cannot,
+ * so that it can be turned off in 1Key. Before, the row went away whenever the phone could not
+ * use one, so biometric unlock that was on stayed on with no switch to turn it off.
+ *
  * The screen and its view model are the real ones; the repository is a double that answers each
  * check and each switch-off at once. The tests drive the screen through its semantics, as
- * TalkBack does. Robolectric reports a strong biometric, so the screen offers Biometric Unlock.
+ * TalkBack does. Robolectric reports a strong biometric unless a test has it report that the
+ * phone cannot use one; while it reports one, the screen offers Biometric Unlock.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -130,10 +141,49 @@ class SettingsSecurityBiometricCheckTest {
         assertTrue("The failure's text must show, with ${texts()}", failureText in texts())
     }
 
+    @Test fun with_no_usable_biometric_the_switch_shows_while_biometric_unlock_is_on_and_can_only_turn_it_off() {
+        // The setting, which the switch-off saves as off, as the repository does.
+        val biometricUnlock = MutableStateFlow(true)
+        val vault = AnsweringVault(AppResult.Success(Unit), onSwitchOff = { biometricUnlock.value = false })
+        val prefs = object : AppPreferencesRepository by FakeSettings() {
+            override fun isBiometricEnabled(): Flow<Boolean> = biometricUnlock
+        }
+        show(vault, prefs, canUseBiometric = false)
+
+        click(biometricSwitch(ToggleableState.On))
+
+        assertEquals("One switch-off", 1, vault.switchOffs.get())
+        assertEquals("No check of the master password", 0, vault.checks.get())
+        assertFalse("No dialog", CONFIRM_TITLE in texts())
+        assertTrue("The screen must still be there, with ${texts()}", SETUP_PIN in texts())
+        assertFalse(
+            "Nothing may offer to turn biometric unlock on again, with ${texts()}",
+            BIOMETRIC_UNLOCK in texts(),
+        )
+    }
+
+    @Test fun with_no_usable_biometric_the_row_is_not_there_while_biometric_unlock_is_off() {
+        show(AnsweringVault(AppResult.Success(Unit)), canUseBiometric = false)
+
+        assertTrue("The screen must be there, with ${texts()}", SETUP_PIN in texts())
+        assertFalse("No Biometric Unlock, with ${texts()}", BIOMETRIC_UNLOCK in texts())
+    }
+
     // -- Harness ----------------------------------------------------------------------
 
-    /** Shows Settings > Security with a real view model on [vault] and [prefs]. */
-    private fun show(vault: AuthRepository, prefs: AppPreferencesRepository = BiometricUnlockOff()) {
+    /**
+     * Shows Settings > Security with a real view model on [vault] and [prefs], on a phone that
+     * can use a strong biometric when [canUseBiometric] is true, and otherwise reports that it
+     * cannot.
+     */
+    private fun show(
+        vault: AuthRepository,
+        prefs: AppPreferencesRepository = BiometricUnlockOff(),
+        canUseBiometric: Boolean = true,
+    ) {
+        // androidx.biometric asks the framework BiometricManager of the application, which Robolectric shadows.
+        val biometrics = RuntimeEnvironment.getApplication().getSystemService(BiometricManager::class.java)
+        Shadow.extract<ShadowBiometricManager>(checkNotNull(biometrics)).setCanAuthenticate(canUseBiometric)
         val authPrefs = SimulatedDiskPrefs()
         val timings = PreferenceDataStoreFactory.create(scope = newScope(Dispatchers.IO)) {
             File(tempFolder.root, "timings.preferences_pb")
@@ -158,14 +208,16 @@ class SettingsSecurityBiometricCheckTest {
             )
         }
         pass(1_000)
-        assertTrue("Settings must offer Biometric Unlock, with ${texts()}", BIOMETRIC_UNLOCK in texts())
     }
 
     /**
      * Answers each check of the master password, and each switch-off of Biometric Unlock, with
-     * [answer], and counts them. The vault is open.
+     * [answer], and counts them; each switch-off also runs [onSwitchOff]. The vault is open.
      */
-    private class AnsweringVault(private val answer: AppResult<Unit>) : AuthRepository by unused() {
+    private class AnsweringVault(
+        private val answer: AppResult<Unit>,
+        private val onSwitchOff: () -> Unit = {},
+    ) : AuthRepository by unused() {
         val checks = AtomicInteger()
         val switchOffs = AtomicInteger()
 
@@ -180,6 +232,7 @@ class SettingsSecurityBiometricCheckTest {
         }
         override suspend fun disableBiometricUnlock(): AppResult<Unit> {
             switchOffs.incrementAndGet()
+            onSwitchOff()
             return answer
         }
     }
@@ -189,8 +242,9 @@ class SettingsSecurityBiometricCheckTest {
         override fun isBiometricEnabled(): Flow<Boolean> = flowOf(false)
     }
 
-    /** The switch of Biometric Unlock, which is in [state]: the first switch of the screen. */
+    /** The switch of Biometric Unlock, which is in [state]: the first switch of the screen, once the row is there. */
     private fun biometricSwitch(state: ToggleableState = ToggleableState.Off): SemanticsNode {
+        assertTrue("Settings must offer Biometric Unlock, with ${texts()}", BIOMETRIC_UNLOCK in texts())
         val switch = activity.semantics().firstOrNull { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
             ?: throw AssertionError("No switch on screen, with ${texts()}")
         assertEquals("Biometric Unlock must be $state", state, switch.config[SemanticsProperties.ToggleableState])
@@ -252,6 +306,7 @@ class SettingsSecurityBiometricCheckTest {
 
     private companion object {
         const val PASSWORD = "correct horse battery"
+        const val SETUP_PIN = "Setup / Change PIN"
         const val BIOMETRIC_UNLOCK = "Biometric Unlock"
         const val CONFIRM_TITLE = "Confirm Master Password"
         const val MASTER_PASSWORD = "Master password"

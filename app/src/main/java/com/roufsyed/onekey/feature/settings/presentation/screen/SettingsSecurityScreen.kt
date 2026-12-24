@@ -178,7 +178,11 @@ fun SettingsSecurityScreen(
                             modifier = Modifier.clickable(onClick = onSetupPin),
                         )
                     }
-                    if (canUseBiometric) {
+                    // The row also shows while biometric unlock is on and the phone cannot use a
+                    // strong biometric now (none enrolled any more, or the sensor unavailable),
+                    // so that it can still be turned off here. Its switch is then always on, so
+                    // a tap can only turn biometric unlock off.
+                    if (canUseBiometric || isBiometricEnabled) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         HighlightableRow(
                             isHighlighted = highlightKey == SettingsHighlightKeys.BIOMETRIC_UNLOCK,
