@@ -194,6 +194,9 @@ class AuthRepositoryImplLockTest {
      *   [TestCrypto] can hold it while it has the lock.
      * @property goesOnToTheDataStore whether it saves to the DataStore after its work on the
      *   auth store. It suspends there.
+     * @property readsTheDataStoreAfterwards whether, on the vault that [newVaultFor] makes, it
+     *   reads a setting from the DataStore after its work on the auth store, and saves nothing
+     *   there. It suspends there.
      * @property textWhileLocked the text it fails with, having changed nothing, while the vault
      *   is locked; null when it does its work on a locked vault too. A test that needs its work
      *   done opens the vault first ([newVaultFor]).
@@ -204,6 +207,7 @@ class AuthRepositoryImplLockTest {
         val onTheMigrator: Boolean = false,
         val derivesAKey: Boolean = false,
         val goesOnToTheDataStore: Boolean = false,
+        val readsTheDataStoreAfterwards: Boolean = false,
         val textWhileLocked: String? = null,
     ) {
         SIGN_UP("sign-up", "setupMasterPassword", derivesAKey = true),
@@ -243,6 +247,7 @@ class AuthRepositoryImplLockTest {
             "PIN removal with the master password",
             "removePinWithPassword",
             derivesAKey = true,
+            readsTheDataStoreAfterwards = true,
             textWhileLocked = "Could not remove the PIN. Nothing was changed.",
         ),
         RESET("reset", "resetVault", goesOnToTheDataStore = true),
@@ -600,7 +605,7 @@ class AuthRepositoryImplLockTest {
         // The tests below read "none of its work shows when its undispatched start returns" as
         // "it waits for the lock". That is sound only if, with the lock free, the work of each
         // entry point does show by then: it must have finished, or have reached the DataStore
-        // save that follows its work on the auth store.
+        // save or read that follows its work on the auth store.
         for (entryPoint in EntryPoint.entries) {
             newVaultFor(entryPoint)
             val before = workDone()
@@ -609,7 +614,7 @@ class AuthRepositoryImplLockTest {
 
             assertTrue(
                 "${entryPoint.label}: must have finished when its start returns",
-                call.isCompleted || entryPoint.goesOnToTheDataStore,
+                call.isCompleted || entryPoint.goesOnToTheDataStore || entryPoint.readsTheDataStoreAfterwards,
             )
             val after = workDone()
             assertNotEquals("${entryPoint.label}: its work must show in what the doubles recorded", before, after)
@@ -1003,7 +1008,7 @@ class AuthRepositoryImplLockTest {
             }
         }
 
-        fun succeeds(function: String, call: suspend () -> AppResult<Unit>) {
+        fun succeeds(function: String, call: suspend () -> AppResult<*>) {
             assertSuccess("$vault: $function", returns(function, call))
         }
     }

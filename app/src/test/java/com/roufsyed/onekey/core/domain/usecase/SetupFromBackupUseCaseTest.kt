@@ -305,8 +305,9 @@ private class CapturingFakeAuth : AuthRepository {
     override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> = unused()
     override suspend fun setupPin(pin: CharArray): AppResult<Unit> = unused()
     override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = unused()
-    override suspend fun disableBiometricUnlock(): AppResult<Unit> = unused()
-    override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> = unused()
+    override suspend fun disableBiometricUnlock(): AppResult<AuthRepository.QuickCopyRemoval> = unused()
+    override suspend fun removePinWithPassword(password: CharArray): AppResult<AuthRepository.QuickCopyRemoval> =
+        unused()
     override suspend fun changePassword(oldPassword: CharArray, newPassword: CharArray): AppResult<Unit> = unused()
     override suspend fun lock(): AppResult<Unit> = unused()
     override fun isUnlocked(): Flow<Boolean> = flowOf(false)

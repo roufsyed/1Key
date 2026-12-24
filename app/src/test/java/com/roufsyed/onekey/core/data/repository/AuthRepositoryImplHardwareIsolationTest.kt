@@ -74,15 +74,16 @@ import javax.crypto.spec.SecretKeySpec
  * off. It reports once at start, after its start-up work, and after every operation that can
  * change that. A sign-up, a restore, an unlock or a turn-on of biometric unlock that seals or
  * moves the quick copy, a PIN set, a turn-on of biometric unlock, a reset and a clear of
- * everything report false; a turn-off of biometric unlock and a removal of the PIN report what
- * the store then says. It never reports true while an entry of the quick copy is stored, nor
- * while PIN or biometric unlock is on or cannot be read.
+ * everything report false; an unlock that removes the quick copy reports true; a turn-off of
+ * biometric unlock and a removal of the PIN, which may remove the quick copy as well, report
+ * what the store then says. It never reports true while an entry of the quick copy is stored,
+ * nor while PIN or biometric unlock is on or cannot be read.
  *
  * Runs the real repository on [SimulatedDiskPrefs], [TestCrypto] for the Keystore keys and
  * Argon2id, and a real DataStore; [FaultyPrefs] and [FaultyDataStore] can make their reads, or
  * a save of the DataStore, fail. Each report is recorded in the order it came, per process.
  * Vaults are made by the real sign-up, then changed in the store the way a downgrade or a lost
- * quick copy leaves them, and 1Key is started on them. One test starts 1Key through the
+ * quick copy leaves them, and 1Key is started on them. Two tests start 1Key through the
  * constructor that Hilt uses instead, to show that its reports reach a real
  * [HardwareKeyIsolationProbe].
  */
@@ -272,6 +273,19 @@ class AuthRepositoryImplHardwareIsolationTest {
         assertEquals("nothing repaired", listOf(false), reports)
     }
 
+    @Test fun an_unlock_that_removes_the_quick_copy_reports_true() = runBlocking {
+        // PIN and biometric unlock off, and the password copy from an earlier boot: the unlock
+        // removes the quick copy, and reports true at once.
+        signUp()
+        nextBoot()
+        assertEquals("at start, with the quick copy", listOf(false), reports)
+
+        assertSuccess("the unlock", unlock())
+
+        assertTrue("The quick copy is gone", disk.onDisk().keys.none { it in QUICK_COPY_ENTRIES })
+        assertEquals(listOf(false, true), reports)
+    }
+
     @Test fun a_PIN_set_reports_false() = runBlocking {
         newPasswordOnlyVault()
         assertEquals(listOf(true), reports)
@@ -332,7 +346,7 @@ class AuthRepositoryImplHardwareIsolationTest {
     }
 
     @Test fun a_removal_of_the_PIN_reports_what_the_store_then_says() = runBlocking {
-        val removals = mapOf<String, suspend () -> AppResult<Unit>>(
+        val removals = mapOf<String, suspend () -> AppResult<*>>(
             "removePinWithPassword" to { repo.removePinWithPassword(password.toCharArray()) },
             "resetPin" to { repo.resetPin() },
         )
@@ -352,6 +366,21 @@ class AuthRepositoryImplHardwareIsolationTest {
             assertSuccess(name, removal())
             assertEquals("$name, without a quick copy", listOf(false, false, false, true), reports)
         }
+    }
+
+    @Test fun a_removal_of_the_PIN_that_removes_the_quick_copy_reports_true() = runBlocking {
+        // Biometric unlock off, and the password copy from an earlier boot: the removal of the
+        // PIN with the master password removes the quick copy in the same save, and reports true.
+        signUp()
+        assertSuccess("the PIN set", setupPin())
+        nextBoot()
+        assertSuccess("the PIN unlock", repo.unlockWithPin(pin.toCharArray()))
+        assertEquals("at start, with the quick copy", listOf(false), reports)
+
+        assertSuccess("the removal", repo.removePinWithPassword(password.toCharArray()))
+
+        assertTrue("The quick copy is gone", disk.onDisk().keys.none { it in QUICK_COPY_ENTRIES })
+        assertEquals(listOf(false, true), reports)
     }
 
     @Test fun a_reset_and_a_clear_of_everything_report_false() = runBlocking {
@@ -394,6 +423,30 @@ class AuthRepositoryImplHardwareIsolationTest {
 
         val afterPinSet = awaitProbeResult(probe) { !it.passwordOnly }
         assertEquals("the quick copy key's tier, after the PIN set", HardwareKeyIsolationTier.STRONGBOX, afterPinSet.tier)
+    }
+
+    @Test fun an_unlock_that_removes_the_quick_copy_shows_password_only_without_a_restart() = runBlocking {
+        val probe = HardwareKeyIsolationProbe(
+            crypto = WithAuthStoreKey(crypto),
+            appScope = newScope(),
+            sdkInt = 34,
+            keyFacts = { key -> if (key === AUTH_STORE_KEY) TEE_FACTS else STRONGBOX_FACTS },
+            strongBoxHint = { false },
+        )
+        // A vault with its quick copy and PIN and biometric off, and 1Key started on it through
+        // the constructor that Hilt uses, in a later boot than its password copy; then Settings
+        // starts the probe.
+        signUp()
+        nextBoot(probe)
+        probe.start()
+
+        val atStart = awaitProbeResult(probe) { !it.passwordOnly }
+        assertEquals("the quick copy key's tier, at start", HardwareKeyIsolationTier.STRONGBOX, atStart.tier)
+
+        assertSuccess("the unlock that removes the quick copy", unlock())
+
+        val afterTheUnlock = awaitProbeResult(probe) { it.passwordOnly }
+        assertEquals("the auth store key's tier, after the unlock", HardwareKeyIsolationTier.TEE, afterTheUnlock.tier)
     }
 
     // -- Harness -----------------------------------------------------------------------------
@@ -454,10 +507,13 @@ class AuthRepositoryImplHardwareIsolationTest {
         startProcess(probe)
     }
 
-    /** The device restarts: the next boot count, a clock that starts again, and 1Key started anew. */
-    private suspend fun nextBoot() {
+    /**
+     * The device restarts: the next boot count, a clock that starts again, and 1Key started anew.
+     * For [probe], see [startProcess].
+     */
+    private suspend fun nextBoot(probe: HardwareKeyIsolationProbe? = null) {
         bootStamp.stamp = "${bootStamp.stamp.substringBefore(':').toInt() + 1}:60000"
-        restart()
+        restart(probe)
     }
 
     /**

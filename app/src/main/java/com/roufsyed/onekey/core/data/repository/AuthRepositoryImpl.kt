@@ -697,10 +697,11 @@ class AuthRepositoryImpl internal constructor(
      * the two stored copies of the vault key, the password copy with the key of that check
      * and the quick copy with its Keystore key, neither of which creates a key; the choice of
      * the vault key from what they gave, which, when the vault is open already, keeps the key
-     * held ([chooseVaultKey]); one save of what an older or damaged vault lacks, whose
-     * failure never fails the unlock ([saveUnlockRepairs]); then the vault opens, the Secret
-     * Key holder first and [VaultKeyHolder.setKey] last; and, unless the guard is latched,
-     * the copies for the sync. The sync starts once the lock is given back ([startSync]).
+     * held ([chooseVaultKey]); one save of what an older or damaged vault lacks, and of the
+     * removal of a quick copy that PIN and biometric unlock no longer use, whose failure never
+     * fails the unlock ([saveUnlockRepairs]); then the vault opens, the Secret Key holder first
+     * and [VaultKeyHolder.setKey] last; and, unless the guard is latched, the copies for the
+     * sync. The sync starts once the lock is given back ([startSync]).
      *
      * So an unlock of a locked vault either fails with nothing opened, or opens the vault
      * and succeeds: once the vault is open, nothing can turn the result into an error, the
@@ -757,9 +758,11 @@ class AuthRepositoryImpl internal constructor(
                         // is saved, deleted or put in a holder.
                         val chosen = chooseVaultKey(passwordCopy, quickCopy)
 
-                        // What an older or damaged vault lacks, in one save that never fails
-                        // the unlock. The upgrade of a PBKDF2 check derives from the caller's
-                        // password array itself: the derivations read it and never zero it.
+                        // What an older or damaged vault lacks, and the removal of a quick copy
+                        // that PIN and biometric unlock no longer use, in one save that never
+                        // fails the unlock. The upgrade of a PBKDF2 check derives from the
+                        // caller's password array itself: the derivations read it and never
+                        // zero it.
                         saveUnlockRepairs(password, secretKey, kdfVersion, verifier, passwordCheckKey, chosen)
 
                         // The vault opens only now, after every step that can fail. The
@@ -1062,7 +1065,7 @@ class AuthRepositoryImpl internal constructor(
         )
     }
 
-    /** What the save of a master-password unlock stores, as its log line names it. */
+    /** What the save of a master-password unlock changes, as its log line names it. */
     private enum class UnlockRepair {
         /** A PBKDF2 password check moved to Argon2id, with a new password copy. */
         PASSWORD_CHECK_UPGRADED,
@@ -1075,6 +1078,9 @@ class AuthRepositoryImpl internal constructor(
 
         /** The quick copy moved from the legacy Keystore key to the upgraded one. */
         QUICK_COPY_MOVED,
+
+        /** The whole quick copy removed, as PIN and biometric unlock are both off ([planQuickCopyRemoval]). */
+        QUICK_COPY_REMOVED,
     }
 
     /**
@@ -1082,19 +1088,20 @@ class AuthRepositoryImpl internal constructor(
      *
      * @property changes the changes to save.
      * @property repairs what the changes are, as the log line of the save names them.
-     * @property retiredAlias the Keystore alias that the save stops using, for the delete after
-     *   a save that succeeded ([deleteRetiredAlias]); null when it stops using none.
+     * @property retiredPairs the pairs of the quick copy whose Keystore aliases the save stops
+     *   using, for the deletes after a save that succeeded ([deleteRetiredKeys]); empty when it
+     *   stops using none.
      */
     private class PlannedRepairs(
         val changes: AuthChanges,
         val repairs: List<UnlockRepair>,
-        val retiredAlias: String?,
+        val retiredPairs: List<QuickPair>,
     )
 
     /**
-     * Plans, for one guarded save, what [vault] showed that an older or damaged vault lacks.
-     * Plans nothing while the guard is latched, or when the two copies opened to different
-     * keys:
+     * Plans, for one guarded save, what [vault] showed that an older or damaged vault lacks,
+     * and the removal of a quick copy that PIN and biometric unlock no longer use. Plans
+     * nothing while the guard is latched, or when the two copies opened to different keys:
      *  - A PBKDF2 password check moves to Argon2id, with a new password copy and the boot
      *    stamp of this save ([upgradedPasswordCheck]).
      *  - Beside any other check, a password copy that is missing or clearly broken is sealed
@@ -1121,13 +1128,13 @@ class AuthRepositoryImpl internal constructor(
         val changes = AuthChanges()
         val repairs = mutableListOf<UnlockRepair>()
         planPasswordCopy(password, secretKey, kdfVersion, verifier, passwordCheckKey, vault, changes, repairs)
-        val retiredAlias = if (vault.passwordCopyMatched) {
+        val retiredPairs = if (vault.passwordCopyMatched) {
             planQuickCopy(vault, changes, repairs, biometricTurningOn)
         } else {
-            null
+            emptyList()
         }
         if (repairs.isEmpty()) return null
-        return PlannedRepairs(changes, repairs, retiredAlias)
+        return PlannedRepairs(changes, repairs, retiredPairs)
     }
 
     /**
@@ -1176,11 +1183,11 @@ class AuthRepositoryImpl internal constructor(
      *
      * Never fails the unlock. A save that fails leaves the store as it was, latches the guard
      * and deletes no key, and the unlock goes on with [vault]'s key. After a save that
-     * succeeded, the Keystore alias that it stopped using is deleted ([deleteRetiredAlias]),
-     * and a quick copy that it sealed or moved is reported ([reportQuickCopyStored]).
+     * succeeded, the Keystore aliases that it stopped using are deleted ([deleteRetiredKeys]),
+     * and what it did to the quick copy is reported ([reportQuickCopyChange]).
      *
      * Nothing suspends after the save, here or in the unlock before the vault opens, so no
-     * cancellation can come between the save, the delete and the open.
+     * cancellation can come between the save, the deletes and the open.
      */
     private suspend fun saveUnlockRepairs(
         password: CharArray,
@@ -1202,20 +1209,26 @@ class AuthRepositoryImpl internal constructor(
         }
         Log.i(TAG, "Unlock save ${if (saved) "done" else "failed"}: ${planned.repairs.joinToString { it.name }}")
         if (saved) {
-            deleteRetiredAlias(planned.retiredAlias)
-            reportQuickCopyStored(planned.repairs)
+            deleteRetiredKeys(planned.retiredPairs)
+            reportQuickCopyChange(planned.repairs)
         }
     }
 
     /**
-     * Deletes [alias], the Keystore alias that a save which succeeded stopped using, while the
-     * guard is clear; does nothing when [alias] is null. A delete that fails is only logged,
-     * and that alias then wraps nothing that the store refers to.
+     * Deletes the Keystore alias of each of [pairs], which a save that succeeded stopped
+     * using, while the guard is clear; does nothing when [pairs] is empty. A delete that fails
+     * is only logged, by the class name of its failure, and that alias then wraps nothing that
+     * the store refers to.
      */
-    private fun deleteRetiredAlias(alias: String?) {
-        if (alias == null || !mayDeleteVaultKeys()) return
-        runCatching { crypto.deleteKeystoreKey(alias) }
-            .onFailure { Log.w(TAG, "Legacy vault key delete failed: ${it.javaClass.simpleName}") }
+    private fun deleteRetiredKeys(pairs: List<QuickPair>) {
+        if (pairs.isEmpty() || !mayDeleteVaultKeys()) return
+        for (pair in pairs) {
+            runCatching { crypto.deleteKeystoreKey(pair.alias) }
+                .onFailure {
+                    val which = if (pair == QuickPair.V1) "Legacy" else "Upgraded"
+                    Log.w(TAG, "$which vault key delete failed: ${it.javaClass.simpleName}")
+                }
+        }
     }
 
     /**
@@ -1263,13 +1276,13 @@ class AuthRepositoryImpl internal constructor(
     }
 
     /**
-     * Puts in [changes] the quick copy that a master-password unlock, or turning on biometric
-     * unlock ([enableBiometricUnlock]), seals, when it seals one, and adds what it did to
-     * [repairs]. Only for an operation in which the password copy opened to [vault]'s key:
+     * Puts in [changes] what a master-password unlock, or turning on biometric unlock
+     * ([enableBiometricUnlock]), does to the quick copy, when it does anything, and adds what it
+     * did to [repairs]. Only for an operation in which the password copy opened to [vault]'s key:
      * besides sign-up and a PIN set that finds neither pair stored ([setupPin]), only such an
      * operation may generate a Keystore key under the alias of the quick copy, which destroys
-     * any key there. And only while PIN or biometric unlock is on, biometric unlock counting
-     * as on when [biometricTurningOn], and neither setting failed to read ([readQuickSignals]):
+     * any key there. While PIN or biometric unlock is on, biometric unlock counting as on when
+     * [biometricTurningOn], and neither setting failed to read ([readQuickSignals]):
      *  - A quick copy that is missing or clearly broken is sealed again
      *    ([QuickSealMode.STRICT]).
      *  - A quick copy on the legacy key moves to the upgraded key on API 28+, once the
@@ -1279,39 +1292,103 @@ class AuthRepositoryImpl internal constructor(
      *    copy being moved still needs: on API 26-30 a get-or-create of that key can replace
      *    it. When no upgraded copy can be made, nothing moves.
      *
-     * The settings are read only when a copy is due, so an unlock whose copies are whole
-     * reads neither.
+     * While both settings are off, as a master-password unlock reads them, the whole quick copy
+     * is removed ([planQuickCopyRemoval]) once the password copy is from an earlier boot and the
+     * quick copy opened to the same key or never opens again ([openedOrClearlyBroken]). A
+     * setting that cannot be read keeps the quick copy as it is.
      *
-     * @return the alias of the legacy key when the save moves the quick copy off it, for the
-     *   delete after that save; otherwise null.
+     * The settings are read only when the copies show that a quick copy is due or may go.
+     *
+     * @return the pairs whose Keystore aliases the save stops using, for the deletes after that
+     *   save: the legacy pair when it moves the quick copy off it, both pairs when it removes the
+     *   quick copy; otherwise none.
      */
     private suspend fun planQuickCopy(
         vault: ChosenVaultKey,
         changes: AuthChanges,
         repairs: MutableList<UnlockRepair>,
         biometricTurningOn: Boolean,
-    ): String? {
+    ): List<QuickPair> {
         val quickCopy = vault.quickCopy
-        val pair = quickCopy.referencedPair ?: return null
+        val pair = quickCopy.referencedPair ?: return emptyList()
         val reseal = quickCopy.referenced.isAbsentOrClearlyBroken()
-        val move = !reseal && pair == QuickPair.V1 &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && passwordCopyFromAnEarlierBoot()
-        if (!reseal && !move) return null
-        if (!readQuickSignals(biometricTurningOn).allowNewQuickCopy) return null
+        val onTheLegacyKey = !reseal && pair == QuickPair.V1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        // A turn-on of biometric unlock counts that setting as on, so it never removes the quick copy.
+        val mayGoByItsCopies = !biometricTurningOn && quickCopy.openedOrClearlyBroken()
+        val fromAnEarlierBoot = (onTheLegacyKey || mayGoByItsCopies) && passwordCopyFromAnEarlierBoot()
+        val move = onTheLegacyKey && fromAnEarlierBoot
+        val mayGo = mayGoByItsCopies && fromAnEarlierBoot
+        if (!reseal && !move && !mayGo) return emptyList()
+        val signals = readQuickSignals(biometricTurningOn)
+        if (mayGo && signals.bothOff) return planQuickCopyRemoval(changes, repairs)
+        if (!(reseal || move) || !signals.allowNewQuickCopy) return emptyList()
         val sealed = try {
             vaultKeyCopies.sealQuickCopy(vault.vaultKey, if (move) QuickSealMode.UPGRADE else QuickSealMode.STRICT)
         } catch (e: Exception) {
             Log.w(TAG, "No quick copy was sealed: ${e.javaClass.simpleName}")
-            return null
+            return emptyList()
         }
         vaultKeyCopies.putQuickCopy(changes, sealed)
         if (!move) {
             repairs += UnlockRepair.QUICK_COPY_SEALED
-            return null
+            return emptyList()
         }
         changes.remove(QuickPair.V1.ciphertextKey).remove(QuickPair.V1.ivKey)
         repairs += UnlockRepair.QUICK_COPY_MOVED
-        return QuickPair.V1.alias
+        return listOf(QuickPair.V1)
+    }
+
+    /**
+     * For a PIN removal ([removePinWithPassword]), whose save turns PIN unlock off: puts in
+     * [changes] the removal of the whole quick copy ([planQuickCopyRemoval]) when biometric
+     * unlock is off too, as read from the DataStore ([readBiometricSignal]), the password copy
+     * opened in this operation to the vault key and is from an earlier boot
+     * ([passwordCopyFromAnEarlierBoot]), and the quick copy opened to the same key or never
+     * opens again ([openedOrClearlyBroken]). The setting is read only once the copies show
+     * that, and a setting that cannot be read keeps the quick copy as it is.
+     *
+     * @return both pairs when the save removes the quick copy, for the deletes after that save;
+     *   otherwise none.
+     */
+    private suspend fun planQuickCopyRemovalWithThePin(
+        vault: ChosenVaultKey,
+        changes: AuthChanges,
+        repairs: MutableList<UnlockRepair>,
+    ): List<QuickPair> {
+        // The password copy opened to the vault key only when the two copies agree.
+        if (!vault.passwordCopyMatched || !vault.quickCopy.openedOrClearlyBroken()) return emptyList()
+        if (!passwordCopyFromAnEarlierBoot() || readBiometricSignal() != QuickSignal.OFF) return emptyList()
+        return planQuickCopyRemoval(changes, repairs)
+    }
+
+    /**
+     * Puts in [changes] the removal of the whole quick copy, both pairs and ks_upgraded, and adds
+     * it to [repairs]. Only for an operation that found PIN and biometric unlock both off, or
+     * turns the last of them off, and whose password copy, durable from an earlier boot, opened
+     * to the vault key: that copy then still opens the vault, and the quick copy held the same
+     * key or never opens again.
+     *
+     * @return both pairs: once the save has succeeded, their Keystore aliases wrap nothing that
+     *   the store refers to.
+     */
+    private fun planQuickCopyRemoval(changes: AuthChanges, repairs: MutableList<UnlockRepair>): List<QuickPair> {
+        vaultKeyCopies.removeQuickCopy(changes)
+        repairs += UnlockRepair.QUICK_COPY_REMOVED
+        return QuickPair.entries
+    }
+
+    /**
+     * Whether this quick copy may go as far as it shows: it opened, from either pair, which
+     * holds the key of the password copy when both opened ([chooseVaultKey]), or a pair of it is
+     * stored and each pair is missing or clearly broken, so that it never opens again. A pair
+     * that failed for a reason that may pass keeps it, and so does a ks_upgraded that could not
+     * be read; with neither pair stored there is nothing to remove.
+     */
+    private fun QuickCopyOpen.openedOrClearlyBroken(): Boolean {
+        if (opened != null) return true
+        val other = other ?: return false
+        return referenced.isAbsentOrClearlyBroken() && other.isAbsentOrClearlyBroken() &&
+            (referenced is CopyOpen.Broken || other is CopyOpen.Broken)
     }
 
     /**
@@ -1338,15 +1415,18 @@ class AuthRepositoryImpl internal constructor(
         val allowNewQuickCopy: Boolean
             get() = pin != QuickSignal.UNKNOWN && biometric != QuickSignal.UNKNOWN &&
                 (pin == QuickSignal.ON || biometric == QuickSignal.ON)
+
+        /** Whether both settings were read, and both are off. */
+        val bothOff: Boolean
+            get() = pin == QuickSignal.OFF && biometric == QuickSignal.OFF
     }
 
     /**
      * Reads the two quick unlock settings. PIN unlock is on while the auth store holds a PIN
-     * check. Biometric unlock is on while the DataStore says so, read from the DataStore
-     * itself: the snapshot that AppPreferencesRepositoryImpl keeps starts out empty, which
-     * would read as off. When [biometricTurningOn], the operation turns biometric unlock on,
-     * so it is on and the DataStore is not read. A setting whose read throws is UNKNOWN, and
-     * the failure is logged by its class name.
+     * check. Biometric unlock is as [readBiometricSignal] reads it, except when
+     * [biometricTurningOn]: the operation turns biometric unlock on, so it is on and the
+     * DataStore is not read. A setting whose read throws is UNKNOWN, and the failure is logged
+     * by its class name.
      */
     private suspend fun readQuickSignals(biometricTurningOn: Boolean): QuickSignals {
         val pin = try {
@@ -1356,15 +1436,22 @@ class AuthRepositoryImpl internal constructor(
             QuickSignal.UNKNOWN
         }
         if (biometricTurningOn) return QuickSignals(pin, QuickSignal.ON)
-        val biometric = try {
-            if (dataStore.data.first()[KEY_BIOMETRIC_ENABLED] == true) QuickSignal.ON else QuickSignal.OFF
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "The biometric setting could not be read: ${e.javaClass.simpleName}")
-            QuickSignal.UNKNOWN
-        }
-        return QuickSignals(pin, biometric)
+        return QuickSignals(pin, readBiometricSignal())
+    }
+
+    /**
+     * Reads the biometric setting. Biometric unlock is on while the DataStore says so, read
+     * from the DataStore itself: the snapshot that AppPreferencesRepositoryImpl keeps starts out
+     * empty, which would read as off. A read that throws gives UNKNOWN, and the failure is
+     * logged by its class name.
+     */
+    private suspend fun readBiometricSignal(): QuickSignal = try {
+        if (dataStore.data.first()[KEY_BIOMETRIC_ENABLED] == true) QuickSignal.ON else QuickSignal.OFF
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "The biometric setting could not be read: ${e.javaClass.simpleName}")
+        QuickSignal.UNKNOWN
     }
 
     /**
@@ -1374,29 +1461,60 @@ class AuthRepositoryImpl internal constructor(
      * open the vault key, nor while PIN or biometric unlock is on: a setting that cannot be read
      * is UNKNOWN, and a store that cannot be read reports false. Called under the auth lock
      * after what can turn the state on: the start, a switch-off of biometric unlock and a
-     * removal of the PIN. What can only turn it off reports false itself, right after its save.
+     * removal of the PIN. A master-password unlock that removes the quick copy reports true
+     * itself ([reportQuickCopyChange]), and what can only turn the state off reports false
+     * itself, each right after its save.
      */
     private suspend fun reportPasswordOnlyState() {
         val noQuickCopy = try {
-            authPrefs.getBoolean(SP_SETUP_COMPLETE, false) &&
-                QuickPair.entries.none { authPrefs.contains(it.ciphertextKey) || authPrefs.contains(it.ivKey) }
+            authPrefs.getBoolean(SP_SETUP_COMPLETE, false) && !quickCopyEntryStored()
         } catch (e: Exception) {
             Log.w(TAG, "The quick copy entries could not be read: ${e.javaClass.simpleName}")
             false
         }
-        val passwordOnly = noQuickCopy && readQuickSignals(biometricTurningOn = false).let {
-            it.pin == QuickSignal.OFF && it.biometric == QuickSignal.OFF
-        }
+        val passwordOnly = noQuickCopy && readQuickSignals(biometricTurningOn = false).bothOff
         reportPasswordOnly(passwordOnly)
     }
 
     /**
-     * Reports false after a save that sealed or moved the quick copy ([repairs]): a pair of it is
-     * stored, so the vault is not master-password-only. Nothing suspends here.
+     * Whether the quick copy waits for a later master-password unlock to remove it: an entry of
+     * either pair of it is still stored, and PIN and biometric unlock are both off as
+     * [readQuickSignals] reads them. For the result of a turn-off of biometric unlock or of a
+     * removal of the PIN, under the auth lock after its save. The settings are read only while
+     * an entry is stored. [AuthRepository.QuickCopyRemoval.NONE_PENDING] also when the store or
+     * a setting cannot be read, so that the user is never told that quick unlock is off while
+     * it may be on.
      */
-    private fun reportQuickCopyStored(repairs: List<UnlockRepair>) {
-        if (UnlockRepair.QUICK_COPY_SEALED in repairs || UnlockRepair.QUICK_COPY_MOVED in repairs) {
-            reportPasswordOnly(false)
+    private suspend fun quickCopyRemovalAfterTurnOff(): AuthRepository.QuickCopyRemoval {
+        val stored = try {
+            quickCopyEntryStored()
+        } catch (e: Exception) {
+            Log.w(TAG, "The quick copy entries could not be read: ${e.javaClass.simpleName}")
+            false
+        }
+        return if (stored && readQuickSignals(biometricTurningOn = false).bothOff) {
+            AuthRepository.QuickCopyRemoval.PENDING
+        } else {
+            AuthRepository.QuickCopyRemoval.NONE_PENDING
+        }
+    }
+
+    /** Whether the auth store holds an entry of either pair of the quick copy. Throws when it cannot be read. */
+    private fun quickCopyEntryStored(): Boolean =
+        QuickPair.entries.any { authPrefs.contains(it.ciphertextKey) || authPrefs.contains(it.ivKey) }
+
+    /**
+     * Reports what a save that succeeded did to the quick copy ([repairs]), without suspending:
+     * false after it sealed or moved the quick copy, as a pair of it is then stored; true after
+     * it removed the whole quick copy, which a save does only in an operation whose password
+     * copy opened the vault and which found PIN and biometric unlock both off, or turned the
+     * last of them off ([planQuickCopyRemoval]).
+     */
+    private fun reportQuickCopyChange(repairs: List<UnlockRepair>) {
+        when {
+            UnlockRepair.QUICK_COPY_REMOVED in repairs -> reportPasswordOnly(true)
+            UnlockRepair.QUICK_COPY_SEALED in repairs || UnlockRepair.QUICK_COPY_MOVED in repairs ->
+                reportPasswordOnly(false)
         }
     }
 
@@ -1885,8 +2003,8 @@ class AuthRepositoryImpl internal constructor(
                         if (planned != null) {
                             save(planned.changes)
                             Log.i(TAG, "Biometric turn-on save done: ${planned.repairs.joinToString { it.name }}")
-                            deleteRetiredAlias(planned.retiredAlias)
-                            reportQuickCopyStored(planned.repairs)
+                            deleteRetiredKeys(planned.retiredPairs)
+                            reportQuickCopyChange(planned.repairs)
                         }
                         // The biometric unlock opens the pair in use alone (unwrapStoredKey).
                         val quickCopySealed = planned?.repairs?.contains(UnlockRepair.QUICK_COPY_SEALED) == true
@@ -1923,16 +2041,21 @@ class AuthRepositoryImpl internal constructor(
      * Turns biometric unlock off: saves the biometric setting as off in the DataStore, under
      * the auth lock, so that it never falls between two steps of another holder, such as the
      * save of a quick copy and of the setting in [enableBiometricUnlock]. The quick copy of the
-     * vault key stays, and nothing else is saved. Then, still under the lock, it reports whether
-     * the vault is now master-password-only ([reportPasswordOnlyState]).
+     * vault key stays, and nothing else is saved: while PIN unlock is off too, a later
+     * master-password unlock removes it, once that is safe ([planQuickCopy]). Then, still under
+     * the lock, it reports whether the vault is now master-password-only
+     * ([reportPasswordOnlyState]), and returns whether that removal is pending
+     * ([quickCopyRemovalAfterTurnOff]).
      */
-    override suspend fun disableBiometricUnlock(): AppResult<Unit> = runCatchingResult {
-        migrationComplete.await()
-        guard.mutex.withLock {
-            dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = false }
-            reportPasswordOnlyState()
+    override suspend fun disableBiometricUnlock(): AppResult<AuthRepository.QuickCopyRemoval> =
+        runCatchingResult {
+            migrationComplete.await()
+            guard.mutex.withLock {
+                dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = false }
+                reportPasswordOnlyState()
+                quickCopyRemovalAfterTurnOff()
+            }
         }
-    }
 
     // ── Core verification helpers ─────────────────────────────────────────────
 
@@ -2183,10 +2306,13 @@ class AuthRepositoryImpl internal constructor(
      * is missing or clearly broken is sealed again, and a PBKDF2 password check moves to
      * Argon2id with a new password copy. When that seal fails, the save removes the PIN alone.
      *
-     * The quick copy stays as it is, and no Keystore key is made or deleted. [planQuickCopy] is
-     * left out: it would count the PIN that this save removes as on, and the next
-     * master-password unlock seals the quick copy again, or moves it, while PIN or biometric
-     * unlock is on. The vault is not opened again, and no sync starts.
+     * The same save removes the whole quick copy when biometric unlock is off too, the password
+     * copy opened in this call and is from an earlier boot, and the quick copy opened to the
+     * same key or never opens again ([planQuickCopyRemovalWithThePin]); only after that save,
+     * and while the guard is clear, are the Keystore aliases of both pairs deleted
+     * ([deleteRetiredKeys]). Otherwise the quick copy stays as it is, and no Keystore key is
+     * deleted. No Keystore key is made: [planQuickCopy] is left out, as it would count the PIN
+     * that this save removes as on. The vault is not opened again, and no sync starts.
      *
      * Fails with [PIN_NOT_REMOVED_MESSAGE] when the vault is locked, and when it was locked while
      * the key was derived and a stored copy opened; when it was locked then and no stored copy
@@ -2197,8 +2323,11 @@ class AuthRepositoryImpl internal constructor(
      *
      * Zeroes [password] on every path once the lock is held, and the Secret Key it read. A call
      * cancelled before it holds the lock does nothing, and [password] stays the caller's.
+     *
+     * @return whether the quick copy now waits for a later master-password unlock to remove it
+     *   ([quickCopyRemovalAfterTurnOff]).
      */
-    override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> =
+    override suspend fun removePinWithPassword(password: CharArray): AppResult<AuthRepository.QuickCopyRemoval> =
         withContext(Dispatchers.Default) {
             runCatchingResult {
                 migrationComplete.await()
@@ -2236,16 +2365,21 @@ class AuthRepositoryImpl internal constructor(
                         planPasswordCopy(
                             password, secretKey, kdfVersion, verifier, passwordCheckKey, chosen, changes, repairs,
                         )
+                        val retiredPairs = planQuickCopyRemovalWithThePin(chosen, changes, repairs)
                         save(changes)
                         if (repairs.isNotEmpty()) {
                             Log.i(TAG, "PIN removal save done: ${repairs.joinToString { it.name }}")
                         }
+                        // Only after the save that stopped using them, which save() confirmed.
+                        deleteRetiredKeys(retiredPairs)
                     } finally {
                         password.fill(' ')
                         secretKey?.fill(0)
                     }
-                    // Reached only after the save: whether the vault is now master-password-only.
+                    // Reached only after the save: whether the vault is now master-password-only,
+                    // and whether the quick copy waits for a later master-password unlock.
                     reportPasswordOnlyState()
+                    quickCopyRemovalAfterTurnOff()
                 }
             }
         }

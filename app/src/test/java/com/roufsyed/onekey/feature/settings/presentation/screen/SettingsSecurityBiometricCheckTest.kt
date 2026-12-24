@@ -17,6 +17,7 @@ import androidx.core.view.children
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.core.domain.model.map
 import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthStoreGuard
@@ -230,10 +231,10 @@ class SettingsSecurityBiometricCheckTest {
             checks.incrementAndGet()
             return answer
         }
-        override suspend fun disableBiometricUnlock(): AppResult<Unit> {
+        override suspend fun disableBiometricUnlock(): AppResult<AuthRepository.QuickCopyRemoval> {
             switchOffs.incrementAndGet()
             onSwitchOff()
-            return answer
+            return answer.map { AuthRepository.QuickCopyRemoval.NONE_PENDING }
         }
     }
 

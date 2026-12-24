@@ -99,6 +99,14 @@ fun SettingsSecurityScreen(
                     removePinAttemptsRemaining = 3
                     snackbarHostState.showSnackbar("PIN removed - master password is now required to unlock")
                 }
+                SettingsEvent.QuickCopyRemovalPending -> {
+                    snackbarHostState.showSnackbar(
+                        message = "Quick unlock is off. 1Key will remove its quick unlock copy the next time " +
+                            "you unlock with your master password, once that is safe.",
+                        withDismissAction = true,
+                        duration = SnackbarDuration.Long,
+                    )
+                }
                 is SettingsEvent.PinRemoveConfirmFailed -> {
                     removePinPasswordError = true
                     removePinAttemptsRemaining = event.attemptsRemaining

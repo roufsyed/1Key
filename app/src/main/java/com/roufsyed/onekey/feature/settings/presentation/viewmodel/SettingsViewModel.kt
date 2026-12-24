@@ -44,6 +44,14 @@ sealed class SettingsEvent {
     data class PinRemoveConfirmFailed(val attemptsRemaining: Int) : SettingsEvent()
 
     /**
+     * A removal of the PIN or a turn-off of Biometric Unlock left both off, and the quick copy
+     * of the vault key stays until a later master-password unlock may safely remove it
+     * ([AuthRepository.QuickCopyRemoval.PENDING]). After a removal of the PIN it comes after
+     * [PinRemoved].
+     */
+    data object QuickCopyRemovalPending : SettingsEvent()
+
+    /**
      * The vault is deleted. Only a Settings screen that is still on screen gets this, to close
      * its dialog: the sign-up comes once no vault exists, without it (LockScreenRedirect).
      */
@@ -295,8 +303,12 @@ class SettingsViewModel @Inject constructor(
 
     fun disableBiometricUnlock() {
         viewModelScope.launch {
-            val result = authRepository.disableBiometricUnlock()
-            if (result is AppResult.Error) _event.emit(SettingsEvent.Error(result.message ?: "Unknown error"))
+            when (val result = authRepository.disableBiometricUnlock()) {
+                is AppResult.Success -> if (result.data == AuthRepository.QuickCopyRemoval.PENDING) {
+                    _event.emit(SettingsEvent.QuickCopyRemovalPending)
+                }
+                is AppResult.Error -> _event.emit(SettingsEvent.Error(result.message ?: "Unknown error"))
+            }
         }
     }
 
@@ -417,6 +429,9 @@ class SettingsViewModel @Inject constructor(
                     is AppResult.Success -> {
                         authAttemptsStore.resetBiometricEnable()
                         _event.emit(SettingsEvent.PinRemoved)
+                        if (checked.data == AuthRepository.QuickCopyRemoval.PENDING) {
+                            _event.emit(SettingsEvent.QuickCopyRemovalPending)
+                        }
                     }
                     is AppResult.Error -> {
                         // Only a wrong password counts, as in enableBiometricWithVerification.

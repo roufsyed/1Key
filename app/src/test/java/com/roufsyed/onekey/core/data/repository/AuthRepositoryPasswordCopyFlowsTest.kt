@@ -7,9 +7,11 @@ import android.util.Base64
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
 import com.roufsyed.onekey.core.domain.model.isWrongCredential
+import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.BrokenReason
 import com.roufsyed.onekey.core.security.CopyOpen
@@ -66,7 +68,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -124,16 +128,21 @@ import javax.crypto.spec.SecretKeySpec
  * master-password unlock at the same time waits for both, and the biometric unlock then opens the
  * vault. A copy that opens to another key than the key held, a quick copy in use that stays
  * missing or clearly broken, and a setting that cannot be saved each fail the turn-on, with the
- * setting as it was. A turn-off saves the setting alone.
+ * setting as it was. A turn-off saves the setting alone, and tells whether the quick copy now
+ * waits for a master-password unlock to remove it: while PIN unlock is off too.
  *
  * The PIN removal checks the master password of the open vault, and fails on a locked vault,
  * which it never opens. One guarded save then removes the PIN check and stores what a
  * master-password unlock repairs in the password copy: a password copy that is missing or
  * clearly broken is sealed again, and a PBKDF2 check moves to Argon2id with a new one. When that
- * seal fails, the save removes the PIN check alone. The quick copy stays as it is, and no
- * Keystore key is made or deleted (A4). A wrong password, a copy that opens to another key than
- * the key held, and a save that fails each leave everything as it was, and no removal starts a
- * sync.
+ * seal fails, the save removes the PIN check alone. While biometric unlock is off, the same save
+ * removes the whole quick copy once the password copy is from an earlier boot and opened in the
+ * removal, and the quick copy opened to the same key or never opens again; only after that save
+ * are the Keystore keys of both pairs deleted. Otherwise the quick copy stays as it is, and no
+ * Keystore key is deleted (A4); none is ever made. The removal tells whether the quick copy then
+ * waits for a master-password unlock to remove it. A wrong password, a copy that opens to another
+ * key than the key held, and a save that fails each leave everything as it was, and no removal
+ * starts a sync.
  *
  * Runs the real repository and the real [VaultKeyCopies] on [SimulatedDiskPrefs], which keeps
  * memory and disk apart and counts the saves, with [FlowsCrypto], a [TestCrypto] whose K depends
@@ -1597,14 +1606,15 @@ class AuthRepositoryPasswordCopyFlowsTest {
 
     @Test fun enableBiometric_legacyQuickFromAnEarlierBoot_movesInTheSave() = runBlocking {
         // A vault with both copies, its quick copy on the legacy Keystore key and its password
-        // copy from an earlier boot, open after a master-password unlock that moved nothing, as
-        // PIN and biometric unlock were off. With biometric unlock counting as on, the turn-on
-        // moves the quick copy to the upgraded key in its save, as such an unlock does, and asks
-        // for the delete of the legacy key only after a save that succeeded.
+        // copy from an earlier boot, open after a biometric unlock, which moves nothing, with PIN
+        // and biometric unlock off. With biometric unlock counting as on, the turn-on moves the
+        // quick copy to the upgraded key in its save, as a master-password unlock does while
+        // either is on, and asks for the delete of the legacy key only after a save that
+        // succeeded.
         val vaultKey = storeVault(Vault(quick = Quick.V1))
         nextBoot()
-        assertOpened("the unlock", unlock(password), vaultKey)
-        assertQuickCopyOpensTo("the unlock moved nothing", vaultKey, QuickPair.V1)
+        assertOpened("the biometric unlock", repo.unlockWithBiometric(), vaultKey)
+        assertQuickCopyOpensTo("the biometric unlock moved nothing", vaultKey, QuickPair.V1)
         val disksAtDelete = mutableListOf<Map<String, Any>>()
         crypto.onDelete = { disksAtDelete += prefs.onDisk() }
 
@@ -1616,9 +1626,10 @@ class AuthRepositoryPasswordCopyFlowsTest {
         assertEquals("No Keystore key deleted", beforeTheFailure.keysDeleted, crypto.keysDeleted)
         assertNull("The setting as it was", biometricSetting())
 
-        // After a restart, which clears the latch, and an unlock, the turn-on moves the quick copy.
+        // After a restart, which clears the latch, and a biometric unlock, the turn-on moves the
+        // quick copy.
         restart()
-        assertOpened("the next unlock", unlock(password), vaultKey)
+        assertOpened("the next biometric unlock", repo.unlockWithBiometric(), vaultKey)
         val before = seen()
 
         assertSuccess("the turn-on", enableBiometric())
@@ -1724,27 +1735,148 @@ class AuthRepositoryPasswordCopyFlowsTest {
         assertSame("The open vault keeps the key it holds", held, keyHolder.requireKey())
     }
 
-    // -- The PIN removal --------------------------------------------------------------------
-
-    @Test fun removePin_beforeSwitchOn_deletesNoKeys() = runBlocking {
-        // A4: open vaults with both copies and a PIN, with biometric unlock never turned on, the
-        // quick copy on either Keystore key: on the legacy key with a password copy from an
-        // earlier boot, a quick copy that a master-password unlock moves while PIN unlock is on.
-        // One guarded save, under the auth lock, removes the PIN check alone. The quick copy
-        // stays on its key, no Keystore key is made or deleted, the open vault keeps its key,
-        // and no sync starts. The master password still opens the vault.
-        class Case(val vault: Vault, val pair: QuickPair, val fromAnEarlierBoot: Boolean = false)
+    @Test fun disableBiometric_saysWhetherTheQuickCopyWaits() = runBlocking {
+        // BE3: the turn-off leaves the quick copy as it is, and says that it waits for a
+        // master-password unlock to remove it only while PIN unlock is off too and a pair of it
+        // is stored: not while PIN unlock is on, not without a quick copy, and not when the
+        // biometric setting cannot be read once it is saved.
+        class Case(
+            val what: String,
+            val expected: AuthRepository.QuickCopyRemoval,
+            val withPin: Boolean = false,
+            val withQuickCopy: Boolean = true,
+            val settingUnreadable: Boolean = false,
+        )
         val cases = listOf(
-            Case(Vault(), QuickPair.V2),
-            Case(Vault(quick = Quick.V1), QuickPair.V1, fromAnEarlierBoot = true),
+            Case("PIN off", AuthRepository.QuickCopyRemoval.PENDING),
+            Case("PIN on", AuthRepository.QuickCopyRemoval.NONE_PENDING, withPin = true),
+            Case("PIN off, no quick copy", AuthRepository.QuickCopyRemoval.NONE_PENDING, withQuickCopy = false),
+            Case(
+                "PIN off, the biometric setting unreadable",
+                AuthRepository.QuickCopyRemoval.NONE_PENDING,
+                settingUnreadable = true,
+            ),
         )
         for (case in cases) {
-            val what = case.vault.label
+            val what = case.what
             newDevice()
-            val vaultKey = storeVault(case.vault)
-            if (case.fromAnEarlierBoot) nextBoot()
+            val vaultKey = storeVault(Vault())
             assertOpened("$what: the unlock", unlock(password), vaultKey)
+            if (case.withPin) assertSuccess("$what: the PIN set", setupPin())
+            assertSuccess("$what: the turn-on", enableBiometric())
+            if (!case.withQuickCopy) removeTheQuickCopy()
+            val before = seen()
+            dataStore.readsFail = case.settingUnreadable
+
+            val result = repo.disableBiometricUnlock()
+
+            dataStore.readsFail = false
+            assertEquals(what, AppResult.Success(case.expected), result)
+            assertEquals("$what: biometric unlock off", false, biometricSetting())
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+        }
+    }
+
+    // -- The PIN removal --------------------------------------------------------------------
+
+    @Test fun removePin_keepsQuick_deletesNoKeys() = runBlocking {
+        // A4: open vaults with a PIN whose quick copy the removal may not remove: the password
+        // copy stored in this boot, or with a boot stamp that is missing or cannot be read, or
+        // missing or clearly broken and so sealed in the removal itself; the quick copy failing
+        // for a reason that may pass, such as a Keystore key that a load does not find on API
+        // 26-30; or biometric unlock on, or its setting unreadable. One guarded save, under the
+        // auth lock, removes the PIN check, with the password copy that the removal seals. The
+        // quick copy stays on its key, no Keystore key is made or deleted, the open vault keeps
+        // its key, and no sync starts. The removal says that the quick copy waits for a
+        // master-password unlock to remove it while biometric unlock is off, and not when that
+        // setting is on or cannot be read. The master password still opens the vault.
+        class Case(
+            val what: String,
+            val vault: Vault,
+            val pair: QuickPair,
+            val expected: AuthRepository.QuickCopyRemoval,
+            val inALaterBoot: Boolean = true,
+            val breakThePasswordCopy: Boolean = false,
+            val biometricOn: Boolean = false,
+            val settingUnreadable: Boolean = false,
+            val apiLevel: Int = Build.VERSION.SDK_INT,
+            val beforeTheRemoval: () -> Unit = {},
+        )
+        val cases = listOf(
+            Case(
+                "the password copy stored in this boot",
+                Vault(),
+                QuickPair.V2,
+                AuthRepository.QuickCopyRemoval.PENDING,
+                inALaterBoot = false,
+            ),
+            Case(
+                "no password copy, sealed in the removal",
+                Vault(withPasswordCopy = false),
+                QuickPair.V2,
+                AuthRepository.QuickCopyRemoval.PENDING,
+            ),
+            Case(
+                "the password copy clearly broken, sealed again in the removal",
+                Vault(),
+                QuickPair.V2,
+                AuthRepository.QuickCopyRemoval.PENDING,
+                breakThePasswordCopy = true,
+            ),
+            Case(
+                "biometric unlock on, the quick copy on the legacy key",
+                Vault(quick = Quick.V1),
+                QuickPair.V1,
+                AuthRepository.QuickCopyRemoval.NONE_PENDING,
+                biometricOn = true,
+            ),
+            Case(
+                "the biometric setting unreadable",
+                Vault(),
+                QuickPair.V2,
+                AuthRepository.QuickCopyRemoval.NONE_PENDING,
+                settingUnreadable = true,
+            ),
+            Case(
+                "the boot stamp of the password copy missing",
+                Vault(),
+                QuickPair.V2,
+                AuthRepository.QuickCopyRemoval.PENDING,
+                beforeTheRemoval = { storeBootStamp(null) },
+            ),
+            Case(
+                "the boot stamp of the password copy unreadable",
+                Vault(),
+                QuickPair.V2,
+                AuthRepository.QuickCopyRemoval.PENDING,
+                beforeTheRemoval = { storeBootStamp("not a boot stamp") },
+            ),
+            Case(
+                "the Keystore key of the quick copy not found by a load on API 30",
+                Vault(),
+                QuickPair.V2,
+                AuthRepository.QuickCopyRemoval.PENDING,
+                apiLevel = Build.VERSION_CODES.R,
+                beforeTheRemoval = { crypto.falseMissing(KEYSTORE_ALIAS_V2) },
+            ),
+        )
+        for (case in cases) {
+            val what = case.what
+            newDevice()
+            sdkInt = case.apiLevel
+            val vaultKey = storeVault(case.vault)
+            val unlocked = if (case.vault.withPasswordCopy) unlock(password) else repo.unlockWithBiometric()
+            assertOpened("$what: the unlock", unlocked, vaultKey)
             assertSuccess("$what: the PIN set", setupPin())
+            if (case.inALaterBoot) {
+                assertSuccess("$what: lock", repo.lock())
+                nextBoot()
+                assertOpened("$what: the PIN", repo.unlockWithPin(pin.toCharArray()), vaultKey)
+            }
+            if (case.breakThePasswordCopy) breakThePasswordCopy()
+            case.beforeTheRemoval()
+            if (case.biometricOn) dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = true }
             val held = keyHolder.requireKey()
             val keyUnderTheAlias = crypto.keyUnder(case.pair.alias)
             val quickCopy = quickCopyOnDisk()
@@ -1752,15 +1884,30 @@ class AuthRepositoryPasswordCopyFlowsTest {
             prefs.registerOnSharedPreferenceChangeListener { _, _ -> savedUnderTheAuthLock += guard.mutex.isLocked }
             val syncs = sync.handed.size
             val before = seen()
+            dataStore.readsFail = case.settingUnreadable
 
-            assertSuccess(what, removePin())
+            val result = removePin()
 
+            dataStore.readsFail = false
+            assertEquals(what, AppResult.Success(case.expected), result)
+            val passwordCopyOpened = case.vault.withPasswordCopy && !case.breakThePasswordCopy
+            val sealed = if (passwordCopyOpened) emptySet() else setOf(SP_VK_PW_COPY, SP_VK_PW_SINCE)
             assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
-            assertEquals("$what: the PIN check removed, alone", PIN_KEYS, changedKeys(before.disk, prefs.onDisk()))
+            assertEquals(
+                "$what: the PIN check removed, with the password copy sealed in the removal",
+                PIN_KEYS + sealed,
+                changedKeys(before.disk, prefs.onDisk()),
+            )
             assertTrue(
                 "$what: that save, under the auth lock",
                 savedUnderTheAuthLock.isNotEmpty() && savedUnderTheAuthLock.all { it },
             )
+            if (case.settingUnreadable) {
+                assertTrue(
+                    "$what: the failed read is logged by its class name, got ${repositoryLogs()}",
+                    repositoryLogs().contains("The biometric setting could not be read: IOException"),
+                )
+            }
             assertEquals("$what: the PIN is off", false, repo.isPinSetup().first())
             assertEquals("$what: the quick copy as it was", quickCopy, quickCopyOnDisk())
             assertQuickCopyOpensTo(what, vaultKey, case.pair)
@@ -1768,11 +1915,120 @@ class AuthRepositoryPasswordCopyFlowsTest {
             assertSame("$what: the alias keeps its key", keyUnderTheAlias, crypto.keyUnder(case.pair.alias))
             assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
             assertEquals("$what: no sync started", syncs, sync.handed.size)
-            assertNull("$what: biometric unlock never turned on", biometricSetting())
+            val biometricSettingBefore = if (case.biometricOn) true else null
+            assertEquals("$what: the biometric setting as it was", biometricSettingBefore, biometricSetting())
 
             assertSuccess("$what: lock", repo.lock())
             assertOpened("$what: the password", unlock(password), vaultKey)
         }
+    }
+
+    @Test fun removePin_bioOff_removesPinAndQuickInOneCommit() = runBlocking {
+        // D4-C: open vaults with both copies and a PIN, in a later boot than the password copy,
+        // with biometric unlock off, never turned on or turned off. The removal's one guarded
+        // save removes the PIN check and the whole quick copy, both pairs and ks_upgraded, also a
+        // quick copy that never opens again (AE9). Only after that save reached storage are both
+        // Keystore keys deleted, the legacy key's first. The open vault keeps its key, no sync
+        // starts, and nothing waits for a later unlock. From then on the password copy alone
+        // opens the vault.
+        class Case(
+            val what: String,
+            val vault: Vault,
+            val biometricTurnedOff: Boolean = false,
+            val breakage: Breakage? = null,
+        )
+        val cases = listOf(
+            Case(Vault().label, Vault()),
+            Case(Vault(quick = Quick.V1).label, Vault(quick = Quick.V1)),
+            Case(
+                Vault(withSecretKey = true).label + ", biometric unlock turned off",
+                Vault(withSecretKey = true),
+                biometricTurnedOff = true,
+            ),
+            Case(Vault().label + ", the quick copy broken while open", Vault(), breakage = Breakage.TAG),
+        )
+        for (case in cases) {
+            val what = case.what
+            val withSecretKey = case.vault.withSecretKey
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            assertOpened("$what: the unlock", unlock(password), vaultKey, withSecretKey)
+            assertSuccess("$what: the PIN set", setupPin())
+            if (case.biometricTurnedOff) {
+                assertSuccess("$what: the turn-on", enableBiometric())
+                assertSuccess("$what: the turn-off", repo.disableBiometricUnlock())
+            }
+            assertSuccess("$what: lock", repo.lock())
+            nextBoot()
+            assertOpened("$what: the PIN", repo.unlockWithPin(pin.toCharArray()), vaultKey, withSecretKey)
+            case.breakage?.let { breakTheQuickCopy(it) }
+            val held = keyHolder.requireKey()
+            val syncs = sync.handed.size
+            val disksAtDelete = mutableListOf<Map<String, Any>>()
+            crypto.onDelete = { disksAtDelete += prefs.onDisk() }
+            val before = seen()
+
+            val result = removePin()
+
+            assertEquals(what, AppResult.Success(AuthRepository.QuickCopyRemoval.NONE_PENDING), result)
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            assertEquals(
+                "$what: the PIN check and the whole quick copy removed, in that save",
+                PIN_KEYS + before.disk.keys.filter { it in QUICK_COPY_KEYS },
+                changedKeys(before.disk, prefs.onDisk()),
+            )
+            assertEquals("$what: no quick copy left", emptyMap<String, Any>(), quickCopyOnDisk())
+            assertEquals("$what: the PIN is off", false, repo.isPinSetup().first())
+            assertEquals("$what: no Keystore key made", before.keysCreated, crypto.keysCreated)
+            assertEquals(
+                "$what: the delete of both Keystore keys",
+                before.keysDeleted + listOf(KEYSTORE_ALIAS_V1, KEYSTORE_ALIAS_V2),
+                crypto.keysDeleted,
+            )
+            assertEquals("$what: each delete came after that save", List(2) { prefs.onDisk() }, disksAtDelete)
+            assertTrue(
+                "$what: the save is logged by what it stored, got ${repositoryLogs()}",
+                repositoryLogs().contains("PIN removal save done: QUICK_COPY_REMOVED"),
+            )
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+            assertEquals("$what: no sync started", syncs, sync.handed.size)
+
+            assertSuccess("$what: lock", repo.lock())
+            val next = seen()
+            assertOpened(
+                "$what: the password, through the password copy alone",
+                unlock(password),
+                vaultKey,
+                withSecretKey,
+            )
+            assertNothingSaved("$what: that unlock", next)
+            assertNoKeystoreWork("$what: that unlock", next)
+        }
+    }
+
+    @Test fun removePin_bioOff_saveFails_deletesNoKeys() = runBlocking {
+        // The save that would remove the PIN check and the quick copy does not reach storage. The
+        // removal fails as that save does, with nothing changed and no Keystore key deleted, and
+        // after a restart the PIN still opens the vault.
+        val vaultKey = storeVault(Vault())
+        assertOpened("the unlock", unlock(password), vaultKey)
+        assertSuccess("the PIN set", setupPin())
+        assertSuccess("lock", repo.lock())
+        nextBoot()
+        assertOpened("the PIN", repo.unlockWithPin(pin.toCharArray()), vaultKey)
+        val before = seen()
+        prefs.failNextCommit()
+
+        val result = removePin()
+
+        assertFailure("the removal", result, AuthFailure.AuthStorageWrite())
+        assertTrue("The guard latches", guard.latched)
+        assertEquals("The disk as it was", before.disk, prefs.onDisk())
+        assertEquals("Memory put back", before.disk, prefs.all)
+        assertNoKeystoreWork("the removal", before)
+
+        restart()
+        assertOpened("the PIN, after a restart", repo.unlockWithPin(pin.toCharArray()), vaultKey)
     }
 
     @Test fun removePin_passwordSealFails_keepsQuickAndKeys() = runBlocking {
@@ -2005,15 +2261,15 @@ class AuthRepositoryPasswordCopyFlowsTest {
     }
 
     @Test fun removePin_quickCopyDoesNotOpen_sealsNoQuickCopy() = runBlocking {
-        // A4: the quick copy stays as it is also when it does not open. Open vaults with a PIN
-        // whose pair in use is then broken in each way so that it never opens again, the other
-        // pair absent. When the password copy opens, the save removes the PIN check alone, where a
-        // master-password unlock, which counts the PIN as on while its check is stored, would
-        // seal the quick copy again. When the password copy is missing, or clearly broken, no
-        // stored copy opens, the open vault keeps the key it holds (plan 4.2 step 7), and the save
-        // also seals a password copy of that key, with the boot stamp of that save. No Keystore
-        // key is made or deleted, and the master password then opens the vault through the
-        // password copy.
+        // A4: in the boot in which the password copy was stored, the quick copy stays as it is
+        // also when it does not open. Open vaults with a PIN whose pair in use is then broken in
+        // each way so that it never opens again, the other pair absent. When the password copy
+        // opens, the save removes the PIN check alone, where a master-password unlock, which
+        // counts the PIN as on while its check is stored, would seal the quick copy again. When
+        // the password copy is missing, or clearly broken, no stored copy opens, the open vault
+        // keeps the key it holds (plan 4.2 step 7), and the save also seals a password copy of
+        // that key, with the boot stamp of that save. No Keystore key is made or deleted, and the
+        // master password then opens the vault through the password copy.
         class Case(val label: String, val vault: Vault, val breakThePasswordCopy: Boolean = false) {
             val passwordCopyOpens: Boolean get() = vault.withPasswordCopy && !breakThePasswordCopy
         }
@@ -2201,7 +2457,7 @@ class AuthRepositoryPasswordCopyFlowsTest {
      * Removes the PIN with [typed] as the master password, from an array of its own, which
      * every PIN removal here must zero.
      */
-    private suspend fun removePin(typed: String = password): AppResult<Unit> {
+    private suspend fun removePin(typed: String = password): AppResult<AuthRepository.QuickCopyRemoval> {
         val array = typed.toCharArray()
         val result = repo.removePinWithPassword(array)
         assertTrue("The password must be zeroed", array.all { it == ' ' })
@@ -2316,6 +2572,13 @@ class AuthRepositoryPasswordCopyFlowsTest {
         checkNotNull(prefs.getString(SP_PASSWORD_VERIFIER, null)) { "No password check stored" }.split(":")
             .also { check(it.size == 3) { "The password check is not in three parts" } }
 
+    /** Stores [stamp] as the boot stamp of the password copy, vk_pw_since, on disk and in memory; null removes it. */
+    private fun storeBootStamp(stamp: String?) {
+        val edit = prefs.edit()
+        if (stamp == null) edit.remove(SP_VK_PW_SINCE) else edit.putString(SP_VK_PW_SINCE, stamp)
+        assertTrue("The boot stamp must reach the disk", edit.commit())
+    }
+
     /** Changes the last byte of the stored password copy, inside its tag, so that its tag fails. */
     private fun breakThePasswordCopy() {
         val blob = Base64.decode(checkNotNull(prefs.getString(SP_VK_PW_COPY, null)), Base64.NO_WRAP)
@@ -2416,7 +2679,7 @@ class AuthRepositoryPasswordCopyFlowsTest {
     }
 
     /** The call failed as [expected] does: an [AuthFailure] of its class, with its text. */
-    private fun assertFailure(what: String, result: AppResult<Unit>, expected: AuthFailure) {
+    private fun assertFailure(what: String, result: AppResult<*>, expected: AuthFailure) {
         assertTrue("$what: expected an error, got $result", result is AppResult.Error)
         val failure = (result as AppResult.Error).exception
         assertEquals("$what: the failure", expected.javaClass, failure.javaClass)
@@ -2462,7 +2725,7 @@ class AuthRepositoryPasswordCopyFlowsTest {
     }
 
     /** The PIN removal failed with the text of a PIN removal that cannot go ahead, and not as a wrong credential. */
-    private fun assertPinNotRemoved(what: String, result: AppResult<Unit>) {
+    private fun assertPinNotRemoved(what: String, result: AppResult<*>) {
         assertTrue("$what: expected an error, got $result", result is AppResult.Error)
         assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
         assertEquals("$what: the text", pinNotRemoved, result.message)
@@ -2591,17 +2854,21 @@ class AuthRepositoryPasswordCopyFlowsTest {
      * The DataStore of the device: [store] itself, with each save counted in [saves]. At each
      * save, [onSave] runs first, on the caller's thread, and the save that [failNextSave] asked
      * for then throws an IOException, as a write that does not reach storage does, with nothing
-     * written.
+     * written. While [readsFail] is set, each read of its data throws an IOException.
      */
     private class WatchedDataStore(private val store: DataStore<Preferences>) : DataStore<Preferences> {
         val saves = AtomicInteger()
         @Volatile var onSave: (() -> Unit)? = null
+        @Volatile var readsFail = false
         private val failNext = AtomicBoolean()
 
         /** The next save throws an IOException and writes nothing. */
         fun failNextSave() = failNext.set(true)
 
-        override val data: Flow<Preferences> = store.data
+        override val data: Flow<Preferences> = flow {
+            if (readsFail) throw IOException("Simulated: the DataStore cannot be read")
+            emitAll(store.data)
+        }
 
         override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
             saves.incrementAndGet()

@@ -5,6 +5,7 @@ import android.util.Base64
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
+import com.roufsyed.onekey.core.domain.model.map
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.KDF_V3_STANDARD
@@ -227,8 +228,8 @@ class SettingsViewModelWrongPasswordTest {
         override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> = recorded("unlockWithPassword")
         override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> =
             recorded("enableBiometricUnlock")
-        override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> =
-            recorded("removePinWithPassword")
+        override suspend fun removePinWithPassword(password: CharArray): AppResult<AuthRepository.QuickCopyRemoval> =
+            recorded("removePinWithPassword").map { AuthRepository.QuickCopyRemoval.NONE_PENDING }
         override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> =
             recorded("verifyMasterPassword")
         override suspend fun resetVault(): AppResult<Unit> = AppResult.Success(Unit)

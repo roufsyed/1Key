@@ -949,8 +949,9 @@ class AuthViewModelSecretKeyTest {
         override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> = error("unused")
         override suspend fun setupPin(pin: CharArray): AppResult<Unit> = error("unused")
         override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = error("unused")
-        override suspend fun disableBiometricUnlock(): AppResult<Unit> = error("unused")
-        override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> = error("unused")
+        override suspend fun disableBiometricUnlock(): AppResult<AuthRepository.QuickCopyRemoval> = error("unused")
+        override suspend fun removePinWithPassword(password: CharArray): AppResult<AuthRepository.QuickCopyRemoval> =
+            error("unused")
         override suspend fun changePassword(oldPassword: CharArray, newPassword: CharArray): AppResult<Unit> = error("unused")
         override suspend fun lock(): AppResult<Unit> = AppResult.Success(Unit)
         override suspend fun resetPin(): AppResult<Unit> = error("unused")

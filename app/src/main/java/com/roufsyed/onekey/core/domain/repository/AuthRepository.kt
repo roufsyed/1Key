@@ -171,19 +171,48 @@ interface AuthRepository {
      */
     suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit>
 
-    /** Turns biometric unlock off by saving the setting as off. */
-    suspend fun disableBiometricUnlock(): AppResult<Unit>
+    /**
+     * Turns biometric unlock off by saving the setting as off. The quick copy of the vault key
+     * stays: while PIN unlock is off too, a later master-password unlock removes it, once that
+     * is safe.
+     *
+     * @return whether that removal is now pending ([QuickCopyRemoval]).
+     */
+    suspend fun disableBiometricUnlock(): AppResult<QuickCopyRemoval>
 
     /**
      * Removes the PIN of the open vault, once [password] passes the stored password check, in
      * one save that also seals the password copy of the vault key when that copy is missing or
-     * clearly broken. It never opens a locked vault; it fails then.
+     * clearly broken. While biometric unlock is off, the same save also removes the quick copy
+     * of the vault key when that is safe; when it is not safe yet, a later master-password
+     * unlock removes it, once it is. It never opens a locked vault; it fails then.
      *
      * A wrong [password] fails with
      * [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongMasterPassword], as in
      * [unlockWithPassword], and no other failure has that type.
+     *
+     * @return whether the removal of the quick copy is now pending ([QuickCopyRemoval]).
      */
-    suspend fun removePinWithPassword(password: CharArray): AppResult<Unit>
+    suspend fun removePinWithPassword(password: CharArray): AppResult<QuickCopyRemoval>
+
+    /**
+     * What a turn-off of PIN or biometric unlock left to do: the quick copy of the vault key,
+     * which the PIN and biometric unlocks open, goes once both are off, at the turn-off itself
+     * or at a later master-password unlock.
+     */
+    enum class QuickCopyRemoval {
+        /**
+         * Nothing waits: PIN or biometric unlock is still on, or no quick copy is stored any
+         * more, or a setting or the store could not be read.
+         */
+        NONE_PENDING,
+
+        /**
+         * PIN and biometric unlock are both off, and the quick copy is still stored: the next
+         * master-password unlock that may safely remove it does so.
+         */
+        PENDING,
+    }
 
     suspend fun changePassword(oldPassword: CharArray, newPassword: CharArray): AppResult<Unit>
     suspend fun lock(): AppResult<Unit>
