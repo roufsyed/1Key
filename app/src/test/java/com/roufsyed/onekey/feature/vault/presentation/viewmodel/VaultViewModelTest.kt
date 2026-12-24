@@ -397,7 +397,6 @@ class VaultViewModelTest {
         override fun getThemeMode(): Flow<ThemeMode> = error("unused")
         override suspend fun setThemeMode(mode: ThemeMode) = error("unused")
         override fun isBiometricEnabled(): Flow<Boolean> = error("unused")
-        override suspend fun setBiometricEnabled(enabled: Boolean) = error("unused")
         override fun isScreenshotsEnabled(): Flow<Boolean> = error("unused")
         override suspend fun setScreenshotsEnabled(enabled: Boolean) = error("unused")
         override fun getBackgroundLockTimeout(): Flow<BackgroundLockTimeout> = error("unused")

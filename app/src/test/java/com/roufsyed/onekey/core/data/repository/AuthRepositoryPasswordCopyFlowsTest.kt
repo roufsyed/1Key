@@ -54,16 +54,22 @@ import com.roufsyed.onekey.core.security.VaultVersionTracker
 import com.roufsyed.onekey.core.security.kdfParamsForStoredVersion
 import com.roufsyed.onekey.testing.FakeBootStamp
 import com.roufsyed.onekey.testing.FixedCapacity
+import com.roufsyed.onekey.testing.Gate
 import com.roufsyed.onekey.testing.InMemorySkWrapper
 import com.roufsyed.onekey.testing.KeepingSync
 import com.roufsyed.onekey.testing.SimulatedDiskPrefs
 import com.roufsyed.onekey.testing.TestCrypto
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -82,9 +88,12 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
@@ -107,11 +116,22 @@ import javax.crypto.spec.SecretKeySpec
  * other pair opens: without a password copy the PIN set fails, and with one only the PIN is saved.
  * A quick copy that fails for a reason that may pass is not repaired either, and the PIN is saved.
  *
+ * A turn-on of biometric unlock checks the master password of the open vault, and fails on a
+ * locked vault, which it never opens. One guarded save then stores what a master-password unlock
+ * repairs, with biometric unlock counting as on: a password copy that is missing or clearly broken
+ * is sealed again, and so is such a quick copy, but only in a turn-on in which the password copy
+ * opened. Only after that save, still under the auth lock, is the setting saved, so a
+ * master-password unlock at the same time waits for both, and the biometric unlock then opens the
+ * vault. A copy that opens to another key than the key held, a quick copy in use that stays
+ * missing or clearly broken, and a setting that cannot be saved each fail the turn-on, with the
+ * setting as it was. A turn-off saves the setting alone.
+ *
  * Runs the real repository and the real [VaultKeyCopies] on [SimulatedDiskPrefs], which keeps
  * memory and disk apart and counts the saves, with [FlowsCrypto], a [TestCrypto] whose K depends
  * on the Argon2id parameters, for the Keystore keys and Argon2id, [InMemorySkWrapper] for the
- * Secret Key wrap, [FakeBootStamp] for the boot stamps and [KeepingSync] for the sync. Each vault
- * is stored the way the version of 1Key that made it left it, and 1Key is then started on it. A
+ * Secret Key wrap, [FakeBootStamp] for the boot stamps, [KeepingSync] for the sync and
+ * [WatchedDataStore] around the DataStore, which counts its saves and can fail one. Each vault is
+ * stored the way the version of 1Key that made it left it, and 1Key is then started on it. A
  * restart of the phone is a higher boot count and a clock that starts again, and it starts 1Key
  * anew.
  */
@@ -128,7 +148,7 @@ class AuthRepositoryPasswordCopyFlowsTest {
     // One device; newDevice() replaces them all.
     private lateinit var prefs: SimulatedDiskPrefs
     private lateinit var crypto: FlowsCrypto
-    private lateinit var dataStore: DataStore<Preferences>
+    private lateinit var dataStore: WatchedDataStore
     private lateinit var bootStamp: FakeBootStamp
 
     /** The Secret Key that the Keystore of the device keeps wrapped, across restarts; null when none. */
@@ -157,6 +177,9 @@ class AuthRepositoryPasswordCopyFlowsTest {
 
     /** The text of a PIN set that cannot go ahead. */
     private val pinNotSet = "Could not set the PIN. Nothing was changed."
+
+    /** The text of a turn-on of biometric unlock that cannot go ahead. */
+    private val biometricNotOn = "Could not turn on biometric unlock. Try again."
 
     /** Which pairs of the quick copy a stored vault has. */
     private enum class Quick(val label: String) {
@@ -1072,6 +1095,623 @@ class AuthRepositoryPasswordCopyFlowsTest {
         assertTrue("The vault stays open", keyHolder.isUnlocked())
     }
 
+    // -- Biometric unlock -------------------------------------------------------------------
+
+    @Test fun enableBiometric_quickBeforeFlag() = runBlocking {
+        // Edge case 42: open vaults with a password copy, whose quick copy is missing, as a
+        // master-password unlock leaves it while PIN and biometric unlock are off, or clearly
+        // broken. The turn-on seals a quick copy of the key held in its guarded save, and only
+        // then, still under the auth lock, saves the setting.
+        class Case(val what: String, val vault: Vault, val breakage: Breakage? = null)
+        val cases = listOf(Case(Quick.NONE.label, Vault(quick = Quick.NONE))) +
+            Breakage.entries.map { Case(it.label, Vault(), it) }
+        for (case in cases) {
+            val what = case.what
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            assertOpened("$what: the unlock", unlock(password), vaultKey)
+            case.breakage?.let { breakTheQuickCopy(it) }
+            val held = keyHolder.requireKey()
+            val savedUnderTheAuthLock = mutableListOf<Boolean>()
+            prefs.registerOnSharedPreferenceChangeListener { _, _ -> savedUnderTheAuthLock += guard.mutex.isLocked }
+            val lockHeldAtTheSettingSave = mutableListOf<Boolean>()
+            val diskAtTheSettingSave = mutableListOf<Map<String, Any>>()
+            dataStore.onSave = {
+                lockHeldAtTheSettingSave += guard.mutex.isLocked
+                diskAtTheSettingSave += prefs.onDisk()
+            }
+            val before = seen()
+
+            assertSuccess(what, enableBiometric())
+
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            assertEquals(
+                "$what: the quick copy, in that save",
+                setOf(SP_WRAPPED_KEY_CT_V2, SP_WRAPPED_KEY_IV_V2) +
+                    (if (case.breakage == null) setOf(SP_KEYSTORE_UPGRADED) else emptySet()),
+                changedKeys(before.disk, prefs.onDisk()),
+            )
+            assertTrue(
+                "$what: that save, under the auth lock",
+                savedUnderTheAuthLock.isNotEmpty() && savedUnderTheAuthLock.all { it },
+            )
+            assertEquals(
+                "$what: then one save of the setting, under the auth lock",
+                listOf(true),
+                lockHeldAtTheSettingSave,
+            )
+            assertEquals("$what: with the quick copy on disk by then", listOf(prefs.onDisk()), diskAtTheSettingSave)
+            assertEquals("$what: biometric unlock on", true, biometricSetting())
+            assertEquals("$what: no Keystore key deleted", before.keysDeleted, crypto.keysDeleted)
+            assertQuickCopyOpensTo(what, vaultKey, QuickPair.V2)
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+            assertTrue(
+                "$what: the save is logged by what it stored, got ${repositoryLogs()}",
+                repositoryLogs().contains("Biometric turn-on save done: QUICK_COPY_SEALED"),
+            )
+        }
+    }
+
+    @Test fun enableBiometric_concurrentPasswordUnlock_keepsQuick() = runBlocking {
+        // A9: a master-password unlock that starts while the turn-on is between the save of the
+        // quick copy and the save of the setting waits for the auth lock with nothing read, so
+        // that it never finds that quick copy without the setting. Then both succeed, and the
+        // quick copy stays.
+        val vaultKey = storeVault(Vault(quick = Quick.NONE))
+        assertOpened("the unlock", unlock(password), vaultKey)
+        val before = seen()
+        // On the dispatcher that both calls switch to, so that a call started undispatched runs
+        // on this thread until it waits for the auth lock.
+        val callers = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scopes += it }
+        val atTheSettingSave = Gate("the save of the biometric setting")
+        dataStore.onSave = { atTheSettingSave.pass() }
+        atTheSettingSave.holdNext()
+        val turnOn = callers.async { enableBiometric() }
+        atTheSettingSave.awaitHeld()
+        val unlocking = try {
+            assertEquals(
+                "The quick copy is saved by then",
+                setOf(SP_WRAPPED_KEY_CT_V2, SP_WRAPPED_KEY_IV_V2, SP_KEYSTORE_UPGRADED),
+                changedKeys(before.disk, prefs.onDisk()),
+            )
+            val reads = prefs.readCount
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+            callers.async(start = CoroutineStart.UNDISPATCHED) { unlock(password) }.also {
+                assertFalse("The unlock must wait for the turn-on", it.isCompleted)
+                assertEquals("The unlock must not have read anything", reads, prefs.readCount)
+                assertEquals("nor derived a key", derivations, crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get())
+                assertTrue("The turn-on must hold the auth lock", guard.mutex.isLocked)
+            }
+        } finally {
+            atTheSettingSave.release()
+        }
+
+        assertSuccess("the turn-on", withTimeout(DEADLOCK_GUARD_MS) { turnOn.await() })
+        assertOpened("the unlock", withTimeout(DEADLOCK_GUARD_MS) { unlocking.await() }, vaultKey)
+        assertEquals("One save, the turn-on's", before.saves + 1, prefs.commitCount)
+        assertQuickCopyOpensTo("the quick copy stays", vaultKey, QuickPair.V2)
+        assertEquals("Biometric unlock on", true, biometricSetting())
+        assertFalse("The lock is free again", guard.mutex.isLocked)
+    }
+
+    @Test fun enableBiometric_wrongPassword_nothingSaved() = runBlocking {
+        // Open vaults whose quick copy is missing, so that a turn-on would seal one, without a
+        // Secret Key and with one. A wrong password fails as in the master-password unlock, as a
+        // failed attempt, before anything is sealed or saved, and the Secret Key that the turn-on
+        // read for the check is zeroed.
+        for (vault in listOf(Vault(quick = Quick.NONE), Vault(quick = Quick.NONE, withSecretKey = true))) {
+            val what = vault.label
+            newDevice()
+            val vaultKey = storeVault(vault)
+            assertOpened("$what: the unlock", unlock(password), vaultKey, withSecretKey = vault.withSecretKey)
+            val held = keyHolder.requireKey()
+            val before = seen()
+            val settingSaves = dataStore.saves.get()
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+            val reads = skWrapper.unwrapped.size
+
+            val result = enableBiometric(wrongPassword)
+
+            assertFailure(what, result, AuthFailure.WrongMasterPassword())
+            assertTrue("$what: a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals(
+                "$what: only the derivation of the check",
+                derivations + 1,
+                crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get(),
+            )
+            assertEquals(
+                "$what: the Secret Key is read once, for the check, when the vault has one",
+                reads + if (vault.withSecretKey) 1 else 0,
+                skWrapper.unwrapped.size,
+            )
+            assertTrue("$what: and zeroed", skWrapper.unwrapped.all { copy -> copy.all { it == 0.toByte() } })
+            assertEquals("$what: no save of the setting", settingSaves, dataStore.saves.get())
+            assertNull("$what: the setting as it was", biometricSetting())
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+        }
+    }
+
+    @Test fun enableBiometric_settingSaveFails_quickStays() = runBlocking {
+        // Edge case 17: the save of the setting fails after the save of the quick copy. The
+        // turn-on fails with its text, the setting stays as it was, and the quick copy stays:
+        // the next turn-on finds it whole and saves the setting alone.
+        val vaultKey = storeVault(Vault(quick = Quick.NONE))
+        assertOpened("the unlock", unlock(password), vaultKey)
+        val before = seen()
+        dataStore.failNextSave()
+
+        assertBiometricNotOn("the turn-on", enableBiometric())
+
+        assertNull("The setting as it was", biometricSetting())
+        assertEquals("One save", before.saves + 1, prefs.commitCount)
+        assertQuickCopyOpensTo("the quick copy stays", vaultKey, QuickPair.V2)
+        assertFalse("The guard does not latch", guard.latched)
+        assertTrue(
+            "The failure is logged by its class name, got ${repositoryLogs()}",
+            repositoryLogs().contains("The biometric setting was not saved: IOException"),
+        )
+
+        val afterTheFailure = seen()
+        assertSuccess("the next turn-on", enableBiometric())
+        assertNothingSaved("the next turn-on", afterTheFailure)
+        assertNoKeystoreWork("the next turn-on", afterTheFailure)
+        assertEquals("Biometric unlock on", true, biometricSetting())
+    }
+
+    @Test fun enableBiometric_cancelledAtTheSettingSave_savesTheSettingAllTheSame() = runBlocking {
+        // Plan 4.13 step 5: the save of the setting cannot be cancelled. A turn-on whose caller is
+        // cancelled while it saves the setting, as when the Settings screen goes then, still
+        // saves it after the quick copy, zeroes the password and gives the auth lock back.
+        val vaultKey = storeVault(Vault(quick = Quick.NONE))
+        assertOpened("the unlock", unlock(password), vaultKey)
+        val callers = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scopes += it }
+        val atTheSettingSave = Gate("the save of the biometric setting")
+        dataStore.onSave = { atTheSettingSave.pass() }
+        atTheSettingSave.holdNext()
+        val typed = password.toCharArray()
+        val turnOn = callers.async { repo.enableBiometricUnlock(typed) }
+        atTheSettingSave.awaitHeld()
+        try {
+            turnOn.cancel()
+        } finally {
+            atTheSettingSave.release()
+        }
+
+        withTimeout(DEADLOCK_GUARD_MS) { turnOn.join() }
+        assertTrue("The caller was cancelled", turnOn.isCancelled)
+        assertEquals("Biometric unlock on all the same", true, biometricSetting())
+        assertQuickCopyOpensTo("the quick copy, saved before the setting", vaultKey, QuickPair.V2)
+        assertTrue("The password must be zeroed", typed.all { it == ' ' })
+        assertFalse("The lock is free again", guard.mutex.isLocked)
+    }
+
+    @Test fun enableBiometric_quickOpensToTheKeyHeld_savesTheSettingAlone() = runBlocking {
+        // Open vaults with both copies, the quick copy on either Keystore key opening to the key
+        // held. The turn-on seals and saves nothing in the auth store, and saves the setting.
+        class Case(val vault: Vault, val pair: QuickPair)
+        val cases = listOf(Case(Vault(), QuickPair.V2), Case(Vault(quick = Quick.V1), QuickPair.V1))
+        for (case in cases) {
+            val what = case.vault.label
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            assertOpened("$what: the unlock", unlock(password), vaultKey)
+            val held = keyHolder.requireKey()
+            val before = seen()
+            val settingSaves = dataStore.saves.get()
+
+            assertSuccess(what, enableBiometric())
+
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: one save of the setting", settingSaves + 1, dataStore.saves.get())
+            assertEquals("$what: biometric unlock on", true, biometricSetting())
+            assertQuickCopyOpensTo(what, vaultKey, case.pair)
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+
+            assertSuccess("$what: lock", repo.lock())
+            assertOpened("$what: the biometric unlock", repo.unlockWithBiometric(), vaultKey)
+        }
+    }
+
+    @Test fun enableBiometric_quickNotClearlyBroken_sealsNothing() = runBlocking {
+        // Edge case 59: on API 26-30 the Keystore can report a key as missing while it is still
+        // there. Such a quick copy may pass, so the turn-on seals nothing under its alias and
+        // saves the setting, and the biometric unlock then opens the vault through the quick
+        // copy that it kept.
+        sdkInt = Build.VERSION_CODES.R
+        val vaultKey = storeVault(Vault())
+        assertOpened("the unlock", unlock(password), vaultKey)
+        val keyUnderTheAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+        crypto.falseMissing(KEYSTORE_ALIAS_V2)
+        val before = seen()
+
+        assertSuccess("the turn-on", enableBiometric())
+
+        assertNothingSaved("the turn-on", before)
+        assertNoKeystoreWork("the turn-on", before)
+        assertSame("The alias keeps its key", keyUnderTheAlias, crypto.keyUnder(KEYSTORE_ALIAS_V2))
+        assertEquals("Biometric unlock on", true, biometricSetting())
+
+        assertSuccess("lock", repo.lock())
+        assertOpened("the biometric unlock", repo.unlockWithBiometric(), vaultKey)
+    }
+
+    @Test fun enableBiometric_copiesDisagreeWithTheKeyHeld_storedCopyMismatch_nothingSaved() = runBlocking {
+        // R10: a stored copy that opens to another key than the key held stops the turn-on before
+        // its save, also when the quick copy is clearly broken and would be sealed again, and
+        // the setting stays as it was.
+        class Case(val what: String, val quickBroken: Boolean = false, val copiesDiffer: Boolean = false)
+        val cases = listOf(
+            Case("both copies opening to the vault key, another key held"),
+            Case(
+                "the password copy opening to the vault key, the quick copy broken, another key held",
+                quickBroken = true,
+            ),
+            Case("the two copies opening to different keys, the password copy's held", copiesDiffer = true),
+        )
+        for (case in cases) {
+            val what = case.what
+            newDevice()
+            val vaultKey = newVaultKey()
+            val passwordCopyKey = if (case.copiesDiffer) newVaultKey() else vaultKey
+            storeVault(Vault(), vaultKey, passwordCopyKey)
+            if (case.quickBroken) breakTheQuickCopy(Breakage.TAG)
+            keyHolder.setKey(SecretKeySpec(if (case.copiesDiffer) passwordCopyKey else newVaultKey(), "AES"))
+            val held = keyHolder.requireKey()
+            val before = seen()
+            val settingSaves = dataStore.saves.get()
+
+            val result = enableBiometric()
+
+            assertFailure(what, result, AuthFailure.StoredCopyMismatch())
+            assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: no save of the setting", settingSaves, dataStore.saves.get())
+            assertNull("$what: the setting as it was", biometricSetting())
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+        }
+    }
+
+    @Test fun enableBiometric_noPasswordCopy_sealsItInTheSave() = runBlocking {
+        // Open vaults from before the password copy, which a biometric unlock opened: one with an
+        // Argon2id check, one with an Argon2id check and a Secret Key, and one with the PBKDF2
+        // check of the oldest versions, on the legacy Keystore key. The turn-on seals the first
+        // password copy in its guarded save, with the boot stamp of that save, as a
+        // master-password unlock does, and moves a PBKDF2 check to Argon2id in that save. With a
+        // Secret Key, that copy opens only with K from the password and the Secret Key, which the
+        // turn-on reads once and zeroes. Then it saves the setting.
+        class Case(val vault: Vault, val pair: QuickPair, val saved: Set<String>, val repair: String)
+        val cases = listOf(
+            Case(
+                Vault(withPasswordCopy = false),
+                QuickPair.V2,
+                setOf(SP_VK_PW_COPY, SP_VK_PW_SINCE),
+                "PASSWORD_COPY_SEALED",
+            ),
+            Case(
+                Vault(withSecretKey = true, withPasswordCopy = false),
+                QuickPair.V2,
+                setOf(SP_VK_PW_COPY, SP_VK_PW_SINCE),
+                "PASSWORD_COPY_SEALED",
+            ),
+            Case(
+                Vault(kdfVersion = KDF_LEGACY_PBKDF2, quick = Quick.V1, withPasswordCopy = false),
+                QuickPair.V1,
+                setOf(SP_PASSWORD_VERIFIER, SP_KDF_VERSION, SP_VK_PW_COPY, SP_VK_PW_SINCE),
+                "PASSWORD_CHECK_UPGRADED",
+            ),
+        )
+        for (case in cases) {
+            val what = case.vault.label
+            val withSecretKey = case.vault.withSecretKey
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            assertOpened("$what: the biometric unlock", repo.unlockWithBiometric(), vaultKey, withSecretKey)
+            val held = keyHolder.requireKey()
+            val before = seen()
+            val reads = skWrapper.unwrapped.size
+
+            assertSuccess(what, enableBiometric())
+
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            assertEquals("$what: the password copy, in that save", case.saved, changedKeys(before.disk, prefs.onDisk()))
+            assertEquals("$what: the boot stamp of that save", bootStamp.now(), prefs.onDisk()[SP_VK_PW_SINCE])
+            assertNoKeystoreWork(what, before)
+            assertTrue(
+                "$what: the save is logged by what it stored, got ${repositoryLogs()}",
+                repositoryLogs().contains("Biometric turn-on save done: ${case.repair}"),
+            )
+            assertEquals(
+                "$what: the Secret Key is read once, when the vault has one",
+                reads + if (withSecretKey) 1 else 0,
+                skWrapper.unwrapped.size,
+            )
+            assertTrue("$what: and zeroed", skWrapper.unwrapped.all { copy -> copy.all { it == 0.toByte() } })
+            assertPasswordCopyOpensTo(what, vaultKey, password)
+            if (withSecretKey) {
+                assertEquals(
+                    "$what: not with K from the password alone",
+                    CopyOpen.Broken(clearly = true, BrokenReason.TAG),
+                    copies.openPasswordCopy(kOf(password, withTheSecretKey = false)),
+                )
+            }
+            assertEquals("$what: biometric unlock on", true, biometricSetting())
+            assertQuickCopyOpensTo(what, vaultKey, case.pair)
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+
+            // With the quick copy gone and no key held, the password opens the vault through the
+            // password copy alone.
+            removeTheQuickCopy()
+            assertOpened(
+                "$what: the password, through the password copy alone",
+                unlock(password),
+                vaultKey,
+                withSecretKey,
+            )
+        }
+    }
+
+    @Test fun enableBiometric_passwordCopyDidNotOpen_sealsNoQuickCopy() = runBlocking {
+        // R9(b): only a turn-on in which the password copy opened to the vault key may seal the
+        // quick copy again, which can put a new key under its alias. Open vaults whose quick copy
+        // is clearly broken, or gone with both its pairs, and whose password copy is missing, or
+        // clearly broken, so that it does not open: the turn-on seals a password copy of the key
+        // held in its save, then fails with its text, with the setting as it was. The next
+        // turn-on, in which that password copy opens, seals the quick copy again and saves the
+        // setting, and the biometric unlock then opens the vault.
+        for (passwordCopyBroken in listOf(false, true)) {
+            // Each breakage of the pair in use, and null for both pairs gone.
+            for (breakage in Breakage.entries + null) {
+                val what = (if (passwordCopyBroken) "the password copy broken, " else "no password copy, ") +
+                    (breakage?.label ?: "both pairs of the quick copy gone")
+                newDevice()
+                val vaultKey = storeVault(Vault(withPasswordCopy = passwordCopyBroken))
+                val unlocked = if (passwordCopyBroken) unlock(password) else repo.unlockWithBiometric()
+                assertOpened("$what: the unlock", unlocked, vaultKey)
+                val held = keyHolder.requireKey()
+                if (passwordCopyBroken) breakThePasswordCopy()
+                if (breakage != null) {
+                    breakTheQuickCopy(breakage)
+                } else {
+                    val edit = prefs.edit()
+                    QUICK_COPY_KEYS.forEach { edit.remove(it) }
+                    assertTrue("$what: the quick copy must be gone from the disk", edit.commit())
+                }
+                // Later in this boot, without a restart, so that the open vault stays open.
+                bootStamp.stamp = "7:3660000"
+                val keyUnderTheAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+                val before = seen()
+                val settingSaves = dataStore.saves.get()
+
+                assertBiometricNotOn(what, enableBiometric())
+
+                assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+                assertEquals(
+                    "$what: the password copy alone, in that save",
+                    setOf(SP_VK_PW_COPY, SP_VK_PW_SINCE),
+                    changedKeys(before.disk, prefs.onDisk()),
+                )
+                assertEquals("$what: the boot stamp of that save", bootStamp.now(), prefs.onDisk()[SP_VK_PW_SINCE])
+                assertNoKeystoreWork(what, before)
+                assertSame(
+                    "$what: the alias keeps the key it had",
+                    keyUnderTheAlias,
+                    crypto.keyUnder(KEYSTORE_ALIAS_V2),
+                )
+                assertEquals("$what: no save of the setting", settingSaves, dataStore.saves.get())
+                assertNull("$what: the setting as it was", biometricSetting())
+                assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+                assertPasswordCopyOpensTo(what, vaultKey, password)
+
+                assertSuccess("$what: the next turn-on", enableBiometric())
+                assertQuickCopyOpensTo("$what: sealed again by that turn-on", vaultKey, QuickPair.V2)
+                assertEquals("$what: biometric unlock on", true, biometricSetting())
+                assertSuccess("$what: lock", repo.lock())
+                assertOpened("$what: the biometric unlock", repo.unlockWithBiometric(), vaultKey)
+            }
+        }
+    }
+
+    @Test fun enableBiometric_quickMissing_thenBiometricUnlockOpens() = runBlocking {
+        // A vault with the password copy alone, which the biometric unlock cannot open, and which
+        // a master-password unlock opens without sealing a quick copy, as PIN and biometric
+        // unlock are off. After the turn-on, the biometric unlock opens the vault through the
+        // quick copy that the turn-on sealed, also after a restart.
+        val vaultKey = storeVault(Vault(quick = Quick.NONE))
+        val failed = repo.unlockWithBiometric()
+        assertTrue("Without a quick copy the biometric unlock fails, got $failed", failed is AppResult.Error)
+        assertOpened("the unlock", unlock(password), vaultKey)
+        assertEquals("No quick copy sealed", emptyMap<String, Any>(), quickCopyOnDisk())
+
+        assertSuccess("the turn-on", enableBiometric())
+
+        assertSuccess("lock", repo.lock())
+        assertOpened("the biometric unlock", repo.unlockWithBiometric(), vaultKey)
+        restart()
+        assertOpened("the biometric unlock after a restart", repo.unlockWithBiometric(), vaultKey)
+        assertEquals("Biometric unlock stays on", true, biometricSetting())
+    }
+
+    @Test fun enableBiometric_quickSealFails_settingNotSaved() = runBlocking {
+        // API 28+ with a secure lock screen: a quick copy sealed for a turn-on goes on the
+        // upgraded key only. When that key fails, no quick copy is sealed, and the biometric
+        // unlock could not open the vault, so the turn-on fails with its text, with nothing saved.
+        val vaultKey = storeVault(Vault(quick = Quick.NONE))
+        assertOpened("the unlock", unlock(password), vaultKey)
+        crypto.failUpgradedKey = true
+        val before = seen()
+        val settingSaves = dataStore.saves.get()
+
+        assertBiometricNotOn("the turn-on", enableBiometric())
+
+        assertNothingSaved("the turn-on", before)
+        assertNoKeystoreWork("the turn-on", before)
+        assertEquals("No save of the setting", settingSaves, dataStore.saves.get())
+        assertNull("The setting as it was", biometricSetting())
+        assertTrue("The vault stays open", keyHolder.isUnlocked())
+    }
+
+    @Test fun enableBiometric_saveFails_settingNotSaved() = runBlocking {
+        // The guarded save of the turn-on does not reach storage: the turn-on fails as that save
+        // does, before the setting, and no stored copy references the key that its seal made.
+        val vaultKey = storeVault(Vault(quick = Quick.NONE))
+        assertOpened("the unlock", unlock(password), vaultKey)
+        val before = seen()
+        val settingSaves = dataStore.saves.get()
+        prefs.failNextCommit()
+
+        val result = enableBiometric()
+
+        assertFailure("the turn-on", result, AuthFailure.AuthStorageWrite())
+        assertFalse("Not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+        assertTrue("The guard latches", guard.latched)
+        assertEquals("The disk as it was", before.disk, prefs.onDisk())
+        assertEquals("Memory put back", before.disk, prefs.all)
+        assertEquals("The seal made one key", before.keysCreated + KEYSTORE_ALIAS_V2, crypto.keysCreated)
+        assertEquals("And no stored copy references it", emptyMap<String, Any>(), quickCopyOnDisk())
+        assertEquals("No Keystore key deleted", before.keysDeleted, crypto.keysDeleted)
+        assertEquals("No save of the setting", settingSaves, dataStore.saves.get())
+        assertNull("The setting as it was", biometricSetting())
+        assertTrue("The vault stays open", keyHolder.isUnlocked())
+
+        // Until 1Key restarts, the next turn-on is refused before it derives any key.
+        val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+        assertFailure("the next turn-on", enableBiometric(), AuthFailure.AuthStateReadOnly())
+        assertEquals("No key derived", derivations, crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get())
+    }
+
+    @Test fun enableBiometric_legacyQuickFromAnEarlierBoot_movesInTheSave() = runBlocking {
+        // A vault with both copies, its quick copy on the legacy Keystore key and its password
+        // copy from an earlier boot, open after a master-password unlock that moved nothing, as
+        // PIN and biometric unlock were off. With biometric unlock counting as on, the turn-on
+        // moves the quick copy to the upgraded key in its save, as such an unlock does, and asks
+        // for the delete of the legacy key only after a save that succeeded.
+        val vaultKey = storeVault(Vault(quick = Quick.V1))
+        nextBoot()
+        assertOpened("the unlock", unlock(password), vaultKey)
+        assertQuickCopyOpensTo("the unlock moved nothing", vaultKey, QuickPair.V1)
+        val disksAtDelete = mutableListOf<Map<String, Any>>()
+        crypto.onDelete = { disksAtDelete += prefs.onDisk() }
+
+        // A save that fails moves nothing and deletes nothing.
+        val beforeTheFailure = seen()
+        prefs.failNextCommit()
+        assertFailure("the turn-on whose save fails", enableBiometric(), AuthFailure.AuthStorageWrite())
+        assertEquals("The disk as it was", beforeTheFailure.disk, prefs.onDisk())
+        assertEquals("No Keystore key deleted", beforeTheFailure.keysDeleted, crypto.keysDeleted)
+        assertNull("The setting as it was", biometricSetting())
+
+        // After a restart, which clears the latch, and an unlock, the turn-on moves the quick copy.
+        restart()
+        assertOpened("the next unlock", unlock(password), vaultKey)
+        val before = seen()
+
+        assertSuccess("the turn-on", enableBiometric())
+
+        assertEquals("One save", before.saves + 1, prefs.commitCount)
+        assertEquals(
+            "The upgraded pair, ks_upgraded naming it, and the legacy pair removed, in that save",
+            QUICK_COPY_KEYS,
+            changedKeys(before.disk, prefs.onDisk()),
+        )
+        assertQuickCopyOpensTo("the turn-on", vaultKey, QuickPair.V2)
+        assertEquals("The legacy key's delete", before.keysDeleted + KEYSTORE_ALIAS_V1, crypto.keysDeleted)
+        assertEquals("The delete came after the save reached storage", listOf(prefs.onDisk()), disksAtDelete)
+        assertTrue(
+            "The save is logged by what it stored, got ${repositoryLogs()}",
+            repositoryLogs().contains("Biometric turn-on save done: QUICK_COPY_MOVED"),
+        )
+        assertEquals("Biometric unlock on", true, biometricSetting())
+    }
+
+    @Test fun enableBiometric_locked_changesNothing() = runBlocking {
+        // A turn-on never opens the vault. Locked vaults with both copies, with the password copy
+        // alone and with the quick copy alone: it fails with its text before it derives any key.
+        val vaults = listOf(Vault(), Vault(quick = Quick.NONE), Vault(withPasswordCopy = false))
+        for (vault in vaults) {
+            val what = vault.label
+            newDevice()
+            storeVault(vault)
+            val before = seen()
+            val settingSaves = dataStore.saves.get()
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+
+            assertBiometricNotOn(what, enableBiometric())
+
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: no key derived", derivations, crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get())
+            assertEquals("$what: no save of the setting", settingSaves, dataStore.saves.get())
+            assertFalse("$what: the vault stays locked", keyHolder.isUnlocked())
+        }
+
+        // Edge case 39: a vault that locks while the turn-on derives its key, as the auto-lock
+        // locks it, stays locked, and the turn-on fails with nothing saved: with its text when a
+        // stored copy opens, and, when none opens, with the text of a master-password unlock
+        // that opens no copy. The second vault has no password copy, a biometric unlock opened
+        // it, and its quick copy is then clearly broken.
+        class Locking(val vault: Vault, val breakage: Breakage?, val text: String)
+        val lockings = listOf(
+            Locking(Vault(quick = Quick.NONE), null, biometricNotOn),
+            Locking(
+                Vault(withPasswordCopy = false),
+                Breakage.TAG,
+                "V2 Keystore key not found - vault may need repair",
+            ),
+        )
+        for (locking in lockings) {
+            val what = "${locking.vault.label}, locked during the derivation"
+            newDevice()
+            val vaultKey = storeVault(locking.vault)
+            val unlocked = if (locking.vault.withPasswordCopy) unlock(password) else repo.unlockWithBiometric()
+            assertOpened("$what: the unlock", unlocked, vaultKey)
+            locking.breakage?.let { breakTheQuickCopy(it) }
+            val before = seen()
+            val settingSaves = dataStore.saves.get()
+            crypto.derivationGate.holdNext()
+            val turnOn = async(Dispatchers.Default) { enableBiometric() }
+            crypto.derivationGate.awaitHeld()
+            try {
+                assertSuccess("$what: lock, while the turn-on derives its key", repo.lock())
+            } finally {
+                crypto.derivationGate.release()
+            }
+
+            val result = withTimeout(DEADLOCK_GUARD_MS) { turnOn.await() }
+            assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+            assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+            assertEquals("$what: the text", locking.text, result.message)
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: no save of the setting", settingSaves, dataStore.saves.get())
+            assertFalse("$what: the vault stays locked", keyHolder.isUnlocked())
+        }
+    }
+
+    @Test fun disableBiometric_savesTheSettingAlone() = runBlocking {
+        // The turn-off saves the setting as off, under the auth lock, and nothing else: the quick
+        // copy stays, and so does the open vault.
+        val vaultKey = storeVault(Vault())
+        assertOpened("the unlock", unlock(password), vaultKey)
+        assertSuccess("the turn-on", enableBiometric())
+        val held = keyHolder.requireKey()
+        val lockHeldAtTheSettingSave = mutableListOf<Boolean>()
+        dataStore.onSave = { lockHeldAtTheSettingSave += guard.mutex.isLocked }
+        val before = seen()
+
+        assertSuccess("the turn-off", repo.disableBiometricUnlock())
+
+        assertEquals("Biometric unlock off", false, biometricSetting())
+        assertEquals("One save of the setting, under the auth lock", listOf(true), lockHeldAtTheSettingSave)
+        assertNothingSaved("the turn-off", before)
+        assertNoKeystoreWork("the turn-off", before)
+        assertQuickCopyOpensTo("the quick copy stays", vaultKey, QuickPair.V2)
+        assertSame("The open vault keeps the key it holds", held, keyHolder.requireKey())
+    }
+
     // -- Helpers ----------------------------------------------------------------------------
 
     /** What a password change finds held when it starts. */
@@ -1096,6 +1736,20 @@ class AuthRepositoryPasswordCopyFlowsTest {
         assertTrue("The PIN must be zeroed", typed.all { it == ' ' })
         return result
     }
+
+    /**
+     * Turns biometric unlock on with [typed] as the master password, from an array of its own,
+     * which every turn-on here must zero.
+     */
+    private suspend fun enableBiometric(typed: String = password): AppResult<Unit> {
+        val array = typed.toCharArray()
+        val result = repo.enableBiometricUnlock(array)
+        assertTrue("The password must be zeroed", array.all { it == ' ' })
+        return result
+    }
+
+    /** The biometric setting that the DataStore holds; null when none was ever saved. */
+    private suspend fun biometricSetting(): Boolean? = dataStore.data.first()[KEY_BIOMETRIC_ENABLED]
 
     private suspend fun unlock(typed: String): AppResult<Unit> = repo.unlockWithPassword(typed.toCharArray())
 
@@ -1337,6 +1991,16 @@ class AuthRepositoryPasswordCopyFlowsTest {
         assertEquals("$what: the text", pinNotSet, result.message)
     }
 
+    /**
+     * The turn-on failed with the text of a turn-on of biometric unlock that cannot go ahead, and
+     * not as a wrong credential.
+     */
+    private fun assertBiometricNotOn(what: String, result: AppResult<Unit>) {
+        assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+        assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+        assertEquals("$what: the text", biometricNotOn, result.message)
+    }
+
     private fun repositoryLogs(): List<String> = ShadowLog.getLogsForTag("AuthRepositoryImpl").map { it.msg }
 
     /** A new device with nothing stored, an empty Keystore, and 1Key started on it. Its logs start empty. */
@@ -1350,7 +2014,7 @@ class AuthRepositoryPasswordCopyFlowsTest {
         secureLockScreen = true
         // DataStore creates the file on first write, so it must not exist yet.
         val file = File(tempFolder.root, "password_copy_flows_${devices++}.preferences_pb")
-        dataStore = PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file })
+        dataStore = WatchedDataStore(PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file }))
         startProcess()
     }
 
@@ -1410,11 +2074,13 @@ class AuthRepositoryPasswordCopyFlowsTest {
      *
      * While [passwordCopyOpenError] is set, each decryption with an AAD, which only a password
      * copy has, throws it: a failure that is not a tag failure. [nextPasswordCopyOpenError] is
-     * thrown by the next such decryption only, which then clears it.
+     * thrown by the next such decryption only, which then clears it. [onDelete] runs at each
+     * Keystore delete, before the delete is tried.
      */
     private class FlowsCrypto : TestCrypto() {
         @Volatile var passwordCopyOpenError: Exception? = null
         @Volatile var nextPasswordCopyOpenError: Exception? = null
+        @Volatile var onDelete: ((alias: String) -> Unit)? = null
 
         override fun deriveKeyFromPasswordArgon2id(password: CharArray, salt: ByteArray, params: KdfParams): SecretKey =
             withParams(super.deriveKeyFromPasswordArgon2id(password, salt, params), params)
@@ -1438,6 +2104,11 @@ class AuthRepositoryPasswordCopyFlowsTest {
             return super.decrypt(data, key, aad)
         }
 
+        override fun deleteKeystoreKey(alias: String) {
+            onDelete?.invoke(alias)
+            super.deleteKeystoreKey(alias)
+        }
+
         /** A key made with SHA-256 from [key]'s bytes and every field of [params]. */
         private fun withParams(key: SecretKey, params: KdfParams): SecretKey {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -1449,7 +2120,34 @@ class AuthRepositoryPasswordCopyFlowsTest {
         }
     }
 
+    /**
+     * The DataStore of the device: [store] itself, with each save counted in [saves]. At each
+     * save, [onSave] runs first, on the caller's thread, and the save that [failNextSave] asked
+     * for then throws an IOException, as a write that does not reach storage does, with nothing
+     * written.
+     */
+    private class WatchedDataStore(private val store: DataStore<Preferences>) : DataStore<Preferences> {
+        val saves = AtomicInteger()
+        @Volatile var onSave: (() -> Unit)? = null
+        private val failNext = AtomicBoolean()
+
+        /** The next save throws an IOException and writes nothing. */
+        fun failNextSave() = failNext.set(true)
+
+        override val data: Flow<Preferences> = store.data
+
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+            saves.incrementAndGet()
+            onSave?.invoke()
+            if (failNext.getAndSet(false)) throw IOException("Simulated: the DataStore cannot be written")
+            return store.updateData(transform)
+        }
+    }
+
     private companion object {
+        /** Only so that a deadlock fails the test and cannot hang the suite. */
+        const val DEADLOCK_GUARD_MS = 30_000L
+
         /** The custom strength of the vaults of [KDF_V3_CUSTOM]: 1 GiB and 16 iterations, above every preset. */
         val CUSTOM_PARAMS = KdfParams(mCostKiB = 1024 * 1024, tCost = 16, parallelism = 1)
 

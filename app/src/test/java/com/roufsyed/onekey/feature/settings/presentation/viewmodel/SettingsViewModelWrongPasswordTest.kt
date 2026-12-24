@@ -5,7 +5,6 @@ import android.util.Base64
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.AuthFailure
-import com.roufsyed.onekey.core.domain.repository.AppPreferencesRepository
 import com.roufsyed.onekey.core.domain.repository.AuthRepository
 import com.roufsyed.onekey.core.security.AuthStoreGuard
 import com.roufsyed.onekey.core.security.KDF_V3_STANDARD
@@ -67,7 +66,7 @@ import javax.crypto.spec.SecretKeySpec
  * encryption strength is changed. A wrong password counts in each as before, with the same
  * events, and the third locks the vault with the same reason. Any other failure of the check is
  * sent as an error with its own text, or the flow's own text when it has none, counts nothing and
- * never locks; the vault stays open, also after an unlock that found a stored copy of the vault
+ * never locks; the vault stays open, also after a check that found a stored copy of the vault
  * key that does not match the open one. A right password resets the count as before.
  *
  * The view model's work runs on one thread that stands in for the main thread, and the repository
@@ -173,7 +172,7 @@ class SettingsViewModelWrongPasswordTest {
 
         init {
             val appScope = newScope(main)
-            val settings = Settings()
+            val settings = FakeSettings()
             val authPrefs = SimulatedDiskPrefs()
             seedVault(authPrefs)
             val timings = PreferenceDataStoreFactory.create(scope = newScope(Dispatchers.IO)) {
@@ -213,6 +212,7 @@ class SettingsViewModelWrongPasswordTest {
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = flowOf(false)
         override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> = answer
+        override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = answer
         override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> = answer
         override suspend fun resetPin(): AppResult<Unit> = AppResult.Success(Unit)
         override suspend fun resetVault(): AppResult<Unit> = AppResult.Success(Unit)
@@ -221,11 +221,6 @@ class SettingsViewModelWrongPasswordTest {
             open.value = false
             return AppResult.Success(Unit)
         }
-    }
-
-    /** The settings of [FakeSettings], with the biometric switch that the enable turns on. */
-    private class Settings : AppPreferencesRepository by FakeSettings() {
-        override suspend fun setBiometricEnabled(enabled: Boolean) = Unit
     }
 
     private fun Check.wrong(attemptsRemaining: Int): SettingsEvent = when (this) {
@@ -244,8 +239,8 @@ class SettingsViewModelWrongPasswordTest {
 
     /**
      * The other failures of [check]'s password check: a refusal of a guard that failed closed; for
-     * the three checks that are unlocks, a stored copy of the vault key that does not match the open
-     * one (R10); a failure of no type of its own with a text; and one without a text.
+     * the three checks that open the stored copies of the vault key, a stored copy that does not
+     * match the open one (R10); a failure of no type of its own with a text; and one without a text.
      */
     private fun otherFailures(check: Check): List<OtherFailure> = listOfNotNull(
         other(AuthFailure.AuthStateReadOnly()),

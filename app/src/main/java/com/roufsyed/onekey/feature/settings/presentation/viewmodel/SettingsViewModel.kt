@@ -290,17 +290,19 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { appPrefs.setThemeMode(mode) }
     }
 
-    fun setBiometricEnabled(enabled: Boolean) {
-        viewModelScope.launch { appPrefs.setBiometricEnabled(enabled) }
+    fun disableBiometricUnlock() {
+        viewModelScope.launch {
+            val result = authRepository.disableBiometricUnlock()
+            if (result is AppResult.Error) _event.emit(SettingsEvent.Error(result.message ?: "Unknown error"))
+        }
     }
 
     fun enableBiometricWithVerification(password: CharArray) {
         viewModelScope.launch {
             try {
-                when (val checked = authRepository.unlockWithPassword(password)) {
+                when (val checked = authRepository.enableBiometricUnlock(password)) {
                     is AppResult.Success -> {
                         authAttemptsStore.resetBiometricEnable()
-                        appPrefs.setBiometricEnabled(true)
                         _event.emit(SettingsEvent.BiometricEnabled)
                     }
                     is AppResult.Error -> {

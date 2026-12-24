@@ -17,7 +17,6 @@ interface AppPreferencesRepository {
     fun getThemeMode(): Flow<ThemeMode>
     suspend fun setThemeMode(mode: ThemeMode)
     fun isBiometricEnabled(): Flow<Boolean>
-    suspend fun setBiometricEnabled(enabled: Boolean)
     fun isScreenshotsEnabled(): Flow<Boolean>
     suspend fun setScreenshotsEnabled(enabled: Boolean)
     fun getBackgroundLockTimeout(): Flow<BackgroundLockTimeout>

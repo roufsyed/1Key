@@ -52,6 +52,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -60,11 +61,12 @@ import java.util.concurrent.atomic.AtomicInteger
  * key plan): it shows the failure's text, never a wrong-password text, and takes input again. The
  * dialog refuses to close while it checks. Before, every check ended with a right password, a
  * wrong one or a lock, and each of those stops the spinner; a check that ends otherwise would
- * leave the dialog with its spinner and nothing to tap.
+ * leave the dialog with its spinner and nothing to tap. Turning Biometric Unlock off shows the
+ * text of a failure in the same way.
  *
  * The screen and its view model are the real ones; the repository is a double that answers each
- * check at once. The tests drive the screen through its semantics, as TalkBack does. Robolectric
- * reports a strong biometric, so the screen offers Biometric Unlock.
+ * check and each switch-off at once. The tests drive the screen through its semantics, as
+ * TalkBack does. Robolectric reports a strong biometric, so the screen offers Biometric Unlock.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -114,10 +116,24 @@ class SettingsSecurityBiometricCheckTest {
         assertFalse("Cancel must close the dialog", CONFIRM_TITLE in texts())
     }
 
+    @Test fun a_switch_off_that_fails_shows_its_text() {
+        val failure = IOException("simulated write error")
+        val failureText = checkNotNull(failure.message)
+        val vault = AnsweringVault(AppResult.Error(failure, failureText))
+        show(vault, prefs = FakeSettings())
+
+        click(biometricSwitch(ToggleableState.On))
+
+        assertEquals("One switch-off", 1, vault.switchOffs.get())
+        assertEquals("No check of the master password", 0, vault.checks.get())
+        assertFalse("No dialog", CONFIRM_TITLE in texts())
+        assertTrue("The failure's text must show, with ${texts()}", failureText in texts())
+    }
+
     // -- Harness ----------------------------------------------------------------------
 
-    /** Shows Settings > Security with a real view model on [vault]. */
-    private fun show(vault: AuthRepository) {
+    /** Shows Settings > Security with a real view model on [vault] and [prefs]. */
+    private fun show(vault: AuthRepository, prefs: AppPreferencesRepository = BiometricUnlockOff()) {
         val authPrefs = SimulatedDiskPrefs()
         val timings = PreferenceDataStoreFactory.create(scope = newScope(Dispatchers.IO)) {
             File(tempFolder.root, "timings.preferences_pb")
@@ -129,7 +145,7 @@ class SettingsSecurityBiometricCheckTest {
             guard = AuthStoreGuard(authPrefs),
             scope = newScope(main),
             timings = timings,
-            settings = BiometricUnlockOff(),
+            settings = prefs,
         )
         activity = ComposedActivity(main) {
             SettingsSecurityScreen(
@@ -145,17 +161,25 @@ class SettingsSecurityBiometricCheckTest {
         assertTrue("Settings must offer Biometric Unlock, with ${texts()}", BIOMETRIC_UNLOCK in texts())
     }
 
-    /** Answers each check of the master password with [answer], and counts the checks. The vault is open. */
+    /**
+     * Answers each check of the master password, and each switch-off of Biometric Unlock, with
+     * [answer], and counts them. The vault is open.
+     */
     private class AnsweringVault(private val answer: AppResult<Unit>) : AuthRepository by unused() {
         val checks = AtomicInteger()
+        val switchOffs = AtomicInteger()
 
         override fun isPinSetup(): Flow<Boolean> = flowOf(false)
         override fun observeActiveKdfPreset(): Flow<KdfPreset> = flowOf(KdfPreset.STANDARD)
         override fun observeActiveKdfCustomParams(): Flow<Pair<Int, Int>?> = flowOf(null)
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = flowOf(false)
-        override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> {
+        override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> {
             checks.incrementAndGet()
+            return answer
+        }
+        override suspend fun disableBiometricUnlock(): AppResult<Unit> {
+            switchOffs.incrementAndGet()
             return answer
         }
     }
@@ -165,11 +189,11 @@ class SettingsSecurityBiometricCheckTest {
         override fun isBiometricEnabled(): Flow<Boolean> = flowOf(false)
     }
 
-    /** The switch of Biometric Unlock, which is off: the first switch of the screen. */
-    private fun biometricSwitch(): SemanticsNode {
+    /** The switch of Biometric Unlock, which is in [state]: the first switch of the screen. */
+    private fun biometricSwitch(state: ToggleableState = ToggleableState.Off): SemanticsNode {
         val switch = activity.semantics().firstOrNull { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
             ?: throw AssertionError("No switch on screen, with ${texts()}")
-        assertEquals("Biometric Unlock must be off", ToggleableState.Off, switch.config[SemanticsProperties.ToggleableState])
+        assertEquals("Biometric Unlock must be $state", state, switch.config[SemanticsProperties.ToggleableState])
         return switch
     }
 

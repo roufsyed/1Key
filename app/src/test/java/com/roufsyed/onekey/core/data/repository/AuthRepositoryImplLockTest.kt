@@ -98,6 +98,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 import java.lang.reflect.Modifier
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
 
 /**
@@ -115,12 +116,13 @@ import kotlin.coroutines.Continuation
  * way, the second runs on the test thread until it first suspends. Once the start-up work is
  * done, the first place where an entry point can suspend is its wait for the lock:
  * `withContext(Dispatchers.Default)` does not dispatch a caller whose dispatcher that already
- * is, and the three entry points that go on to the DataStore do so only after their work on
- * the auth store. One test here pins that. So when the start returns, the second either waits
- * for the lock with none of its work done, or its work shows in what the doubles recorded. No
- * sleep and no timeout decides which of the two a test sees. The time bounds here only make a
- * deadlock fail the test. One test instead makes the calls one at a time and notes every save
- * and every Keystore step that the doubles see while the lock is free: there must be none.
+ * is, and the entry points that go on to the DataStore do so only under the lock, after any
+ * work of theirs on the auth store. One test here pins that. So when the start returns, the
+ * second either waits for the lock with none of its work done, or its work shows in what the
+ * doubles recorded. No sleep and no timeout decides which of the two a test sees. The time
+ * bounds here only make a deadlock fail the test. One test instead makes the calls one at a
+ * time and notes every save and every Keystore step that the doubles see while the lock is
+ * free: there must be none.
  *
  * Runs the real repository and the real migrator on [SimulatedDiskPrefs]. [TestCrypto] stands
  * in for the Keystore keys and for Argon2id, and [InMemorySkWrapper] for the Keystore wrap of
@@ -150,6 +152,9 @@ class AuthRepositoryImplLockTest {
 
     /** Holds a caller at its save to [dataStore]. */
     private lateinit var dataStoreSaves: Gate
+
+    /** The saves to [dataStore] that have begun. */
+    private val savesToTheDataStore = AtomicInteger()
 
     // One process on that phone; startProcess() replaces them all.
     private lateinit var guard: AuthStoreGuard
@@ -224,6 +229,14 @@ class AuthRepositoryImplLockTest {
             derivesAKey = true,
             textWhileLocked = "Could not set the PIN. Nothing was changed.",
         ),
+        BIOMETRIC_SWITCH_ON(
+            "biometric switch-on",
+            "enableBiometricUnlock",
+            derivesAKey = true,
+            goesOnToTheDataStore = true,
+            textWhileLocked = "Could not turn on biometric unlock. Try again.",
+        ),
+        BIOMETRIC_SWITCH_OFF("biometric switch-off", "disableBiometricUnlock", goesOnToTheDataStore = true),
         PASSWORD_CHANGE("password change", "changePassword", derivesAKey = true, goesOnToTheDataStore = true),
         PIN_REMOVAL("PIN removal", "resetPin"),
         RESET("reset", "resetVault", goesOnToTheDataStore = true),
@@ -269,6 +282,7 @@ class AuthRepositoryImplLockTest {
     private data class WorkDone(
         val reads: Int,
         val saves: Int,
+        val dataStoreSaves: Int,
         val derivations: Int,
         val keystoreKeysCreated: List<String>,
         val secretKeyKeystoreCalls: List<KeystoreCall>,
@@ -383,6 +397,8 @@ class AuthRepositoryImplLockTest {
             "$onTheLegacyKey: unlockWithPassword: a Keystore key created under $KEYSTORE_ALIAS_V2",
             "$onTheLegacyKey: unlockWithPassword: a save of $SP_KEYSTORE_UPGRADED",
             "$older: unlockWithPin: a save of $SP_PIN_HASH",
+            "$passwordOnly: enableBiometricUnlock: a save to the DataStore",
+            "$passwordOnly: disableBiometricUnlock: a save to the DataStore",
             "$passwordOnly: changePassword: a save to the DataStore",
             "$passwordOnly: resetVault: a clear of the auth store",
             "$passwordOnly: resetVault: Secret Key alias: deleteAllSkAliases",
@@ -429,13 +445,18 @@ class AuthRepositoryImplLockTest {
         assertSuccess(unlock, finishes(unlock) { repo.unlockWithPassword(password.toCharArray()) })
 
         // Every call that is refused once a save has failed and its undo could not be
-        // confirmed: all but the two reads, which are not refused then.
+        // confirmed: all but the two reads, which are not refused then, and the switch-off of
+        // biometric unlock, which saves to the DataStore alone.
         val reads = setOf(EntryPoint.READ_OF_THE_STRENGTH, EntryPoint.READ_OF_THE_SECRET_KEY_STATE)
+        val switchOff = EntryPoint.BIOMETRIC_SWITCH_OFF
         newVault()
         failClosed()
-        for (entryPoint in EntryPoint.ofTheRepository - reads) {
+        for (entryPoint in EntryPoint.ofTheRepository - reads - switchOff) {
             assertFailsAndGivesTheLockBack("${entryPoint.label}, refused") { entryPoint.perform() }
         }
+        val switchOffWhileFailedClosed = "${switchOff.label}, once a save and its undo have failed"
+        assertRan(switchOffWhileFailedClosed, switchOff, finishes(switchOffWhileFailedClosed) { switchOff.perform() })
+        assertFalse("$switchOffWhileFailedClosed: the lock must be free", guard.mutex.isLocked)
 
         // The two reads fail on what they read: an encryption strength that they do not know,
         // and a Secret Key state of the wrong type, which the getter of the store throws on.
@@ -586,7 +607,10 @@ class AuthRepositoryImplLockTest {
             val after = workDone()
             assertNotEquals("${entryPoint.label}: its work must show in what the doubles recorded", before, after)
             if (entryPoint.goesOnToTheDataStore) {
-                assertTrue("${entryPoint.label}: must have saved to the auth store", after.saves > before.saves)
+                assertTrue(
+                    "${entryPoint.label}: must have reached its save to the DataStore",
+                    after.dataStoreSaves > before.dataStoreSaves,
+                )
             }
             assertRan(entryPoint.label, entryPoint, resultsOf(entryPoint.label, call).single())
         }
@@ -651,10 +675,11 @@ class AuthRepositoryImplLockTest {
 
     @Test fun an_entry_point_that_goes_on_to_the_data_store_holds_the_lock_until_that_save_is_done() {
         // A password change moves the vault version, and a reset and a clear of everything
-        // clear the DataStore and lock the vault, after their work on the auth store. Each is
-        // held at its DataStore save.
+        // clear the DataStore and lock the vault, after their work on the auth store. A switch-on
+        // of biometric unlock saves its setting after its work on the auth store, and a
+        // switch-off saves it with no such work. Each is held at its DataStore save.
         for (first in EntryPoint.entries.filter { it.goesOnToTheDataStore }) {
-            newVault()
+            newVaultFor(first)
             dataStoreSaves.holdNext()
             val firstCall = callers.async { first.perform() }
             dataStoreSaves.awaitHeld()
@@ -913,6 +938,8 @@ class AuthRepositoryImplLockTest {
             EntryPoint.PIN_CHECK -> repo.verifyPin(pin.toCharArray())
             EntryPoint.PASSWORD_CHECK -> repo.verifyMasterPassword(password.toCharArray())
             EntryPoint.PIN_SETUP -> repo.setupPin(newPin.toCharArray())
+            EntryPoint.BIOMETRIC_SWITCH_ON -> repo.enableBiometricUnlock(password.toCharArray())
+            EntryPoint.BIOMETRIC_SWITCH_OFF -> repo.disableBiometricUnlock()
             EntryPoint.PASSWORD_CHANGE -> repo.changePassword(password.toCharArray(), newPassword.toCharArray())
             EntryPoint.PIN_REMOVAL -> repo.resetPin()
             EntryPoint.RESET -> repo.resetVault()
@@ -1046,6 +1073,8 @@ class AuthRepositoryImplLockTest {
         assertEquals(KdfPreset.STANDARD.toKdfParams(), returns("activeKdfParams") { repo.activeKdfParams() })
         assertEquals(vault.hasASecretKey, returns("isSecretKeyEnabled") { repo.isSecretKeyEnabled() })
         succeeds("setupPin") { repo.setupPin(newPin.toCharArray()) }
+        succeeds("enableBiometricUnlock") { repo.enableBiometricUnlock(password.toCharArray()) }
+        succeeds("disableBiometricUnlock") { repo.disableBiometricUnlock() }
         succeeds("changePassword") { repo.changePassword(password.toCharArray(), newPassword.toCharArray()) }
         succeeds("resetPin") { repo.resetPin() }
         succeeds("resetVault") { repo.resetVault() }
@@ -1095,7 +1124,10 @@ class AuthRepositoryImplLockTest {
             store = PreferenceDataStoreFactory.create(scope = newScope(Dispatchers.IO), produceFile = { file }),
             reads = dataStoreReads,
             saves = dataStoreSaves,
-            onSave = { noteWork("a save to the DataStore") },
+            onSave = {
+                savesToTheDataStore.incrementAndGet()
+                noteWork("a save to the DataStore")
+            },
         )
         startProcess()
     }
@@ -1191,6 +1223,7 @@ class AuthRepositoryImplLockTest {
     private fun workDone() = WorkDone(
         reads = prefs.readCount,
         saves = prefs.commitCount,
+        dataStoreSaves = savesToTheDataStore.get(),
         derivations = crypto.argon2idCalls.get() + crypto.pbkdf2Calls.get(),
         keystoreKeysCreated = crypto.keysCreated,
         secretKeyKeystoreCalls = skWrapper.keystoreCalls.toList(),

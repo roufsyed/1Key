@@ -71,6 +71,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -117,6 +118,14 @@ private const val RESET_INCOMPLETE_MESSAGE =
  * a new quick copy cannot be sealed. It has saved nothing then.
  */
 private const val PIN_NOT_SET_MESSAGE = "Could not set the PIN. Nothing was changed."
+
+/**
+ * What [AuthRepositoryImpl.enableBiometricUnlock] reports when the vault is locked (when it was
+ * locked while the key was derived, only if a stored copy opened), when the quick copy in use is
+ * missing or clearly broken and it could not seal a new one, or when the biometric setting could
+ * not be saved. The setting stays as it was then.
+ */
+private const val BIOMETRIC_NOT_ON_MESSAGE = "Could not turn on biometric unlock. Try again."
 
 /**
  * Sign-up, unlock, the password and PIN checks and changes, and reset, on the auth store
@@ -1010,7 +1019,21 @@ class AuthRepositoryImpl @Inject constructor(
     }
 
     /**
-     * Saves, in one guarded save, what [vault] showed that an older or damaged vault lacks.
+     * What one guarded save is to store, as [planUnlockRepairs] planned it.
+     *
+     * @property changes the changes to save.
+     * @property repairs what the changes are, as the log line of the save names them.
+     * @property retiredAlias the Keystore alias that the save stops using, for the delete after
+     *   a save that succeeded ([deleteRetiredAlias]); null when it stops using none.
+     */
+    private class PlannedRepairs(
+        val changes: AuthChanges,
+        val repairs: List<UnlockRepair>,
+        val retiredAlias: String?,
+    )
+
+    /**
+     * Plans, for one guarded save, what [vault] showed that an older or damaged vault lacks.
      * Plans nothing while the guard is latched, or when the two copies opened to different
      * keys:
      *  - A PBKDF2 password check moves to Argon2id, with a new password copy and the boot
@@ -1018,27 +1041,24 @@ class AuthRepositoryImpl @Inject constructor(
      *  - Beside any other check, a password copy that is missing or clearly broken is sealed
      *    again with [passwordCheckKey], with the boot stamp of this save
      *    ([resealedPasswordCopy]).
-     *  - The quick copy changes only in an unlock in which the password copy opened to the
-     *    vault key ([planQuickCopy]).
+     *  - The quick copy changes only in an operation in which the password copy opened to the
+     *    vault key ([planQuickCopy]). [biometricTurningOn] is true when the operation turns
+     *    biometric unlock on ([enableBiometricUnlock]), and that setting then counts as on.
      *
-     * Never fails the unlock: a step that fails is left out, and logged by its class name. A
-     * save that fails leaves the store as it was, latches the guard and deletes no key, and
-     * the unlock goes on with [vault]'s key. After a save that succeeded, the Keystore alias
-     * that it stopped using is deleted while the guard is clear; a delete that fails is only
-     * logged, and that alias then wraps nothing that the store refers to.
+     * A step that fails is left out, and logged by its class name.
      *
-     * Nothing suspends after the save, here or in the unlock before the vault opens, so no
-     * cancellation can come between the save, the delete and the open.
+     * @return what to save; null when there is nothing to save.
      */
-    private suspend fun saveUnlockRepairs(
+    private suspend fun planUnlockRepairs(
         password: CharArray,
         secretKey: ByteArray?,
         kdfVersion: Int,
         verifier: PasswordVerifier,
         passwordCheckKey: javax.crypto.SecretKey,
         vault: ChosenVaultKey,
-    ) {
-        if (guard.latched || vault.copiesDiffer) return
+        biometricTurningOn: Boolean,
+    ): PlannedRepairs? {
+        if (guard.latched || vault.copiesDiffer) return null
         val changes = AuthChanges()
         val repairs = mutableListOf<UnlockRepair>()
         if (kdfVersion == KDF_PBKDF2) {
@@ -1058,20 +1078,56 @@ class AuthRepositoryImpl @Inject constructor(
                 repairs += UnlockRepair.PASSWORD_COPY_SEALED
             }
         }
-        val retiredAlias = if (vault.passwordCopyMatched) planQuickCopy(vault, changes, repairs) else null
-        if (repairs.isEmpty()) return
+        val retiredAlias = if (vault.passwordCopyMatched) {
+            planQuickCopy(vault, changes, repairs, biometricTurningOn)
+        } else {
+            null
+        }
+        if (repairs.isEmpty()) return null
+        return PlannedRepairs(changes, repairs, retiredAlias)
+    }
+
+    /**
+     * Saves, in one guarded save, what [planUnlockRepairs] plans for a master-password unlock.
+     *
+     * Never fails the unlock. A save that fails leaves the store as it was, latches the guard
+     * and deletes no key, and the unlock goes on with [vault]'s key. After a save that
+     * succeeded, the Keystore alias that it stopped using is deleted ([deleteRetiredAlias]).
+     *
+     * Nothing suspends after the save, here or in the unlock before the vault opens, so no
+     * cancellation can come between the save, the delete and the open.
+     */
+    private suspend fun saveUnlockRepairs(
+        password: CharArray,
+        secretKey: ByteArray?,
+        kdfVersion: Int,
+        verifier: PasswordVerifier,
+        passwordCheckKey: javax.crypto.SecretKey,
+        vault: ChosenVaultKey,
+    ) {
+        val planned = planUnlockRepairs(
+            password, secretKey, kdfVersion, verifier, passwordCheckKey, vault, biometricTurningOn = false,
+        ) ?: return
 
         val saved = try {
-            guard.commit(changes)
+            guard.commit(planned.changes)
         } catch (e: Exception) {
             Log.w(TAG, "The unlock's save was refused: ${e.javaClass.simpleName}")
             false
         }
-        Log.i(TAG, "Unlock save ${if (saved) "done" else "failed"}: ${repairs.joinToString { it.name }}")
-        if (saved && retiredAlias != null && mayDeleteVaultKeys()) {
-            runCatching { crypto.deleteKeystoreKey(retiredAlias) }
-                .onFailure { Log.w(TAG, "Legacy vault key delete failed: ${it.javaClass.simpleName}") }
-        }
+        Log.i(TAG, "Unlock save ${if (saved) "done" else "failed"}: ${planned.repairs.joinToString { it.name }}")
+        if (saved) deleteRetiredAlias(planned.retiredAlias)
+    }
+
+    /**
+     * Deletes [alias], the Keystore alias that a save which succeeded stopped using, while the
+     * guard is clear; does nothing when [alias] is null. A delete that fails is only logged,
+     * and that alias then wraps nothing that the store refers to.
+     */
+    private fun deleteRetiredAlias(alias: String?) {
+        if (alias == null || !mayDeleteVaultKeys()) return
+        runCatching { crypto.deleteKeystoreKey(alias) }
+            .onFailure { Log.w(TAG, "Legacy vault key delete failed: ${it.javaClass.simpleName}") }
     }
 
     /**
@@ -1119,12 +1175,13 @@ class AuthRepositoryImpl @Inject constructor(
     }
 
     /**
-     * Puts in [changes] the quick copy that a master-password unlock seals, when it seals one,
-     * and adds what it did to [repairs]. Only for an unlock in which the password copy opened
-     * to [vault]'s key: besides sign-up and a PIN set that finds neither pair stored
-     * ([setupPin]), only such an operation may generate a Keystore key under the alias of the
-     * quick copy, which destroys any key there. And only while PIN or biometric unlock is on
-     * and neither setting failed to read ([readQuickSignals]):
+     * Puts in [changes] the quick copy that a master-password unlock, or turning on biometric
+     * unlock ([enableBiometricUnlock]), seals, when it seals one, and adds what it did to
+     * [repairs]. Only for an operation in which the password copy opened to [vault]'s key:
+     * besides sign-up and a PIN set that finds neither pair stored ([setupPin]), only such an
+     * operation may generate a Keystore key under the alias of the quick copy, which destroys
+     * any key there. And only while PIN or biometric unlock is on, biometric unlock counting
+     * as on when [biometricTurningOn], and neither setting failed to read ([readQuickSignals]):
      *  - A quick copy that is missing or clearly broken is sealed again
      *    ([QuickSealMode.STRICT]).
      *  - A quick copy on the legacy key moves to the upgraded key on API 28+, once the
@@ -1144,6 +1201,7 @@ class AuthRepositoryImpl @Inject constructor(
         vault: ChosenVaultKey,
         changes: AuthChanges,
         repairs: MutableList<UnlockRepair>,
+        biometricTurningOn: Boolean,
     ): String? {
         val quickCopy = vault.quickCopy
         val pair = quickCopy.referencedPair ?: return null
@@ -1151,7 +1209,7 @@ class AuthRepositoryImpl @Inject constructor(
         val move = !reseal && pair == QuickPair.V1 &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && passwordCopyFromAnEarlierBoot()
         if (!reseal && !move) return null
-        if (!readQuickSignals().allowNewQuickCopy) return null
+        if (!readQuickSignals(biometricTurningOn).allowNewQuickCopy) return null
         val sealed = try {
             vaultKeyCopies.sealQuickCopy(vault.vaultKey, if (move) QuickSealMode.UPGRADE else QuickSealMode.STRICT)
         } catch (e: Exception) {
@@ -1198,16 +1256,18 @@ class AuthRepositoryImpl @Inject constructor(
      * Reads the two quick unlock settings. PIN unlock is on while the auth store holds a PIN
      * check. Biometric unlock is on while the DataStore says so, read from the DataStore
      * itself: the snapshot that AppPreferencesRepositoryImpl keeps starts out empty, which
-     * would read as off. A setting whose read throws is UNKNOWN, and the failure is logged
-     * by its class name.
+     * would read as off. When [biometricTurningOn], the operation turns biometric unlock on,
+     * so it is on and the DataStore is not read. A setting whose read throws is UNKNOWN, and
+     * the failure is logged by its class name.
      */
-    private suspend fun readQuickSignals(): QuickSignals {
+    private suspend fun readQuickSignals(biometricTurningOn: Boolean): QuickSignals {
         val pin = try {
             if (authPrefs.contains(SP_PIN_HASH)) QuickSignal.ON else QuickSignal.OFF
         } catch (e: Exception) {
             Log.w(TAG, "The PIN setting could not be read: ${e.javaClass.simpleName}")
             QuickSignal.UNKNOWN
         }
+        if (biometricTurningOn) return QuickSignals(pin, QuickSignal.ON)
         val biometric = try {
             if (dataStore.data.first()[KEY_BIOMETRIC_ENABLED] == true) QuickSignal.ON else QuickSignal.OFF
         } catch (e: CancellationException) {
@@ -1636,6 +1696,116 @@ class AuthRepositoryImpl @Inject constructor(
             }
         }
 
+    // ── Biometric unlock ──────────────────────────────────────────────────────
+
+    /**
+     * Turns biometric unlock on for the open vault, once [password] passes the password check.
+     * Under the auth lock, in this order: a turn-on while the guard is latched is refused, and
+     * so is one while the vault is locked, before any key is derived; the password check, with
+     * the one read of the Secret Key that this makes when the vault has one; the opening of the
+     * two stored copies of the vault key, neither of which creates a key, and the comparison of
+     * each copy that opened with the key held ([chooseVaultKey]); one guarded save of what a
+     * master-password unlock repairs, with biometric unlock counting as on ([planUnlockRepairs]),
+     * so that a password copy that is missing or clearly broken is sealed again, and so is such
+     * a quick copy when the password copy opened in this call; and last, still under the lock,
+     * the biometric setting saved as on in the DataStore. Nothing suspends between that save
+     * and the setting, whose save cannot be cancelled. The vault is not opened again, and no
+     * sync starts.
+     *
+     * Fails with [BIOMETRIC_NOT_ON_MESSAGE] when the vault is locked, and when it was locked
+     * while the key was derived and a stored copy opened; when it was locked then and no stored
+     * copy opens, it fails with the text of a master-password unlock that opens no copy
+     * ([chooseVaultKey]). After its save, it fails with [BIOMETRIC_NOT_ON_MESSAGE] when the quick
+     * copy in use is missing or clearly broken and was not sealed again, because the biometric
+     * unlock opens that pair alone ([unwrapStoredKey]), and when the setting cannot be saved. A
+     * copy that opened to another key than the key held fails it with
+     * [AuthFailure.StoredCopyMismatch] before its save. The setting stays as it was on every
+     * failure, and what a guarded save stored stays.
+     *
+     * Zeroes [password] on every path once the lock is held, and the Secret Key it read. A call
+     * cancelled before it holds the lock does nothing, and [password] stays the caller's.
+     */
+    override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> =
+        withContext(Dispatchers.Default) {
+            runCatchingResult {
+                migrationComplete.await()
+                guard.mutex.withLock {
+                    // The one read of the Secret Key in this call; null when the vault has none.
+                    var secretKey: ByteArray? = null
+                    try {
+                        guard.requireWritable()
+                        if (!keyHolder.isUnlocked.value) {
+                            Log.w(TAG, "The vault is locked: biometric unlock not turned on")
+                            error(BIOMETRIC_NOT_ON_MESSAGE)
+                        }
+                        val kdfVersion = authPrefs.getInt(SP_KDF_VERSION, KDF_PBKDF2)
+                        val verifier = readPasswordVerifier()
+                        secretKey = unwrapSecretKeyIfEnabled()
+                        val passwordCheckKey = checkMasterPassword(password, kdfVersion, verifier, secretKey)
+
+                        // The copies are opened as in the master-password unlock.
+                        val passwordCopy = if (kdfVersion == KDF_PBKDF2) {
+                            null
+                        } else {
+                            vaultKeyCopies.openPasswordCopy(passwordCheckKey)
+                        }
+                        val chosen = chooseVaultKey(passwordCopy, vaultKeyCopies.openQuickCopy())
+                        if (!chosen.alreadyOpen) {
+                            Log.w(TAG, "The vault was locked: biometric unlock not turned on")
+                            error(BIOMETRIC_NOT_ON_MESSAGE)
+                        }
+
+                        val planned = planUnlockRepairs(
+                            password, secretKey, kdfVersion, verifier, passwordCheckKey, chosen,
+                            biometricTurningOn = true,
+                        )
+                        if (planned != null) {
+                            save(planned.changes)
+                            Log.i(TAG, "Biometric turn-on save done: ${planned.repairs.joinToString { it.name }}")
+                            deleteRetiredAlias(planned.retiredAlias)
+                        }
+                        // The biometric unlock opens the pair in use alone (unwrapStoredKey).
+                        val quickCopySealed = planned?.repairs?.contains(UnlockRepair.QUICK_COPY_SEALED) == true
+                        if (chosen.quickCopy.referenced.isAbsentOrClearlyBroken() && !quickCopySealed) {
+                            Log.w(TAG, "No quick copy was sealed: biometric unlock not turned on")
+                            error(BIOMETRIC_NOT_ON_MESSAGE)
+                        }
+
+                        // After the quick copy and under the lock, so that no other holder,
+                        // such as a master-password unlock that reads the setting, runs between.
+                        val settingSaved = withContext(NonCancellable) {
+                            try {
+                                dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = true }
+                                true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "The biometric setting was not saved: ${e.javaClass.simpleName}")
+                                false
+                            }
+                        }
+                        if (!settingSaved) error(BIOMETRIC_NOT_ON_MESSAGE)
+                    } finally {
+                        password.fill(' ')
+                        secretKey?.fill(0)
+                    }
+                }
+            }
+        }
+
+    /**
+     * Turns biometric unlock off: saves the biometric setting as off in the DataStore, under
+     * the auth lock, so that it never falls between two steps of another holder, such as the
+     * save of a quick copy and of the setting in [enableBiometricUnlock]. The quick copy of the
+     * vault key stays, and nothing else is saved.
+     */
+    override suspend fun disableBiometricUnlock(): AppResult<Unit> = runCatchingResult {
+        migrationComplete.await()
+        guard.mutex.withLock {
+            dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = false }
+        }
+    }
+
     // ── Core verification helpers ─────────────────────────────────────────────
 
     /**
@@ -1846,9 +2016,9 @@ class AuthRepositoryImpl @Inject constructor(
      * key, this throws and the unlock fails; each unlock calls it before its first
      * save, so nothing has been created, saved or deleted. Only
      * [VaultKeyCopies.sealQuickCopy] creates the Keystore keys that wrap the vault
-     * key: at sign-up, in a master-password unlock whose password copy opened
-     * ([planQuickCopy]), and in a PIN set that finds neither pair of the quick copy
-     * stored ([setupPin]).
+     * key: at sign-up, in a master-password unlock or a turn-on of biometric unlock
+     * whose password copy opened ([planQuickCopy]), and in a PIN set that finds
+     * neither pair of the quick copy stored ([setupPin]).
      */
     private fun unwrapStoredKey(): javax.crypto.SecretKey {
         val keystoreUpgraded = authPrefs.getBoolean(SP_KEYSTORE_UPGRADED, false)

@@ -198,7 +198,7 @@ fun SettingsSecurityScreen(
                                                 biometricPasswordError = false
                                                 showBiometricConfirmDialog = true
                                             } else {
-                                                settingsVm.setBiometricEnabled(false)
+                                                settingsVm.disableBiometricUnlock()
                                             }
                                         },
                                     )

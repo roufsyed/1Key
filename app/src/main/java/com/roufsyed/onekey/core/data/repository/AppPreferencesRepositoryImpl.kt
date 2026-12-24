@@ -82,10 +82,6 @@ class AppPreferencesRepositoryImpl @Inject constructor(
     override fun isBiometricEnabled(): Flow<Boolean> =
         prefs.map { it[KEY_BIOMETRIC_ENABLED] ?: false }.distinctUntilChanged()
 
-    override suspend fun setBiometricEnabled(enabled: Boolean) {
-        dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = enabled }
-    }
-
     override fun isScreenshotsEnabled(): Flow<Boolean> =
         prefs.map { it[KEY_SCREENSHOTS_ENABLED] ?: false }.distinctUntilChanged()
 

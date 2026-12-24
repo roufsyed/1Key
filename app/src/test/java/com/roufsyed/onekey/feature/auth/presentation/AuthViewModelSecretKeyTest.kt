@@ -948,6 +948,8 @@ class AuthViewModelSecretKeyTest {
         override suspend fun verifyPin(pin: CharArray): AppResult<Unit> = error("unused")
         override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> = error("unused")
         override suspend fun setupPin(pin: CharArray): AppResult<Unit> = error("unused")
+        override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = error("unused")
+        override suspend fun disableBiometricUnlock(): AppResult<Unit> = error("unused")
         override suspend fun changePassword(oldPassword: CharArray, newPassword: CharArray): AppResult<Unit> = error("unused")
         override suspend fun lock(): AppResult<Unit> = AppResult.Success(Unit)
         override suspend fun resetPin(): AppResult<Unit> = error("unused")
@@ -1013,7 +1015,6 @@ class AuthViewModelSecretKeyTest {
 
         override fun getThemeMode(): Flow<ThemeMode> = error("unused")
         override suspend fun setThemeMode(mode: ThemeMode) = error("unused")
-        override suspend fun setBiometricEnabled(enabled: Boolean) = error("unused")
         override fun isScreenshotsEnabled(): Flow<Boolean> = error("unused")
         override suspend fun setScreenshotsEnabled(enabled: Boolean) = error("unused")
         override fun getBackgroundLockTimeout(): Flow<BackgroundLockTimeout> = error("unused")

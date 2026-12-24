@@ -572,6 +572,8 @@ class ImportExportViewModelExportPasswordTest {
         override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> =
             error("unused")
         override suspend fun setupPin(pin: CharArray): AppResult<Unit> = error("unused")
+        override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = error("unused")
+        override suspend fun disableBiometricUnlock(): AppResult<Unit> = error("unused")
         override suspend fun changePassword(
             oldPassword: CharArray,
             newPassword: CharArray,
@@ -606,7 +608,6 @@ class ImportExportViewModelExportPasswordTest {
         override fun getThemeMode(): Flow<ThemeMode> = error("unused")
         override suspend fun setThemeMode(mode: ThemeMode) = error("unused")
         override fun isBiometricEnabled(): Flow<Boolean> = error("unused")
-        override suspend fun setBiometricEnabled(enabled: Boolean) = error("unused")
         override fun isScreenshotsEnabled(): Flow<Boolean> = error("unused")
         override suspend fun setScreenshotsEnabled(enabled: Boolean) = error("unused")
         override suspend fun setBackgroundLockTimeout(timeout: BackgroundLockTimeout) = error("unused")

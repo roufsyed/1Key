@@ -424,11 +424,12 @@ class AuthRepositoryPasswordUnlockTest {
     }
 
     @Test fun biometricSeedFalse_keepsQuick() = runBlocking {
-        // PIN unlock off, and biometric unlock turned on in Settings, through the repository
-        // that Settings uses. The quick copy needs sealing again: its Keystore key is gone.
+        // PIN unlock off, and biometric unlock on in the DataStore, where Settings reads it
+        // through AppPreferencesRepositoryImpl. The quick copy needs sealing again: its Keystore
+        // key is gone.
         val vaultKey = storeVault(Vault())
         val appPreferences = AppPreferencesRepositoryImpl(dataStore, scopeThatNeverRuns())
-        appPreferences.setBiometricEnabled(true)
+        setBiometric(Biometric.ON)
         crypto.loseAlias(KEYSTORE_ALIAS_V2)
         // The snapshot of the DataStore that AppPreferencesRepositoryImpl keeps starts out empty,
         // and until it has read the DataStore, as at the start of a process, it says off.
