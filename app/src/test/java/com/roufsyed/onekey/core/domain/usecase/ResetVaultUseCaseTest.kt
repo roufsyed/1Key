@@ -169,6 +169,7 @@ class ResetVaultUseCaseTest {
         override suspend fun isSecretKeyEnabled(): Boolean = error("unused")
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = error("unused")
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = error("unused")
+        override fun needsPasswordCopy(): Flow<Boolean> = error("unused")
     }
 
     private class RecordingCredentialRepository(

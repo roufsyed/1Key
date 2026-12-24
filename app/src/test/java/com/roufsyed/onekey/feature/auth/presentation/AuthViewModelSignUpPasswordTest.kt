@@ -395,6 +395,7 @@ class AuthViewModelSignUpPasswordTest {
         override fun isSetupComplete(): Flow<Boolean> = vaultExists
         override fun isUnlocked(): Flow<Boolean> = flowOf(false)
         override fun isPinSetup(): Flow<Boolean> = flowOf(false)
+        override fun needsPasswordCopy(): Flow<Boolean> = flowOf(false)
 
         override suspend fun setupMasterPasswordWithSecretKey(password: CharArray, secretKey: ByteArray) =
             setUpWith(password)

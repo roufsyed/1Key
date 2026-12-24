@@ -280,6 +280,20 @@ class AuthViewModel @Inject constructor(
      */
     val quickUnlockUnavailable: StateFlow<Boolean> = _quickUnlockUnavailable.asStateFlow()
 
+    /**
+     * Whether the Lock screen asks for one master-password unlock to finish the security update:
+     * true while the vault has no password copy that such an unlock reads
+     * ([AuthRepository.needsPasswordCopy]) and the periodic master-password check is off. While
+     * that check is on, it asks for the master password itself once it is due, and this stays
+     * false. It turns false as soon as a password copy is stored. The prompt only informs: the
+     * PIN and biometric unlocks stay as they are.
+     */
+    val showSecurityUpdatePrompt: StateFlow<Boolean> = combine(
+        authRepository.needsPasswordCopy(),
+        appPrefs.isMasterPasswordRecheckEnabled(),
+    ) { needsPasswordCopy, recheckEnabled -> needsPasswordCopy && !recheckEnabled }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     fun setup(password: CharArray) {
         viewModelScope.launch {
             _state.value = AuthUiState.Loading

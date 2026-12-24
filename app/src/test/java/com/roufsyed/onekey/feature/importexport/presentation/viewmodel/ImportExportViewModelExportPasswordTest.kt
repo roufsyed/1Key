@@ -589,6 +589,7 @@ class ImportExportViewModelExportPasswordTest {
         override suspend fun isSecretKeyEnabled(): Boolean = secretKeyEnabled
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = flowOf(false)
+        override fun needsPasswordCopy(): Flow<Boolean> = error("unused")
     }
 
     private class FakeAppPreferencesRepository : AppPreferencesRepository {

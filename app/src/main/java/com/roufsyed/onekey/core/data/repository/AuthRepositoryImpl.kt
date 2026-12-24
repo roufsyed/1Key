@@ -2421,6 +2421,36 @@ class AuthRepositoryImpl internal constructor(
         emitAll(authPrefs.watchBoolean(SP_SK_OPTED_OUT, false))
     }.distinctUntilChanged()
 
+    /**
+     * Reads the store again ([passwordCopyNeeded]) whenever its listener reports one of the
+     * keys that the answer depends on ([watchKeys]), and after every save that cleared the
+     * store, which the listener does not report ([AuthStoreGuard.clears]), as [isSetupComplete]
+     * does. The first value comes only once both are listened to, so no change falls between
+     * them.
+     */
+    override fun needsPasswordCopy(): Flow<Boolean> = flow {
+        migrationComplete.await()
+        emitAll(
+            combine(authPrefs.watchKeys(SP_SETUP_COMPLETE, SP_KDF_VERSION, SP_VK_PW_COPY), guard.clears) { _, _ ->
+                passwordCopyNeeded()
+            },
+        )
+    }.distinctUntilChanged()
+
+    /**
+     * What [needsPasswordCopy] answers now: whether a vault is set up and either its password
+     * check is the PBKDF2 one, beside which [unlockWithPassword] reads no password copy, or no
+     * password copy is stored. A password copy counts as stored when its entry exists, which
+     * reads no value. False when the store cannot be read.
+     */
+    private fun passwordCopyNeeded(): Boolean = try {
+        authPrefs.getBoolean(SP_SETUP_COMPLETE, false) &&
+            (authPrefs.getInt(SP_KDF_VERSION, KDF_PBKDF2) == KDF_PBKDF2 || !authPrefs.contains(SP_VK_PW_COPY))
+    } catch (e: Exception) {
+        Log.w(TAG, "Whether a password copy is needed could not be read: ${e.javaClass.simpleName}")
+        false
+    }
+
     override suspend fun clearAll(): AppResult<Unit> = runCatchingResult {
         migrationComplete.await()
         guard.mutex.withLock {
@@ -2505,6 +2535,21 @@ class AuthRepositoryImpl internal constructor(
             }
             registerOnSharedPreferenceChangeListener(listener)
             trySend(getInt(key, default))
+            awaitClose { unregisterOnSharedPreferenceChangeListener(listener) }
+        }
+
+    /**
+     * Sends once when collected, then each time the store's listener reports one of [keys]. It
+     * reads no value: EncryptedSharedPreferences calls its listeners from inside the commit of
+     * each save, on the saving thread, so the collector reads the store itself.
+     */
+    private fun SharedPreferences.watchKeys(vararg keys: String): Flow<Unit> =
+        callbackFlow {
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, k ->
+                if (k in keys) trySend(Unit)
+            }
+            registerOnSharedPreferenceChangeListener(listener)
+            trySend(Unit)
             awaitClose { unregisterOnSharedPreferenceChangeListener(listener) }
         }
 

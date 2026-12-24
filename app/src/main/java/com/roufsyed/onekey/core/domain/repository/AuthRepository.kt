@@ -280,4 +280,16 @@ interface AuthRepository {
      * same row regardless.
      */
     fun observeSecretKeyOptedOut(): Flow<Boolean>
+
+    /**
+     * Whether a vault is set up but has no password copy of its vault key that a
+     * master-password unlock reads: none is stored, or the password check is still the PBKDF2
+     * one (kdf_version 0), beside which an unlock reads no password copy. A stored password copy
+     * counts whatever it holds, even one that would not open. False before set-up and when the
+     * store cannot be read.
+     *
+     * Emits the current answer, then each change: it turns false as soon as a save stores a
+     * password copy, as a master-password unlock does, without a restart.
+     */
+    fun needsPasswordCopy(): Flow<Boolean>
 }

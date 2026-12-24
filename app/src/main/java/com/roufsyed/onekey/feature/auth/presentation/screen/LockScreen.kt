@@ -94,6 +94,9 @@ fun LockScreen(
     // see AuthViewModel.quickUnlockUnavailable): only the master password is offered then
     // (mustUsePassword below).
     val quickUnlockUnavailable by viewModel.quickUnlockUnavailable.collectAsStateWithLifecycle()
+    // The prompt to finish the security update (AuthViewModel.showSecurityUpdatePrompt): a note
+    // above the unlock controls, which it leaves as they are (SecurityUpdateBanner).
+    val showSecurityUpdatePrompt by viewModel.showSecurityUpdatePrompt.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lockScreenExitProgress = remember { Animatable(0f) }
 
@@ -408,6 +411,11 @@ fun LockScreen(
                     .padding(horizontal = horizontalPadding, vertical = 16.dp),
                 horizontalAlignment = Alignment.Start,
             ) {
+                if (showSecurityUpdatePrompt) {
+                    SecurityUpdateBanner()
+                    // The master-password-only form below starts with a gap of its own.
+                    if (!mustUsePassword) Spacer(Modifier.height(14.dp))
+                }
                 if (mustUsePassword) {
                     if (requiresMasterPasswordRecheck) MasterPasswordRecheckBanner()
                     Spacer(Modifier.height(14.dp))
@@ -565,6 +573,39 @@ private fun MasterPasswordRecheckBanner() {
                 color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
             )
         }
+    }
+}
+
+/**
+ * The prompt of [AuthViewModel.showSecurityUpdatePrompt], shown while it is true. It only
+ * informs: the unlock controls below it stay as they are.
+ */
+@Composable
+private fun SecurityUpdateBanner() {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(
+            Icons.Default.Info,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier
+                .size(16.dp)
+                .padding(top = 2.dp),
+        )
+        Text(
+            "Unlock with your master password once to finish a security update.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
     }
 }
 

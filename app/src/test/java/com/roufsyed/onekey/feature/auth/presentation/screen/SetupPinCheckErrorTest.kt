@@ -144,6 +144,7 @@ class SetupPinCheckErrorTest {
         override fun isUnlocked(): Flow<Boolean> = flowOf(true)
         override fun isSetupComplete(): Flow<Boolean> = flowOf(true)
         override fun isPinSetup(): Flow<Boolean> = flowOf(true)
+        override fun needsPasswordCopy(): Flow<Boolean> = flowOf(false)
         override suspend fun verifyPin(pin: CharArray): AppResult<Unit> = check()
         override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> = check()
         override suspend fun lock(): AppResult<Unit> {

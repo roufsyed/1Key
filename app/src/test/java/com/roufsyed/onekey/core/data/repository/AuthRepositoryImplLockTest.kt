@@ -983,6 +983,7 @@ class AuthRepositoryImplLockTest {
         "observeActiveKdfCustomParams" to { repo.observeActiveKdfCustomParams().first() },
         "observeIsSecretKeyEnabled" to { repo.observeIsSecretKeyEnabled().first() },
         "observeSecretKeyOptedOut" to { repo.observeSecretKeyOptedOut().first() },
+        "needsPasswordCopy" to { repo.needsPasswordCopy().first() },
     )
 
     /**
@@ -1063,6 +1064,12 @@ class AuthRepositoryImplLockTest {
         assertEquals(
             vault == Vault.OPTED_OUT,
             returns("observeSecretKeyOptedOut") { repo.observeSecretKeyOptedOut().first() },
+        )
+        // Every sign-up stores a password copy; beside the PBKDF2 check of the older version,
+        // an unlock reads none.
+        assertEquals(
+            vault == Vault.FROM_AN_OLDER_VERSION,
+            returns("needsPasswordCopy") { repo.needsPasswordCopy().first() },
         )
 
         succeeds("unlockWithPassword") { repo.unlockWithPassword(password.toCharArray()) }

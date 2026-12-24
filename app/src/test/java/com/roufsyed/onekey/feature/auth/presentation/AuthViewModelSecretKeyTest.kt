@@ -962,6 +962,7 @@ class AuthViewModelSecretKeyTest {
         override suspend fun isSecretKeyEnabled(): Boolean = false
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = kotlinx.coroutines.flow.flowOf(false)
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = kotlinx.coroutines.flow.flowOf(false)
+        override fun needsPasswordCopy(): Flow<Boolean> = flowOf(false)
     }
 
     /**

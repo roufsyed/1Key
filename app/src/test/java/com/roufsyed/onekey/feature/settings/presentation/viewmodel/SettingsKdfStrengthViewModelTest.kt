@@ -594,6 +594,7 @@ class SettingsKdfStrengthViewModelTest {
         override suspend fun isSecretKeyEnabled(): Boolean = false
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = flowOf(false)
+        override fun needsPasswordCopy(): Flow<Boolean> = error("unused")
     }
 
     /**

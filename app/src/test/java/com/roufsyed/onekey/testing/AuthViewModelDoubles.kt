@@ -41,10 +41,14 @@ import java.lang.reflect.Proxy
  * AuthViewModel and AppViewModel on top of them.
  */
 
-/** A vault that opens for every unlock, unless a test sets another [answer]. */
+/**
+ * A vault that opens for every unlock, unless a test sets another [answer]. It has its password
+ * copy, unless a test sets [passwordCopyNeeded].
+ */
 internal class FakeVault : AuthRepository by unused() {
     val open = MutableStateFlow(false)
     val setUp = MutableStateFlow(false)
+    val passwordCopyNeeded = MutableStateFlow(false)
     var answer: suspend () -> AppResult<Unit> = {
         open.value = true
         AppResult.Success(Unit)
@@ -53,6 +57,7 @@ internal class FakeVault : AuthRepository by unused() {
     override fun isUnlocked(): Flow<Boolean> = open
     override fun isSetupComplete(): Flow<Boolean> = setUp
     override fun isPinSetup(): Flow<Boolean> = flowOf(true)
+    override fun needsPasswordCopy(): Flow<Boolean> = passwordCopyNeeded
     override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> = answer()
     override suspend fun unlockWithPin(pin: CharArray): AppResult<Unit> = answer()
     override suspend fun unlockWithBiometric(): AppResult<Unit> = answer()

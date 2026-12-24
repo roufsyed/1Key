@@ -246,6 +246,7 @@ class AuthViewModelQuickUnlockTest {
         override fun isUnlocked(): Flow<Boolean> = open
         override fun isSetupComplete(): Flow<Boolean> = flowOf(true)
         override fun isPinSetup(): Flow<Boolean> = flowOf(true)
+        override fun needsPasswordCopy(): Flow<Boolean> = flowOf(false)
         override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> = answer(passwordAnswer)
         override suspend fun unlockWithPin(pin: CharArray): AppResult<Unit> = answer(pinAnswer)
         override suspend fun unlockWithBiometric(): AppResult<Unit> = answer(biometricAnswer)

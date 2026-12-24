@@ -320,6 +320,7 @@ private class CapturingFakeAuth : AuthRepository {
     override suspend fun isSecretKeyEnabled(): Boolean = unused()
     override fun observeIsSecretKeyEnabled(): Flow<Boolean> = unused()
     override fun observeSecretKeyOptedOut(): Flow<Boolean> = unused()
+    override fun needsPasswordCopy(): Flow<Boolean> = unused()
 
     private fun unused(): Nothing = error("not used by SetupFromBackupUseCase")
 }
