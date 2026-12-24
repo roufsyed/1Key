@@ -106,6 +106,7 @@ internal const val SP_SK_PENDING_DIGEST          = "sk_pending_digest"
 internal const val SP_SK_PENDING_STARTED_AT      = "sk_pending_started_at"
 internal const val SP_SK_PENDING_TRANSITION_TYPE = "sk_pending_transition_type"
 internal const val SP_SK_PENDING_ENABLED         = "sk_pending_enabled"
+internal const val SP_SK_PENDING_VK_PW_COPY      = "sk_pending_vk_pw_copy"
 
 // ── Secret Key wrap state (SecretKeyKeystoreWrapper) ──────────────────────
 

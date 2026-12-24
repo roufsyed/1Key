@@ -687,6 +687,7 @@ class KdfMigratorTest {
         assertNull(authPrefs.getString(SP_SK_PENDING_VERIFIER, null))
         assertNull(authPrefs.getString(SP_SK_PENDING_DIGEST, null))
         assertEquals(0L, authPrefs.getLong(SP_SK_PENDING_STARTED_AT, 0L))
+        assertNull(authPrefs.getString(SP_SK_PENDING_VK_PW_COPY, null))
         // Pending-wrapped key (owned by the wrapper) must also be wiped.
         assertNull(authPrefs.getString(SP_SK_PENDING_WRAPPED, null))
     }
@@ -885,6 +886,7 @@ class KdfMigratorTest {
             putString(SP_SK_PENDING_DIGEST, "pending-sk-digest")
             putLong(SP_SK_PENDING_STARTED_AT, startedAtMs)
             putBoolean(SP_SK_PENDING_ENABLED, transition != 1)
+            putString(SP_SK_PENDING_VK_PW_COPY, "pending-sk-password-copy")
             putString(SP_SK_PENDING_WRAPPED, "pending-wrapped-blob")
         }.commit()
     }
@@ -915,6 +917,7 @@ class KdfMigratorTest {
         private const val SP_SK_PENDING_STARTED_AT      = "sk_pending_started_at"
         private const val SP_SK_PENDING_TRANSITION_TYPE = "sk_pending_transition_type"
         private const val SP_SK_PENDING_ENABLED         = "sk_pending_enabled"
+        private const val SP_SK_PENDING_VK_PW_COPY      = "sk_pending_vk_pw_copy"
         private const val SP_SK_PENDING_WRAPPED         = "sk_pending_wrapped"
         // Active SK state keys (subset of wrapper-owned constants).
         private const val SP_SECRET_KEY_ENABLED         = "secret_key_enabled"

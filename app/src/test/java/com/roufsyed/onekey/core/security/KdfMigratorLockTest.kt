@@ -106,6 +106,7 @@ class KdfMigratorLockTest {
                 SP_SK_PENDING_STARTED_AT,
                 SP_SK_PENDING_TRANSITION_TYPE,
                 SP_SK_PENDING_ENABLED,
+                SP_SK_PENDING_VK_PW_COPY,
                 SP_SK_PENDING_WRAPPED,
                 SP_SK_PENDING_ALIAS_VERSION,
             ),
@@ -419,6 +420,7 @@ class KdfMigratorLockTest {
                 .putLong(SP_SK_PENDING_STARTED_AT, System.currentTimeMillis())
                 .putInt(SP_SK_PENDING_TRANSITION_TYPE, 0)
                 .putBoolean(SP_SK_PENDING_ENABLED, true)
+                .putString(SP_SK_PENDING_VK_PW_COPY, "staged-sk-password-copy")
                 .putString(SP_SK_PENDING_WRAPPED, "staged-wrapped-key")
                 .putInt(SP_SK_PENDING_ALIAS_VERSION, 1)
                 .commit(),

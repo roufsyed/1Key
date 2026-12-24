@@ -40,6 +40,7 @@ import com.roufsyed.onekey.core.security.SP_SK_PENDING_ENABLED
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_STARTED_AT
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_TRANSITION_TYPE
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_VERIFIER
+import com.roufsyed.onekey.core.security.SP_SK_PENDING_VK_PW_COPY
 import com.roufsyed.onekey.core.security.SP_SK_PENDING_WRAPPED
 import com.roufsyed.onekey.core.security.SP_VK_PW_COPY
 import com.roufsyed.onekey.core.security.SP_VK_PW_SINCE
@@ -1203,6 +1204,7 @@ class AuthRepositoryImplLockTest {
                 .putLong(SP_SK_PENDING_STARTED_AT, System.currentTimeMillis())
                 .putInt(SP_SK_PENDING_TRANSITION_TYPE, 0)
                 .putBoolean(SP_SK_PENDING_ENABLED, true)
+                .putString(SP_SK_PENDING_VK_PW_COPY, "staged-sk-password-copy")
                 .putString(SP_SK_PENDING_WRAPPED, "staged-wrapped-key")
                 .putInt(SP_SK_PENDING_ALIAS_VERSION, 1)
                 .commit(),

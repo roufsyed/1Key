@@ -17,6 +17,7 @@ import com.roufsyed.onekey.core.security.KdfMigrator
 import com.roufsyed.onekey.core.security.KdfPreset
 import com.roufsyed.onekey.core.security.LockReasonStore
 import com.roufsyed.onekey.core.security.SP_KDF_VERSION
+import com.roufsyed.onekey.core.security.SP_KEYSTORE_UPGRADED
 import com.roufsyed.onekey.core.security.SP_PASSWORD_VERIFIER
 import com.roufsyed.onekey.core.security.SP_SECRET_KEY_ENABLED
 import com.roufsyed.onekey.core.security.SP_SECRET_KEY_WRAPPED
@@ -25,6 +26,8 @@ import com.roufsyed.onekey.core.security.SP_SK_ACTIVE_ALIAS_VERSION
 import com.roufsyed.onekey.core.security.SP_SK_GENERATED_AT
 import com.roufsyed.onekey.core.security.SP_SK_LAST_KIT_DOWNLOAD_AT
 import com.roufsyed.onekey.core.security.SP_SK_OPTED_OUT
+import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_CT_V2
+import com.roufsyed.onekey.core.security.SP_WRAPPED_KEY_IV_V2
 import com.roufsyed.onekey.core.security.SecretKeyHolder
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultVersionTracker
@@ -78,6 +81,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * What [SecretKeySettingsViewModel] does when a save of Secret Key metadata fails or is
@@ -430,6 +434,8 @@ class SecretKeySettingsViewModelFailedSaveTest {
         val sealed = crypto.encryptString("VALID", key)
         val verifier = listOf(salt, sealed.ciphertext, sealed.iv)
             .joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
+        // The quick copy of the vault key, from which a Secret Key change seals the password copy.
+        val quickCopy = crypto.wrapKey(SecretKeySpec(ByteArray(32) { 9 }, "AES"), crypto.createUpgradedKeystoreKey())
         assertTrue(
             prefs.edit()
                 .putString(SP_PASSWORD_VERIFIER, verifier)
@@ -439,6 +445,9 @@ class SecretKeySettingsViewModelFailedSaveTest {
                 .putInt(SP_SK_ACTIVE_ALIAS_VERSION, 1)
                 .putLong(SP_SK_GENERATED_AT, generatedAt)
                 .putLong(SP_SK_LAST_KIT_DOWNLOAD_AT, kitSavedAt)
+                .putString(SP_WRAPPED_KEY_CT_V2, Base64.encodeToString(quickCopy.ciphertext, Base64.NO_WRAP))
+                .putString(SP_WRAPPED_KEY_IV_V2, Base64.encodeToString(quickCopy.iv, Base64.NO_WRAP))
+                .putBoolean(SP_KEYSTORE_UPGRADED, true)
                 .commit(),
         )
     }

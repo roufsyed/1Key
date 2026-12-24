@@ -83,6 +83,8 @@ class KdfMigratorFailedSaveTest {
         SP_SECRET_KEY_ENABLED,
         SP_SECRET_KEY_WRAPPED,
         SP_SK_ACTIVE_ALIAS_VERSION,
+        SP_VK_PW_COPY,
+        SP_VK_PW_SINCE,
     )
     private val skPendingKeys = setOf(
         SP_SK_PENDING_VERIFIER,
@@ -90,6 +92,7 @@ class KdfMigratorFailedSaveTest {
         SP_SK_PENDING_STARTED_AT,
         SP_SK_PENDING_TRANSITION_TYPE,
         SP_SK_PENDING_ENABLED,
+        SP_SK_PENDING_VK_PW_COPY,
         SP_SK_PENDING_WRAPPED,
         SP_SK_PENDING_ALIAS_VERSION,
     )
@@ -656,6 +659,8 @@ class KdfMigratorFailedSaveTest {
             salt = salt,
             params = KdfPreset.STANDARD.toKdfParams(),
         )
+        // The quick copy of the vault key, from which a Secret Key change seals the password copy.
+        val quickCopy = crypto.wrapKey(SecretKeySpec(ByteArray(32) { 9 }, "AES"), crypto.createUpgradedKeystoreKey())
         assertTrue(
             prefs.edit()
                 .putString(SP_PASSWORD_VERIFIER, verifier(salt, key))
@@ -663,6 +668,9 @@ class KdfMigratorFailedSaveTest {
                 .putBoolean(SP_SECRET_KEY_ENABLED, true)
                 .putString(SP_SECRET_KEY_WRAPPED, wrapped)
                 .putInt(SP_SK_ACTIVE_ALIAS_VERSION, 1)
+                .putString(SP_WRAPPED_KEY_CT_V2, Base64.encodeToString(quickCopy.ciphertext, Base64.NO_WRAP))
+                .putString(SP_WRAPPED_KEY_IV_V2, Base64.encodeToString(quickCopy.iv, Base64.NO_WRAP))
+                .putBoolean(SP_KEYSTORE_UPGRADED, true)
                 .commit(),
         )
     }
@@ -691,6 +699,7 @@ class KdfMigratorFailedSaveTest {
                 .putLong(SP_SK_PENDING_STARTED_AT, System.currentTimeMillis())
                 .putInt(SP_SK_PENDING_TRANSITION_TYPE, 2)
                 .putBoolean(SP_SK_PENDING_ENABLED, true)
+                .putString(SP_SK_PENDING_VK_PW_COPY, "staged-sk-password-copy")
                 .putString(SP_SK_PENDING_WRAPPED, "staged-wrapped-key")
                 .putInt(SP_SK_PENDING_ALIAS_VERSION, 2)
                 .commit(),

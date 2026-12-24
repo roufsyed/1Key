@@ -53,6 +53,7 @@ internal object AuthKeys {
         SP_SK_PENDING_STARTED_AT to AuthKeyType.LONG,
         SP_SK_PENDING_TRANSITION_TYPE to AuthKeyType.INT,
         SP_SK_PENDING_ENABLED to AuthKeyType.BOOLEAN,
+        SP_SK_PENDING_VK_PW_COPY to AuthKeyType.STRING,
         SP_SECRET_KEY_WRAPPED to AuthKeyType.STRING,
         SP_SK_PENDING_WRAPPED to AuthKeyType.STRING,
         SP_SECRET_KEY_ENABLED to AuthKeyType.BOOLEAN,
