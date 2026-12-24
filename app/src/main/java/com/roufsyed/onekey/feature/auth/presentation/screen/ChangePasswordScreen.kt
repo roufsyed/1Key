@@ -92,7 +92,7 @@ fun ChangePasswordScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text(
-                    "Only your password verification is updated on this device. Your vault key is unchanged - all existing credentials remain accessible immediately.",
+                    "Your entries are not re-encrypted. 1Key keeps the same vault key and locks it again with your new password.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

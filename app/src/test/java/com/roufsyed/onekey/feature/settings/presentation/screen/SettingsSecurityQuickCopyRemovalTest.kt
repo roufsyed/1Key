@@ -310,7 +310,7 @@ class SettingsSecurityQuickCopyRemovalTest {
         const val REMOVE_PIN = "Remove PIN"
         const val REMOVE_PIN_TITLE = "Remove PIN?"
         const val MASTER_PASSWORD = "Master password"
-        const val PIN_REMOVED = "PIN removed - master password is now required to unlock"
+        const val PIN_REMOVED = "PIN removed - your master password is now needed to unlock 1Key"
         const val QUICK_COPY_WAITS = "Quick unlock is off. 1Key will remove its quick unlock copy the next time " +
             "you unlock with your master password, once that is safe."
 

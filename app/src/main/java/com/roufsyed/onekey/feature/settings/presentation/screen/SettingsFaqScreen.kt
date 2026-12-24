@@ -47,12 +47,15 @@ fun SettingsFaqScreen(
                         "Authenticated means tampering with the encrypted bytes is detected on " +
                         "decryption rather than producing scrambled output.\n\n" +
                         "The encryption key is 256 random bits made on your phone when you " +
-                        "create the vault - it is not made from your master password. It is " +
-                        "stored only wrapped by a key in the Android Keystore, and 1Key asks " +
-                        "the Keystore to unwrap it only after your master password, PIN or " +
-                        "biometric check passes. (If your vault was created by an earlier " +
-                        "version of 1Key, it keeps the key it got back then - see the " +
-                        "question about the security update below.)\n\n" +
+                        "create the vault - it is not made from your master password. 1Key " +
+                        "keeps it locked in up to two ways. One copy opens only with your " +
+                        "master password (and your Secret Key, if it is on). While PIN or " +
+                        "biometric unlock is on, 1Key also keeps a copy that the Android " +
+                        "Keystore alone can open, so those quick unlocks work. (If your vault " +
+                        "was created by an earlier version of 1Key, it keeps the key it got " +
+                        "back then, and it has the copy that opens with your master password " +
+                        "once you have unlocked with that password after the update - see " +
+                        "the question about the security update below.)\n\n" +
                         "Your master password is checked with Argon2id - a memory-hard " +
                         "algorithm that uses 64 MiB of RAM per attempt by default. " +
                         "Memory-hard means it can't be cheaply parallelised on GPUs or rented " +
@@ -93,19 +96,31 @@ fun SettingsFaqScreen(
                         "included, cannot reach into it. Every modern Android phone has a TEE.\n\n" +
                         "StrongBox. A dedicated tamper-resistant chip, physically separate from " +
                         "the main CPU. Recent Pixel and many flagship phones have StrongBox. " +
-                        "When it is available, 1Key places the wrapping key in StrongBox " +
-                        "automatically. StrongBox is a stronger qualifier than TEE because " +
-                        "even a compromise of the main CPU does not give an attacker the key.\n\n" +
+                        "When it is available, 1Key places the key that wraps its quick unlock " +
+                        "copy (the copy of the encryption key that PIN and biometric unlock " +
+                        "use) in StrongBox automatically. StrongBox is a stronger qualifier " +
+                        "than TEE because even a compromise of the main CPU does not give an " +
+                        "attacker the key.\n\n" +
                         "You can see which tier this device uses in Security settings, under " +
                         "Hardware key isolation. Either way, your master password itself is " +
                         "never stored - only a small verifier blob that the Keystore wraps, " +
                         "and even that lives inside EncryptedSharedPreferences. Offline " +
                         "brute-forcing of your password is not possible without live access " +
                         "to this phone's Keystore.\n\n" +
-                        "On Android 9 and above, the wrapping key additionally requires the " +
-                        "device screen to be unlocked before it can be used. So even with " +
-                        "the phone in hand, an attacker cannot unwrap the vault key on a " +
-                        "locked device.",
+                        "On Android 9 and above, the key that wraps the quick unlock copy " +
+                        "additionally requires the device screen to be unlocked before it can " +
+                        "be used, so even with the phone in hand, an attacker cannot use the " +
+                        "quick unlock copy to unwrap the vault key on a locked device - unless " +
+                        "the phone has no PIN, pattern or password, or had none when that key " +
+                        "was made, or the quick unlock copy is on 1Key's older kind of key, " +
+                        "which has no such rule.\n\n" +
+                        "Limits to keep in mind:\n" +
+                        "• Someone who breaks into your phone's system can try to guess your " +
+                        "master password, even while the phone is locked. If your phone came " +
+                        "with Android 10 or later and has a PIN, pattern or password, 1Key's " +
+                        "files stay locked after a restart until you unlock the phone.\n" +
+                        "• Changing your master password does not change the key that " +
+                        "encrypts your vault.",
                 )
                 FaqItem(
                     question = "What happens if I forget my master password?",
@@ -136,8 +151,10 @@ fun SettingsFaqScreen(
                         "• Existing credentials are re-encrypted in the background under the " +
                         "new HKDF subkey scheme with per-field authentication. Your " +
                         "\"updated_at\" timestamps are preserved.\n\n" +
-                        "You don't need to do anything - none of this changes your master " +
-                        "password, your vault, or your saved credentials.",
+                        "If 1Key asks you to unlock with your master password once to finish " +
+                        "a security update, do so. Apart from that, you don't need to do " +
+                        "anything - none of this changes your master password, your vault, " +
+                        "or your saved credentials.",
                 )
                 FaqItem(
                     question = "Encryption strength - what do these settings mean?",
@@ -173,10 +190,9 @@ fun SettingsFaqScreen(
                         "(advanced)\" in the picker. Parallelism is locked to 1: higher " +
                         "parallelism reduces attacker cost more than defender cost on " +
                         "commodity hardware and is not recommended.\n\n" +
-                        "Changing the preset re-derives the verifier under the new Argon2id " +
-                        "parameters. Your vault encryption key is wrapped by the Android " +
-                        "Keystore (not by your password), so the migration does NOT re-encrypt " +
-                        "your credentials - their AES-256-GCM ciphertext is unchanged. " +
+                        "Changing the preset makes a new password check and locks your vault " +
+                        "key again under the new settings. Your entries are not " +
+                        "re-encrypted - their AES-256-GCM ciphertext is unchanged. " +
                         "Migration is transactional: if anything fails part-way, the previous " +
                         "preset stays active and your vault remains unlocked.",
                 )

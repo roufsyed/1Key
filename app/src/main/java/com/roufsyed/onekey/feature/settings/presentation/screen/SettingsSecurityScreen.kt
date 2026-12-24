@@ -97,7 +97,16 @@ fun SettingsSecurityScreen(
                     removePinPasswordVisible = false
                     removePinPasswordError = false
                     removePinAttemptsRemaining = 3
-                    snackbarHostState.showSnackbar("PIN removed - master password is now required to unlock")
+                    // By the setting, which is what keeps the quick copy: biometric unlock stays on
+                    // also while the phone cannot use a biometric now. It is read from its State as
+                    // the event comes, so a switch-off on this screen counts. Only with it off may
+                    // the message that the quick copy waits (QuickCopyRemovalPending) follow this one.
+                    val message = if (isBiometricEnabled) {
+                        "PIN removed - unlock with biometric or your master password"
+                    } else {
+                        "PIN removed - your master password is now needed to unlock 1Key"
+                    }
+                    snackbarHostState.showSnackbar(message)
                 }
                 SettingsEvent.QuickCopyRemovalPending -> {
                     snackbarHostState.showSnackbar(
@@ -226,7 +235,7 @@ fun SettingsSecurityScreen(
                         ) {
                             ListItem(
                                 headlineContent = { Text("Remove PIN") },
-                                supportingContent = { Text("Stop using a PIN - only your master password will unlock 1Key") },
+                                supportingContent = { Text("Stop using a PIN for unlock") },
                                 leadingContent = { Icon(Icons.Default.LockReset, null) },
                                 trailingContent = { Icon(Icons.Default.ChevronRight, null) },
                                 modifier = Modifier.clickable {
@@ -237,6 +246,18 @@ fun SettingsSecurityScreen(
                             )
                         }
                     }
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    Text(
+                        text = "PIN and biometric unlock use a copy of your vault key that this phone can " +
+                            "open without your master password. If you turn both off, 1Key removes that " +
+                            "copy when you remove the PIN or at a later unlock with your master password. " +
+                            "For a new or just-updated vault, this happens only after your phone has " +
+                            "restarted once. Removing fingerprints from Android does not remove this " +
+                            "copy - turn off Biometric Unlock in 1Key.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ListItem(
                         headlineContent = { Text("Change Master Password") },

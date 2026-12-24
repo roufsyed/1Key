@@ -14,7 +14,9 @@ import org.junit.Test
  * These tests do not exercise UI; they assert the shape of the data the
  * search overlay consumes. The Secret Key entry is the focus here because
  * the entry was added as part of the Secret Key feature wiring and
- * regressions would mean users cannot find the SK row via search.
+ * regressions would mean users cannot find the SK row via search. The
+ * Remove PIN entry's subtitle is pinned too: it repeats the text of the
+ * Remove PIN row on the Security screen.
  */
 class SettingsSearchIndexTest {
 
@@ -79,5 +81,13 @@ class SettingsSearchIndexTest {
             "Encryption strength entry must precede Secret Key entry in the index.",
             encryptionIdx in 0 until secretKeyIdx,
         )
+    }
+
+    @Test
+    fun remove_pin_entry_subtitle_says_only_that_the_pin_stops_unlocking() {
+        // Biometric unlock, while it is on, still unlocks once the PIN is gone, so the
+        // subtitle does not say that only the master password will unlock 1Key.
+        val entry = index.first { it.title == "Remove PIN" }
+        assertEquals("Stop using a PIN for unlock", entry.subtitle)
     }
 }

@@ -155,7 +155,7 @@ internal fun buildSettingsIndex(): List<SettingsEntry> = listOf(
     ),
     SettingsEntry(
         title = "Remove PIN",
-        subtitle = "Stop using a PIN - only master password will unlock 1Key",
+        subtitle = "Stop using a PIN for unlock",
         sectionLabel = "Security",
         keywords = listOf("delete pin", "disable pin", "unset pin"),
         action = SettingsAction.Navigate(SettingsDestination.Security),
