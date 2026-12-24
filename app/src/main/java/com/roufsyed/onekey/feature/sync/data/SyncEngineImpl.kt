@@ -79,7 +79,7 @@ import javax.inject.Singleton
  * example when two master-password unlocks run at about the same time, one in the
  * main app and one shown over another app (autofill, passkeys); when a
  * re-authentication runs a master-password unlock while the vault is open (in
- * Settings: removing the PIN, Forgot PIN and deleting
+ * Settings: Forgot PIN and deleting
  * the vault contents; and the checks before an export); or when a master-password
  * unlock follows a lock before the earlier sync has stopped. [mutex] lets one sync
  * run at a time: the second attempt sees `tryLock() == false` and drops its sync

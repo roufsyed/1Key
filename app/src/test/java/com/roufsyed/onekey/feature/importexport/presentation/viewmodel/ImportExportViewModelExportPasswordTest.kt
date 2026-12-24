@@ -574,6 +574,7 @@ class ImportExportViewModelExportPasswordTest {
         override suspend fun setupPin(pin: CharArray): AppResult<Unit> = error("unused")
         override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = error("unused")
         override suspend fun disableBiometricUnlock(): AppResult<Unit> = error("unused")
+        override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> = error("unused")
         override suspend fun changePassword(
             oldPassword: CharArray,
             newPassword: CharArray,

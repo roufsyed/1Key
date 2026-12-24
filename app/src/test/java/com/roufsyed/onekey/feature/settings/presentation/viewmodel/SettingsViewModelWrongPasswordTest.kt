@@ -67,7 +67,8 @@ import javax.crypto.spec.SecretKeySpec
  * events, and the third locks the vault with the same reason. Any other failure of the check is
  * sent as an error with its own text, or the flow's own text when it has none, counts nothing and
  * never locks; the vault stays open, also after a check that found a stored copy of the vault
- * key that does not match the open one. A right password resets the count as before.
+ * key that does not match the open one. A right password resets the count as before. The PIN
+ * removal checks the password and removes the PIN in one call to the repository.
  *
  * The view model's work runs on one thread that stands in for the main thread, and the repository
  * is a double that answers each check at once. The strength change then runs the real migrator on
@@ -187,6 +188,7 @@ class SettingsViewModelWrongPasswordTest {
         fun attempt(answer: AppResult<Unit>) {
             vault.answer = answer
             val expected = events.size + 1
+            val checksBefore = vault.checks.size
             val typed = PASSWORD.toCharArray()
             when (check) {
                 Check.BIOMETRIC -> vm.enableBiometricWithVerification(typed)
@@ -195,13 +197,24 @@ class SettingsViewModelWrongPasswordTest {
                 Check.STRENGTH -> vm.applyCustom(CUSTOM_PARAMS, typed)
             }
             waitFor("${check.label}: event $expected") { events.size >= expected }
+            if (check == Check.REMOVE_PIN) {
+                assertEquals(
+                    "${check.label}: one call, which checks the password and removes the PIN",
+                    listOf("removePinWithPassword"),
+                    vault.checks.drop(checksBefore),
+                )
+            }
         }
     }
 
-    /** Answers each check of the master password with [answer], and records each lock. */
+    /**
+     * Answers each check of the master password with [answer], records the name of the function
+     * of each check in [checks], and records each lock.
+     */
     private class CheckedVault : AuthRepository by unused() {
         val open = MutableStateFlow(true)
         val locks = AtomicInteger()
+        val checks: MutableList<String> = CopyOnWriteArrayList()
         @Volatile var answer: AppResult<Unit> = AppResult.Success(Unit)
 
         override fun isUnlocked(): Flow<Boolean> = open
@@ -211,15 +224,24 @@ class SettingsViewModelWrongPasswordTest {
         override fun observeActiveKdfCustomParams(): Flow<Pair<Int, Int>?> = flowOf(null)
         override fun observeIsSecretKeyEnabled(): Flow<Boolean> = flowOf(false)
         override fun observeSecretKeyOptedOut(): Flow<Boolean> = flowOf(false)
-        override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> = answer
-        override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = answer
-        override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> = answer
-        override suspend fun resetPin(): AppResult<Unit> = AppResult.Success(Unit)
+        override suspend fun unlockWithPassword(password: CharArray): AppResult<Unit> = recorded("unlockWithPassword")
+        override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> =
+            recorded("enableBiometricUnlock")
+        override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> =
+            recorded("removePinWithPassword")
+        override suspend fun verifyMasterPassword(password: CharArray): AppResult<Unit> =
+            recorded("verifyMasterPassword")
         override suspend fun resetVault(): AppResult<Unit> = AppResult.Success(Unit)
         override suspend fun lock(): AppResult<Unit> {
             locks.incrementAndGet()
             open.value = false
             return AppResult.Success(Unit)
+        }
+
+        /** Records a check by [function], the name of its function, and answers it. */
+        private fun recorded(function: String): AppResult<Unit> {
+            checks += function
+            return answer
         }
     }
 

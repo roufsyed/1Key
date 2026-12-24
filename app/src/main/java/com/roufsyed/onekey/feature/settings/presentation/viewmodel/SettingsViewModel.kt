@@ -410,15 +410,10 @@ class SettingsViewModel @Inject constructor(
     fun removePinWithVerification(password: CharArray) {
         viewModelScope.launch {
             try {
-                when (val checked = authRepository.unlockWithPassword(password)) {
+                when (val checked = authRepository.removePinWithPassword(password)) {
                     is AppResult.Success -> {
                         authAttemptsStore.resetBiometricEnable()
-                        when (val result = authRepository.resetPin()) {
-                            is AppResult.Success -> _event.emit(SettingsEvent.PinRemoved)
-                            is AppResult.Error -> _event.emit(
-                                SettingsEvent.Error(result.message ?: "Failed to remove PIN")
-                            )
-                        }
+                        _event.emit(SettingsEvent.PinRemoved)
                     }
                     is AppResult.Error -> {
                         // Only a wrong password counts, as in enableBiometricWithVerification.

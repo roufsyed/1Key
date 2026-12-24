@@ -157,6 +157,7 @@ class ResetVaultUseCaseTest {
         override suspend fun setupPin(pin: CharArray): AppResult<Unit> = error("unused")
         override suspend fun enableBiometricUnlock(password: CharArray): AppResult<Unit> = error("unused")
         override suspend fun disableBiometricUnlock(): AppResult<Unit> = error("unused")
+        override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> = error("unused")
         override suspend fun changePassword(oldPassword: CharArray, newPassword: CharArray): AppResult<Unit> = error("unused")
         override fun isUnlocked(): Flow<Boolean> = error("unused")
         override fun isPinSetup(): Flow<Boolean> = error("unused")

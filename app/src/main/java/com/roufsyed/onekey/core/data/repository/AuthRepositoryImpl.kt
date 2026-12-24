@@ -128,6 +128,12 @@ private const val PIN_NOT_SET_MESSAGE = "Could not set the PIN. Nothing was chan
 private const val BIOMETRIC_NOT_ON_MESSAGE = "Could not turn on biometric unlock. Try again."
 
 /**
+ * What [AuthRepositoryImpl.removePinWithPassword] reports when the vault is locked (when it was
+ * locked while the key was derived, only if a stored copy opened). It has saved nothing then.
+ */
+private const val PIN_NOT_REMOVED_MESSAGE = "Could not remove the PIN. Nothing was changed."
+
+/**
  * Sign-up, unlock, the password and PIN checks and changes, and reset, on the auth store
  * and the Keystore keys that it refers to.
  *
@@ -1061,6 +1067,38 @@ class AuthRepositoryImpl @Inject constructor(
         if (guard.latched || vault.copiesDiffer) return null
         val changes = AuthChanges()
         val repairs = mutableListOf<UnlockRepair>()
+        planPasswordCopy(password, secretKey, kdfVersion, verifier, passwordCheckKey, vault, changes, repairs)
+        val retiredAlias = if (vault.passwordCopyMatched) {
+            planQuickCopy(vault, changes, repairs, biometricTurningOn)
+        } else {
+            null
+        }
+        if (repairs.isEmpty()) return null
+        return PlannedRepairs(changes, repairs, retiredAlias)
+    }
+
+    /**
+     * Puts in [changes] the password copy that [vault] showed to be due, when one can be made,
+     * and adds what it did to [repairs]. For [planUnlockRepairs], and for the PIN removal
+     * ([removePinWithPassword]), which repairs the password copy alone:
+     *  - A PBKDF2 password check moves to Argon2id, with a new password copy and the boot
+     *    stamp of this save ([upgradedPasswordCheck]).
+     *  - Beside any other check, a password copy that is missing or clearly broken is sealed
+     *    again with [passwordCheckKey], with the boot stamp of this save
+     *    ([resealedPasswordCopy]).
+     *
+     * A step that fails puts nothing in [changes], and is logged by its class name.
+     */
+    private fun planPasswordCopy(
+        password: CharArray,
+        secretKey: ByteArray?,
+        kdfVersion: Int,
+        verifier: PasswordVerifier,
+        passwordCheckKey: javax.crypto.SecretKey,
+        vault: ChosenVaultKey,
+        changes: AuthChanges,
+        repairs: MutableList<UnlockRepair>,
+    ) {
         if (kdfVersion == KDF_PBKDF2) {
             val material = upgradedPasswordCheck(password, secretKey, vault.vaultKey)
             if (material != null) {
@@ -1078,13 +1116,6 @@ class AuthRepositoryImpl @Inject constructor(
                 repairs += UnlockRepair.PASSWORD_COPY_SEALED
             }
         }
-        val retiredAlias = if (vault.passwordCopyMatched) {
-            planQuickCopy(vault, changes, repairs, biometricTurningOn)
-        } else {
-            null
-        }
-        if (repairs.isEmpty()) return null
-        return PlannedRepairs(changes, repairs, retiredAlias)
     }
 
     /**
@@ -2042,6 +2073,83 @@ class AuthRepositoryImpl @Inject constructor(
     }
 
     // ── Vault management ──────────────────────────────────────────────────────
+
+    /**
+     * Removes the PIN of the open vault, once [password] passes the password check. Under the
+     * auth lock, in this order: a removal while the guard is latched is refused, and so is one
+     * while the vault is locked, before any key is derived; the password check, with the one
+     * read of the Secret Key that this makes when the vault has one; the opening of the two
+     * stored copies of the vault key, neither of which creates a key, and the comparison of
+     * each copy that opened with the key held ([chooseVaultKey]); and one guarded save that
+     * removes the PIN check (pin_hash, pin_salt and pin_kdf_version) and stores the password
+     * copy that a master-password unlock would repair ([planPasswordCopy]): a password copy that
+     * is missing or clearly broken is sealed again, and a PBKDF2 password check moves to
+     * Argon2id with a new password copy. When that seal fails, the save removes the PIN alone.
+     *
+     * The quick copy stays as it is, and no Keystore key is made or deleted. [planQuickCopy] is
+     * left out: it would count the PIN that this save removes as on, and the next
+     * master-password unlock seals the quick copy again, or moves it, while PIN or biometric
+     * unlock is on. The vault is not opened again, and no sync starts.
+     *
+     * Fails with [PIN_NOT_REMOVED_MESSAGE] when the vault is locked, and when it was locked while
+     * the key was derived and a stored copy opened; when it was locked then and no stored copy
+     * opens, it fails with the text of a master-password unlock that opens no copy
+     * ([chooseVaultKey]). A copy that opened to another key than the key held fails it with
+     * [AuthFailure.StoredCopyMismatch]. A removal that fails has saved nothing, and a save that
+     * fails was undone in memory.
+     *
+     * Zeroes [password] on every path once the lock is held, and the Secret Key it read. A call
+     * cancelled before it holds the lock does nothing, and [password] stays the caller's.
+     */
+    override suspend fun removePinWithPassword(password: CharArray): AppResult<Unit> =
+        withContext(Dispatchers.Default) {
+            runCatchingResult {
+                migrationComplete.await()
+                guard.mutex.withLock {
+                    // The one read of the Secret Key in this call; null when the vault has none.
+                    var secretKey: ByteArray? = null
+                    try {
+                        guard.requireWritable()
+                        if (!keyHolder.isUnlocked.value) {
+                            Log.w(TAG, "The vault is locked: no PIN removed")
+                            error(PIN_NOT_REMOVED_MESSAGE)
+                        }
+                        val kdfVersion = authPrefs.getInt(SP_KDF_VERSION, KDF_PBKDF2)
+                        val verifier = readPasswordVerifier()
+                        secretKey = unwrapSecretKeyIfEnabled()
+                        val passwordCheckKey = checkMasterPassword(password, kdfVersion, verifier, secretKey)
+
+                        // The copies are opened as in the master-password unlock.
+                        val passwordCopy = if (kdfVersion == KDF_PBKDF2) {
+                            null
+                        } else {
+                            vaultKeyCopies.openPasswordCopy(passwordCheckKey)
+                        }
+                        val chosen = chooseVaultKey(passwordCopy, vaultKeyCopies.openQuickCopy())
+                        if (!chosen.alreadyOpen) {
+                            Log.w(TAG, "The vault was locked: no PIN removed")
+                            error(PIN_NOT_REMOVED_MESSAGE)
+                        }
+
+                        val changes = AuthChanges()
+                            .remove(SP_PIN_HASH)
+                            .remove(SP_PIN_SALT)
+                            .remove(SP_PIN_KDF_VERSION)
+                        val repairs = mutableListOf<UnlockRepair>()
+                        planPasswordCopy(
+                            password, secretKey, kdfVersion, verifier, passwordCheckKey, chosen, changes, repairs,
+                        )
+                        save(changes)
+                        if (repairs.isNotEmpty()) {
+                            Log.i(TAG, "PIN removal save done: ${repairs.joinToString { it.name }}")
+                        }
+                    } finally {
+                        password.fill(' ')
+                        secretKey?.fill(0)
+                    }
+                }
+            }
+        }
 
     override suspend fun resetPin(): AppResult<Unit> = runCatchingResult {
         migrationComplete.await()

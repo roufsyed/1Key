@@ -174,6 +174,17 @@ interface AuthRepository {
     /** Turns biometric unlock off by saving the setting as off. */
     suspend fun disableBiometricUnlock(): AppResult<Unit>
 
+    /**
+     * Removes the PIN of the open vault, once [password] passes the stored password check, in
+     * one save that also seals the password copy of the vault key when that copy is missing or
+     * clearly broken. It never opens a locked vault; it fails then.
+     *
+     * A wrong [password] fails with
+     * [com.roufsyed.onekey.core.domain.model.AuthFailure.WrongMasterPassword], as in
+     * [unlockWithPassword], and no other failure has that type.
+     */
+    suspend fun removePinWithPassword(password: CharArray): AppResult<Unit>
+
     suspend fun changePassword(oldPassword: CharArray, newPassword: CharArray): AppResult<Unit>
     suspend fun lock(): AppResult<Unit>
     fun isUnlocked(): Flow<Boolean>

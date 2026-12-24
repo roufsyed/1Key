@@ -239,6 +239,12 @@ class AuthRepositoryImplLockTest {
         BIOMETRIC_SWITCH_OFF("biometric switch-off", "disableBiometricUnlock", goesOnToTheDataStore = true),
         PASSWORD_CHANGE("password change", "changePassword", derivesAKey = true, goesOnToTheDataStore = true),
         PIN_REMOVAL("PIN removal", "resetPin"),
+        PIN_REMOVAL_WITH_THE_PASSWORD(
+            "PIN removal with the master password",
+            "removePinWithPassword",
+            derivesAKey = true,
+            textWhileLocked = "Could not remove the PIN. Nothing was changed.",
+        ),
         RESET("reset", "resetVault", goesOnToTheDataStore = true),
         CLEAR_OF_EVERYTHING("clear of everything", "clearAll", goesOnToTheDataStore = true),
         READ_OF_THE_STRENGTH("read of the encryption strength", "activeKdfParams"),
@@ -400,6 +406,7 @@ class AuthRepositoryImplLockTest {
             "$passwordOnly: enableBiometricUnlock: a save to the DataStore",
             "$passwordOnly: disableBiometricUnlock: a save to the DataStore",
             "$passwordOnly: changePassword: a save to the DataStore",
+            "$passwordOnly: removePinWithPassword: a save of $SP_PIN_HASH",
             "$passwordOnly: resetVault: a clear of the auth store",
             "$passwordOnly: resetVault: Secret Key alias: deleteAllSkAliases",
             "${Vault.WITH_A_SECRET_KEY.label}: setupMasterPasswordWithSecretKey: Secret Key alias: wrap(1)",
@@ -942,6 +949,7 @@ class AuthRepositoryImplLockTest {
             EntryPoint.BIOMETRIC_SWITCH_OFF -> repo.disableBiometricUnlock()
             EntryPoint.PASSWORD_CHANGE -> repo.changePassword(password.toCharArray(), newPassword.toCharArray())
             EntryPoint.PIN_REMOVAL -> repo.resetPin()
+            EntryPoint.PIN_REMOVAL_WITH_THE_PASSWORD -> repo.removePinWithPassword(password.toCharArray())
             EntryPoint.RESET -> repo.resetVault()
             EntryPoint.CLEAR_OF_EVERYTHING -> repo.clearAll()
             EntryPoint.READ_OF_THE_STRENGTH -> repo.activeKdfParams()
@@ -1076,6 +1084,7 @@ class AuthRepositoryImplLockTest {
         succeeds("enableBiometricUnlock") { repo.enableBiometricUnlock(password.toCharArray()) }
         succeeds("disableBiometricUnlock") { repo.disableBiometricUnlock() }
         succeeds("changePassword") { repo.changePassword(password.toCharArray(), newPassword.toCharArray()) }
+        succeeds("removePinWithPassword") { repo.removePinWithPassword(newPassword.toCharArray()) }
         succeeds("resetPin") { repo.resetPin() }
         succeeds("resetVault") { repo.resetVault() }
 
