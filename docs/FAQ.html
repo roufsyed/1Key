@@ -65,9 +65,14 @@
       <summary>How are my passwords encrypted?</summary>
       <div class="qa-body">
         <p>Every credential field is encrypted on disk with <b>AES-256-GCM</b> - the same authenticated cipher used by Signal, WhatsApp, and modern TLS. Authenticated means tampering with the encrypted bytes is detected on decryption rather than producing scrambled output.</p>
-        <p>The encryption key is 256 random bits made on your phone when you create the vault - it is not made from your master password. It is stored only wrapped by a key in the Android Keystore, and 1Key asks the Keystore to unwrap it only after your master password, PIN or biometric check passes. (If your vault was created by an earlier version of 1Key, it keeps the key it got back then - see the question about the security update below.)</p>
+        <p>The encryption key is 256 random bits made on your phone when you create the vault - it is not made from your master password. 1Key keeps it locked in up to two ways. One copy opens only with your master password (and your Secret Key, if it is on). While PIN or biometric unlock is on, 1Key also keeps a copy that the Android Keystore alone can open, so those quick unlocks work. (If your vault was created by an earlier version of 1Key, it keeps the key it got back then, and it has the copy that opens with your master password once you have unlocked with that password after the update - see the question about the security update below.)</p>
         <p>Your master password is checked with <b>Argon2id</b> - a memory-hard algorithm that uses 64 MiB of RAM per attempt by default. Memory-hard means it can't be cheaply parallelised on GPUs or rented cloud farms the way older algorithms (like PBKDF2) can. Backups are encrypted with an Argon2id key made from your master password (plus your Secret Key, if it's on), so even with a backup file in hand, brute-forcing a decent password is unrealistic on consumer hardware.</p>
         <p>Each individual field - title, username, password, URL, notes, custom fields, TOTP secret - is also bound to its row and column when encrypted, so an attacker who somehow tampered with the database file couldn't swap one field's encrypted blob into another column or another account.</p>
+        <p>Limits to keep in mind:</p>
+        <ul>
+          <li>Someone who breaks into your phone's system can try to guess your master password, even while the phone is locked. If your phone came with Android 10 or later and has a PIN, pattern or password, 1Key's files stay locked after a restart until you unlock the phone.</li>
+          <li>Changing your master password does not change the key that encrypts your vault.</li>
+        </ul>
       </div>
     </details>
 
@@ -96,7 +101,7 @@
           <li>Auth metadata (verifier, PIN hash, wrapped vault key) is moved from regular storage into <code>EncryptedSharedPreferences</code>.</li>
           <li>Existing credentials are re-encrypted in the background under the new HKDF subkey scheme with per-field authentication. Your <code>updated_at</code> timestamps are preserved.</li>
         </ul>
-        <p>You don't need to do anything - none of this changes your master password, your vault, or your saved credentials.</p>
+        <p>If 1Key asks you to unlock with your master password once to finish a security update, do so. Apart from that, you don't need to do anything - none of this changes your master password, your vault, or your saved credentials.</p>
       </div>
     </details>
 
