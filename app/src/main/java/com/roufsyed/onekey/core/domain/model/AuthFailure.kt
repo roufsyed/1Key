@@ -51,13 +51,13 @@ sealed class AuthFailure(message: String) : IllegalStateException(message) {
     )
 
     /**
-     * An unlock that ran while the vault was open, or a password, encryption strength or Secret
-     * Key change, found that the stored vault key opened to another key than the one the open
-     * vault holds; or a password, encryption strength or Secret Key change found that the two
-     * stored copies of the vault key opened to different keys. An open vault stays open with the
-     * key it holds, and the unlock or change saved, deleted and replaced nothing, apart from the
-     * recovery that a strength or Secret Key change runs first (KdfMigrator.migrateTo,
-     * KdfMigrator.runSecretKeyTransition).
+     * An unlock that ran while the vault was open, a password, encryption strength or Secret Key
+     * change, or a PIN set, found that the stored vault key opened to another key than the one
+     * the open vault holds; or a password, encryption strength or Secret Key change found that
+     * the two stored copies of the vault key opened to different keys. An open vault stays open
+     * with the key it holds, and the unlock, change or PIN set saved, deleted and replaced
+     * nothing, apart from the recovery that a strength or Secret Key change runs first
+     * (KdfMigrator.migrateTo, KdfMigrator.runSecretKeyTransition).
      */
     class StoredCopyMismatch : AuthFailure(
         "1Key found a problem with a stored copy of your vault key. " +

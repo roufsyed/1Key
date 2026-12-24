@@ -541,8 +541,9 @@ class AuthRepositoryImplFailedSaveTest {
             assertTrue(guard.mayDeleteKeys())
             assertTrue("This process still finds the vault", repo.isSetupComplete().first())
 
-            // The next save that reaches the disk writes the copy too.
-            assertSuccess(repo.setupPin(pin.toCharArray()))
+            // The next save that reaches the disk writes the copy too: here a PIN removal, which,
+            // unlike a PIN set, needs no open vault.
+            assertSuccess(repo.resetPin())
             assertEquals(copied, prefs.onDisk().filterKeys { it in copied })
         }
 

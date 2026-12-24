@@ -28,11 +28,15 @@ import com.roufsyed.onekey.core.security.KdfParams
 import com.roufsyed.onekey.core.security.PasswordCopyProof
 import com.roufsyed.onekey.core.security.PasswordCopyProofException
 import com.roufsyed.onekey.core.security.PasswordCopySpec
+import com.roufsyed.onekey.core.security.QuickPair
 import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_M
 import com.roufsyed.onekey.core.security.SP_KDF_CUSTOM_T
 import com.roufsyed.onekey.core.security.SP_KDF_VERSION
 import com.roufsyed.onekey.core.security.SP_KEYSTORE_UPGRADED
 import com.roufsyed.onekey.core.security.SP_PASSWORD_VERIFIER
+import com.roufsyed.onekey.core.security.SP_PIN_HASH
+import com.roufsyed.onekey.core.security.SP_PIN_KDF_VERSION
+import com.roufsyed.onekey.core.security.SP_PIN_SALT
 import com.roufsyed.onekey.core.security.SP_SECRET_KEY_ENABLED
 import com.roufsyed.onekey.core.security.SP_SECRET_KEY_WRAPPED
 import com.roufsyed.onekey.core.security.SP_SETUP_COMPLETE
@@ -96,6 +100,13 @@ import javax.crypto.spec.SecretKeySpec
  * password copy. The vault version moves only after that save. After a change, the new password
  * opens the vault through the password copy alone.
  *
+ * The PIN set takes the vault key from the key held, so a locked vault gets no PIN. A pair of the
+ * quick copy that opens must hold the key held, and a pair in use that opens stays as it is. When
+ * no quick copy is stored, one of the key held is sealed in the PIN's save, and the PIN then opens
+ * the vault. A pair in use that is missing or clearly broken is never sealed again, also when the
+ * other pair opens: without a password copy the PIN set fails, and with one only the PIN is saved.
+ * A quick copy that fails for a reason that may pass is not repaired either, and the PIN is saved.
+ *
  * Runs the real repository and the real [VaultKeyCopies] on [SimulatedDiskPrefs], which keeps
  * memory and disk apart and counts the saves, with [FlowsCrypto], a [TestCrypto] whose K depends
  * on the Argon2id parameters, for the Keystore keys and Argon2id, [InMemorySkWrapper] for the
@@ -123,6 +134,12 @@ class AuthRepositoryPasswordCopyFlowsTest {
     /** The Secret Key that the Keystore of the device keeps wrapped, across restarts; null when none. */
     private var keystoreSecretKey: ByteArray? = null
 
+    /** The API level that [VaultKeyCopies] goes by from the next start of 1Key: Robolectric's unless a test sets it. */
+    private var sdkInt = Build.VERSION.SDK_INT
+
+    /** Whether the device has a secure lock screen, as [VaultKeyCopies] asks when it seals a quick copy. */
+    private var secureLockScreen = true
+
     // One process on that device; startProcess() replaces them all.
     private lateinit var guard: AuthStoreGuard
     private lateinit var skWrapper: InMemorySkWrapper
@@ -136,6 +153,10 @@ class AuthRepositoryPasswordCopyFlowsTest {
     private val newPassword = "staple battery horse"
     private val wrongPassword = "correct horse battery staple"
     private val secretKey = ByteArray(SecretKeyHolder.SECRET_KEY_RAW_LENGTH) { (it * 7 + 3).toByte() }
+    private val pin = "246810"
+
+    /** The text of a PIN set that cannot go ahead. */
+    private val pinNotSet = "Could not set the PIN. Nothing was changed."
 
     /** Which pairs of the quick copy a stored vault has. */
     private enum class Quick(val label: String) {
@@ -635,6 +656,422 @@ class AuthRepositoryPasswordCopyFlowsTest {
         }
     }
 
+    // -- The PIN set ------------------------------------------------------------------------
+
+    @Test fun setupPin_passwordOnly_writesQuickInSameCommit() = runBlocking {
+        // Edge case 21: an open vault with the password copy alone. The PIN set seals a quick copy
+        // of the key held, under the alias that the phone allows, in the PIN's save: the upgraded
+        // key on API 28+, and the legacy key only below API 28, or when the phone has no secure
+        // lock screen and the upgraded key fails.
+        class Case(
+            val what: String,
+            val pair: QuickPair,
+            val sdkInt: Int = Build.VERSION.SDK_INT,
+            val secureLockScreen: Boolean = true,
+            val upgradedKeyFails: Boolean = false,
+        )
+        val cases = listOf(
+            Case("API ${Build.VERSION.SDK_INT}", QuickPair.V2),
+            Case(
+                "API ${Build.VERSION.SDK_INT}, no secure lock screen, the upgraded key fails",
+                QuickPair.V1,
+                secureLockScreen = false,
+                upgradedKeyFails = true,
+            ),
+            Case("API 27", QuickPair.V1, sdkInt = Build.VERSION_CODES.O_MR1),
+        )
+        for (case in cases) {
+            val what = case.what
+            newDevice()
+            sdkInt = case.sdkInt
+            secureLockScreen = case.secureLockScreen
+            val vaultKey = storeVault(Vault(quick = Quick.NONE))
+            assertOpened("$what: the unlock", unlock(password), vaultKey)
+            val held = keyHolder.requireKey()
+            crypto.failUpgradedKey = case.upgradedKeyFails
+            val madeUnderTheAuthLock = mutableListOf<Boolean>()
+            crypto.onKeyGenerated = { madeUnderTheAuthLock += guard.mutex.isLocked }
+            val before = seen()
+
+            assertSuccess(what, setupPin())
+
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            assertEquals(
+                "$what: the PIN check and the quick copy, both in that save",
+                PIN_KEYS + setOf(case.pair.ciphertextKey, case.pair.ivKey, SP_KEYSTORE_UPGRADED),
+                changedKeys(before.disk, prefs.onDisk()),
+            )
+            assertEquals("$what: one Keystore key made", before.keysCreated + case.pair.alias, crypto.keysCreated)
+            assertEquals("$what: and made while the auth lock was held", listOf(true), madeUnderTheAuthLock)
+            assertEquals("$what: no Keystore key deleted", before.keysDeleted, crypto.keysDeleted)
+            assertQuickCopyOpensTo(what, vaultKey, case.pair)
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+
+            assertSuccess("$what: lock", repo.lock())
+            assertOpened("$what: the PIN, through the new quick copy", repo.unlockWithPin(pin.toCharArray()), vaultKey)
+        }
+    }
+
+    @Test fun setupPin_s1BrokenQuick_neverRegenerates() = runBlocking {
+        // An open vault with the quick copy alone, whose pair in use is clearly broken, so that
+        // no stored copy of the vault key works. Nothing is sealed again under its alias, the
+        // PIN is not saved, and the PIN set fails.
+        for (breakage in Breakage.entries) {
+            val what = breakage.label
+            newDevice()
+            val vaultKey = storeVault(Vault(withPasswordCopy = false))
+            assertOpened("$what: the biometric unlock", repo.unlockWithBiometric(), vaultKey)
+            val held = keyHolder.requireKey()
+            breakTheQuickCopy(breakage)
+            val keyUnderTheAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+            val before = seen()
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+
+            val result = setupPin()
+
+            assertPinNotSet(what, result)
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: no key derived", derivations, crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get())
+            assertSame("$what: the alias keeps the key it had", keyUnderTheAlias, crypto.keyUnder(KEYSTORE_ALIAS_V2))
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+        }
+    }
+
+    @Test fun setupPin_locked_changesNothing() = runBlocking {
+        // Edge case 20: locked vaults with both copies, with the password copy alone and with the
+        // quick copy alone. The PIN set fails before it derives any key.
+        val vaults = listOf(Vault(), Vault(quick = Quick.NONE), Vault(withPasswordCopy = false))
+        for (vault in vaults) {
+            val what = vault.label
+            newDevice()
+            storeVault(vault)
+            val before = seen()
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+
+            val result = setupPin()
+
+            assertPinNotSet(what, result)
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: no key derived", derivations, crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get())
+            assertFalse("$what: the vault stays locked", keyHolder.isUnlocked())
+        }
+    }
+
+    @Test fun setupPin_quickOpensToTheKeyHeld_savesThePinAlone() = runBlocking {
+        // Open vaults whose quick copy opens to the key held: with both copies, on either
+        // Keystore key, and with the quick copy alone, which a biometric unlock opened.
+        class Case(val vault: Vault, val pair: QuickPair)
+        val cases = listOf(
+            Case(Vault(), QuickPair.V2),
+            Case(Vault(quick = Quick.V1), QuickPair.V1),
+            Case(Vault(withPasswordCopy = false), QuickPair.V2),
+        )
+        for (case in cases) {
+            val what = case.vault.label
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            val unlocked = if (case.vault.withPasswordCopy) unlock(password) else repo.unlockWithBiometric()
+            assertOpened("$what: the unlock", unlocked, vaultKey)
+            val held = keyHolder.requireKey()
+            val before = seen()
+
+            assertSuccess(what, setupPin())
+
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            assertEquals("$what: the PIN check alone", PIN_KEYS, changedKeys(before.disk, prefs.onDisk()))
+            assertNoKeystoreWork(what, before)
+            assertQuickCopyOpensTo(what, vaultKey, case.pair)
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+
+            assertSuccess("$what: lock", repo.lock())
+            assertOpened("$what: the PIN", repo.unlockWithPin(pin.toCharArray()), vaultKey)
+        }
+    }
+
+    @Test fun setupPin_quickOpensToAnotherKey_storedCopyMismatch_nothingSaved() = runBlocking {
+        class Case(val what: String, val vault: Vault, val otherPairOpensToAnotherKey: Boolean)
+        val cases = listOf(
+            Case("both copies, another key held", Vault(), otherPairOpensToAnotherKey = false),
+            Case(
+                "the quick copy alone, another key held",
+                Vault(withPasswordCopy = false),
+                otherPairOpensToAnotherKey = false,
+            ),
+            Case(
+                "the pair in use broken, and the other pair opening to another key than the key held",
+                Vault(),
+                otherPairOpensToAnotherKey = true,
+            ),
+        )
+        for (case in cases) {
+            val what = case.what
+            newDevice()
+            val vaultKey = storeVault(case.vault)
+            if (case.otherPairOpensToAnotherKey) {
+                val wrapped = crypto.wrapKey(SecretKeySpec(newVaultKey(), "AES"), crypto.getOrCreateLegacyKeystoreKey())
+                assertTrue(
+                    "$what: the legacy pair must reach the disk",
+                    prefs.edit()
+                        .putString(SP_WRAPPED_KEY_CT, encode(wrapped.ciphertext))
+                        .putString(SP_WRAPPED_KEY_IV, encode(wrapped.iv))
+                        .commit(),
+                )
+                breakTheQuickCopy(Breakage.TAG)
+                keyHolder.setKey(SecretKeySpec(vaultKey, "AES"))
+            } else {
+                keyHolder.setKey(SecretKeySpec(newVaultKey(), "AES"))
+            }
+            val held = keyHolder.requireKey()
+            val before = seen()
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+
+            val result = setupPin()
+
+            assertFailure(what, result, AuthFailure.StoredCopyMismatch())
+            assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+            assertNothingSaved(what, before)
+            assertNoKeystoreWork(what, before)
+            assertEquals("$what: no key derived", derivations, crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get())
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+        }
+    }
+
+    @Test fun setupPin_pairInUseBrokenOtherPairOpens_failsWithoutAPasswordCopy() = runBlocking {
+        // The pair in use is clearly broken and the other pair opens to the key held. The PIN
+        // unlock opens the pair in use alone, so a PIN saved now could not open the vault, and a
+        // PIN set seals no pair again: without a password copy the PIN set fails, and with one
+        // only the PIN is saved.
+        for (withPasswordCopy in listOf(false, true)) {
+            val what = if (withPasswordCopy) "with a password copy" else "without a password copy"
+            newDevice()
+            val vaultKey = storeVault(Vault(withPasswordCopy = withPasswordCopy))
+            val unlocked = if (withPasswordCopy) unlock(password) else repo.unlockWithBiometric()
+            assertOpened("$what: the unlock", unlocked, vaultKey)
+            val held = keyHolder.requireKey()
+            val legacyPair = crypto.wrapKey(SecretKeySpec(vaultKey, "AES"), crypto.getOrCreateLegacyKeystoreKey())
+            assertTrue(
+                "$what: the legacy pair must reach the disk",
+                prefs.edit()
+                    .putString(SP_WRAPPED_KEY_CT, encode(legacyPair.ciphertext))
+                    .putString(SP_WRAPPED_KEY_IV, encode(legacyPair.iv))
+                    .commit(),
+            )
+            breakTheQuickCopy(Breakage.TAG)
+            assertTrue("$what: the other pair must open", copies.openQuickCopy().other is CopyOpen.Opened)
+            val keyUnderTheLegacyAlias = crypto.keyUnder(KEYSTORE_ALIAS_V1)
+            val keyUnderTheUpgradedAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+            val before = seen()
+            val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+
+            val result = setupPin()
+
+            if (withPasswordCopy) {
+                assertSuccess(what, result)
+                assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+                assertEquals("$what: the PIN check alone", PIN_KEYS, changedKeys(before.disk, prefs.onDisk()))
+            } else {
+                assertPinNotSet(what, result)
+                assertNothingSaved(what, before)
+                assertEquals(
+                    "$what: no key derived",
+                    derivations,
+                    crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get(),
+                )
+            }
+            assertNoKeystoreWork(what, before)
+            assertSame(
+                "$what: the legacy alias keeps its key",
+                keyUnderTheLegacyAlias,
+                crypto.keyUnder(KEYSTORE_ALIAS_V1),
+            )
+            assertSame(
+                "$what: the upgraded alias keeps its key",
+                keyUnderTheUpgradedAlias,
+                crypto.keyUnder(KEYSTORE_ALIAS_V2),
+            )
+            assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+        }
+    }
+
+    @Test fun setupPin_s2ClearlyBrokenQuick_savesThePin_sealsNothing() = runBlocking {
+        // An open vault with both copies, whose quick copy is clearly broken. A PIN set opens no
+        // password copy, so it seals nothing under the alias of the quick copy, and saves the
+        // PIN alone. The next master-password unlock, in which the password copy opens, seals
+        // the quick copy again now that PIN unlock is on, and the PIN then opens the vault.
+        for (breakage in Breakage.entries) {
+            val what = breakage.label
+            newDevice()
+            val vaultKey = storeVault(Vault())
+            assertOpened("$what: the unlock", unlock(password), vaultKey)
+            breakTheQuickCopy(breakage)
+            val keyUnderTheAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+            val before = seen()
+
+            assertSuccess(what, setupPin())
+
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            assertEquals("$what: the PIN check alone", PIN_KEYS, changedKeys(before.disk, prefs.onDisk()))
+            assertNoKeystoreWork(what, before)
+            assertSame("$what: the alias keeps the key it had", keyUnderTheAlias, crypto.keyUnder(KEYSTORE_ALIAS_V2))
+
+            assertSuccess("$what: lock", repo.lock())
+            assertOpened("$what: the password", unlock(password), vaultKey)
+            assertQuickCopyOpensTo("$what: sealed again by that unlock", vaultKey, QuickPair.V2)
+            assertSuccess("$what: lock again", repo.lock())
+            assertOpened("$what: the PIN", repo.unlockWithPin(pin.toCharArray()), vaultKey)
+        }
+    }
+
+    @Test fun setupPin_quickNotClearlyBroken_savesThePin_repairsNothing() = runBlocking {
+        // Edge case 59: on API 26-30 the Keystore can report a key as missing while it is still
+        // there, so a key that a load does not find is not clearly broken there. Open vaults with
+        // both copies, and with the quick copy alone, which a biometric unlock opened.
+        val vaults = listOf(Vault(), Vault(withPasswordCopy = false))
+        for (vault in vaults) {
+            val what = vault.label
+            newDevice()
+            sdkInt = Build.VERSION_CODES.R
+            val vaultKey = storeVault(vault)
+            val unlocked = if (vault.withPasswordCopy) unlock(password) else repo.unlockWithBiometric()
+            assertOpened("$what: the unlock", unlocked, vaultKey)
+            val keyUnderTheAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+            crypto.falseMissing(KEYSTORE_ALIAS_V2)
+            val before = seen()
+
+            assertSuccess(what, setupPin())
+
+            assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+            assertEquals("$what: the PIN check alone", PIN_KEYS, changedKeys(before.disk, prefs.onDisk()))
+            assertNoKeystoreWork(what, before)
+            assertSame("$what: the alias keeps its key", keyUnderTheAlias, crypto.keyUnder(KEYSTORE_ALIAS_V2))
+
+            // The key was there all along: the PIN opens the vault through the quick copy it kept.
+            assertSuccess("$what: lock", repo.lock())
+            assertOpened("$what: the PIN", repo.unlockWithPin(pin.toCharArray()), vaultKey)
+        }
+    }
+
+    @Test fun setupPin_pairInUseAbsentOtherPairStored_sealsNothing() = runBlocking {
+        // ks_upgraded names the legacy pair, which is not stored, and the upgraded pair is stored
+        // but does not open: its tag fails, or, on API 26-30, its key is reported missing while it
+        // is still there (edge case 59). A seal could get a key under the alias that the stored
+        // pair needs, so nothing is sealed: without a password copy the PIN set fails, and with
+        // one only the PIN is saved.
+        for (withPasswordCopy in listOf(false, true)) {
+            for (tagFails in listOf(true, false)) {
+                val what = (if (withPasswordCopy) "with a password copy, " else "without a password copy, ") +
+                    (if (tagFails) "the stored pair's tag failing" else "its key reported missing on API 30")
+                newDevice()
+                if (!tagFails) sdkInt = Build.VERSION_CODES.R
+                val vaultKey = storeVault(Vault(withPasswordCopy = withPasswordCopy))
+                val unlocked = if (withPasswordCopy) unlock(password) else repo.unlockWithBiometric()
+                assertOpened("$what: the unlock", unlocked, vaultKey)
+                val held = keyHolder.requireKey()
+                assertTrue(
+                    "$what: ks_upgraded naming the legacy pair must reach the disk",
+                    prefs.edit().putBoolean(SP_KEYSTORE_UPGRADED, false).commit(),
+                )
+                if (tagFails) breakTheQuickCopy(Breakage.TAG) else crypto.falseMissing(KEYSTORE_ALIAS_V2)
+                val keyUnderTheAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+                val before = seen()
+                val derivations = crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get()
+
+                val result = setupPin()
+
+                if (withPasswordCopy) {
+                    assertSuccess(what, result)
+                    assertEquals("$what: one save", before.saves + 1, prefs.commitCount)
+                    assertEquals("$what: the PIN check alone", PIN_KEYS, changedKeys(before.disk, prefs.onDisk()))
+                } else {
+                    assertPinNotSet(what, result)
+                    assertNothingSaved(what, before)
+                    assertEquals(
+                        "$what: no key derived",
+                        derivations,
+                        crypto.pbkdf2Calls.get() + crypto.argon2idCalls.get(),
+                    )
+                }
+                assertNoKeystoreWork(what, before)
+                assertSame("$what: the alias keeps its key", keyUnderTheAlias, crypto.keyUnder(KEYSTORE_ALIAS_V2))
+                assertSame("$what: the open vault keeps the key it holds", held, keyHolder.requireKey())
+            }
+        }
+    }
+
+    @Test fun setupPin_passwordCopyUnreadable_countsAsNone() = runBlocking {
+        // A password copy that the auth store cannot read counts as no password copy: with the
+        // quick copy clearly broken, the PIN set fails and saves nothing, as without one.
+        val vaultKey = storeVault(Vault())
+        assertOpened("the unlock", unlock(password), vaultKey)
+        breakTheQuickCopy(Breakage.TAG)
+        // A value of another type, which the getter of a password copy cannot read.
+        assertTrue("The unreadable password copy must reach the disk", prefs.edit().putInt(SP_VK_PW_COPY, 1).commit())
+        val before = seen()
+
+        val result = setupPin()
+
+        assertPinNotSet("the PIN set", result)
+        assertNothingSaved("the PIN set", before)
+        assertNoKeystoreWork("the PIN set", before)
+        assertTrue(
+            "The read failure is logged by its class name, got ${repositoryLogs()}",
+            repositoryLogs().contains("The password copy could not be read: ClassCastException"),
+        )
+    }
+
+    @Test fun setupPin_saveFails_nothingChanged_noAliasDestroyed() = runBlocking {
+        // The PIN's save does not reach storage: on a vault whose quick copy opens, and on one
+        // with no quick copy, for which the PIN set has sealed one under an alias that no stored
+        // copy references.
+        for (vault in listOf(Vault(), Vault(quick = Quick.NONE))) {
+            val what = vault.label
+            newDevice()
+            val vaultKey = storeVault(vault)
+            assertOpened("$what: the unlock", unlock(password), vaultKey)
+            val keyUnderTheAlias = crypto.keyUnder(KEYSTORE_ALIAS_V2)
+            val before = seen()
+            prefs.failNextCommit()
+
+            val result = setupPin()
+
+            assertFailure(what, result, AuthFailure.AuthStorageWrite())
+            assertTrue("$what: the guard latches", guard.latched)
+            assertEquals("$what: the disk as it was", before.disk, prefs.onDisk())
+            assertEquals("$what: memory put back", before.disk, prefs.all)
+            assertEquals("$what: no Keystore key deleted", before.keysDeleted, crypto.keysDeleted)
+            if (vault.quick == Quick.NONE) {
+                assertEquals("$what: the seal made one key", before.keysCreated + KEYSTORE_ALIAS_V2, crypto.keysCreated)
+                assertEquals("$what: and no stored copy references it", emptyMap<String, Any>(), quickCopyOnDisk())
+            } else {
+                assertEquals("$what: no Keystore key made", before.keysCreated, crypto.keysCreated)
+                assertSame("$what: the alias keeps its key", keyUnderTheAlias, crypto.keyUnder(KEYSTORE_ALIAS_V2))
+            }
+
+            // After a restart the vault opens as before.
+            restart()
+            assertOpened("$what: the password", unlock(password), vaultKey)
+            if (vault.quick == Quick.V2) assertQuickCopyOpensTo(what, vaultKey, QuickPair.V2)
+        }
+    }
+
+    @Test fun setupPin_upgradedKeyFailsWithASecureLockScreen_nothingSaved() = runBlocking {
+        // API 28+ with a secure lock screen: a quick copy sealed for a PIN set goes on the
+        // upgraded key only, never on the legacy key.
+        val vaultKey = storeVault(Vault(quick = Quick.NONE))
+        assertOpened("the unlock", unlock(password), vaultKey)
+        crypto.failUpgradedKey = true
+        val before = seen()
+
+        val result = setupPin()
+
+        assertPinNotSet("the PIN set", result)
+        assertNothingSaved("the PIN set", before)
+        assertNoKeystoreWork("the PIN set", before)
+        assertTrue("The vault stays open", keyHolder.isUnlocked())
+    }
+
     // -- Helpers ----------------------------------------------------------------------------
 
     /** What a password change finds held when it starts. */
@@ -649,6 +1086,14 @@ class AuthRepositoryPasswordCopyFlowsTest {
         val new = newPassword.toCharArray()
         val result = repo.changePassword(old, new)
         assertTrue("Both passwords must be zeroed", old.all { it == ' ' } && new.all { it == ' ' })
+        return result
+    }
+
+    /** Sets [pin] as the PIN, from an array of its own, which every PIN set here must zero. */
+    private suspend fun setupPin(): AppResult<Unit> {
+        val typed = pin.toCharArray()
+        val result = repo.setupPin(typed)
+        assertTrue("The PIN must be zeroed", typed.all { it == ' ' })
         return result
     }
 
@@ -764,6 +1209,30 @@ class AuthRepositoryPasswordCopyFlowsTest {
         assertTrue(prefs.edit().putString(SP_VK_PW_COPY, Base64.encodeToString(blob, Base64.NO_WRAP)).commit())
     }
 
+    /** How a test breaks the upgraded pair of the quick copy, the pair in use, so that it never opens again. */
+    private enum class Breakage(val label: String) {
+        ALIAS_LOST("the Keystore key of the quick copy gone, on API 31+"),
+        TAG("the tag of the quick copy failing"),
+        HALF_A_PAIR("the IV of the quick copy missing"),
+    }
+
+    /** Breaks the upgraded pair of the quick copy as [breakage] says, on disk and in memory. */
+    private fun breakTheQuickCopy(breakage: Breakage) {
+        when (breakage) {
+            Breakage.ALIAS_LOST -> crypto.loseAlias(KEYSTORE_ALIAS_V2)
+            Breakage.TAG -> {
+                val sealed = Base64.decode(checkNotNull(prefs.getString(SP_WRAPPED_KEY_CT_V2, null)), Base64.NO_WRAP)
+                sealed[sealed.size - 1] = (sealed[sealed.size - 1].toInt() xor 1).toByte()
+                val edit = prefs.edit().putString(SP_WRAPPED_KEY_CT_V2, encode(sealed))
+                assertTrue("The broken quick copy must reach the disk", edit.commit())
+            }
+            Breakage.HALF_A_PAIR -> {
+                val edit = prefs.edit().remove(SP_WRAPPED_KEY_IV_V2)
+                assertTrue("The broken quick copy must reach the disk", edit.commit())
+            }
+        }
+    }
+
     /**
      * Removes the quick copy, both pairs and ks_upgraded, from the auth store, and restarts 1Key,
      * so that no key is held and only the password copy is left to open the vault.
@@ -852,6 +1321,22 @@ class AuthRepositoryPasswordCopyFlowsTest {
         assertArrayEquals("$what: to the vault key", vaultKey, (opened as CopyOpen.Opened).key.encoded)
     }
 
+    /** The stored quick copy opens, from [pair], which ks_upgraded names, to [vaultKey]. */
+    private fun assertQuickCopyOpensTo(what: String, vaultKey: ByteArray, pair: QuickPair) {
+        val quickCopy = copies.openQuickCopy()
+        assertEquals("$what: the pair in use", pair, quickCopy.referencedPair)
+        val opened = quickCopy.referenced
+        assertTrue("$what: the quick copy must open, got $opened", opened is CopyOpen.Opened)
+        assertArrayEquals("$what: to the vault key", vaultKey, (opened as CopyOpen.Opened).key.encoded)
+    }
+
+    /** The PIN set failed with the text of a PIN set that cannot go ahead, and not as a wrong credential. */
+    private fun assertPinNotSet(what: String, result: AppResult<Unit>) {
+        assertTrue("$what: expected an error, got $result", result is AppResult.Error)
+        assertFalse("$what: not a failed attempt", (result as AppResult.Error).exception.isWrongCredential())
+        assertEquals("$what: the text", pinNotSet, result.message)
+    }
+
     private fun repositoryLogs(): List<String> = ShadowLog.getLogsForTag("AuthRepositoryImpl").map { it.msg }
 
     /** A new device with nothing stored, an empty Keystore, and 1Key started on it. Its logs start empty. */
@@ -861,6 +1346,8 @@ class AuthRepositoryPasswordCopyFlowsTest {
         crypto = FlowsCrypto()
         bootStamp = FakeBootStamp(context)
         keystoreSecretKey = null
+        sdkInt = Build.VERSION.SDK_INT
+        secureLockScreen = true
         // DataStore creates the file on first write, so it must not exist yet.
         val file = File(tempFolder.root, "password_copy_flows_${devices++}.preferences_pb")
         dataStore = PreferenceDataStoreFactory.create(scope = newScope(), produceFile = { file })
@@ -887,7 +1374,7 @@ class AuthRepositoryPasswordCopyFlowsTest {
         guard = AuthStoreGuard(prefs)
         skWrapper = InMemorySkWrapper(prefs, guard)
         keystoreSecretKey?.let { skWrapper.wrap(it, 1) }
-        copies = VaultKeyCopies(prefs, crypto, Build.VERSION.SDK_INT) { true }
+        copies = VaultKeyCopies(prefs, crypto, sdkInt) { secureLockScreen }
         keyHolder = VaultKeyHolder()
         skHolder = SecretKeyHolder()
         sync = KeepingSync()
@@ -973,5 +1460,8 @@ class AuthRepositoryPasswordCopyFlowsTest {
             SP_WRAPPED_KEY_IV_V2,
             SP_KEYSTORE_UPGRADED,
         )
+
+        /** The three keys of the PIN check. */
+        val PIN_KEYS = setOf(SP_PIN_SALT, SP_PIN_HASH, SP_PIN_KDF_VERSION)
     }
 }

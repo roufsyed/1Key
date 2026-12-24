@@ -543,8 +543,9 @@ class VaultKeyCopies internal constructor(
      * object that sealed it. [mode] says when the legacy alias may be used.
      *
      * The caller holds the auth lock and must be allowed to make a key under the alias:
-     * sign-up, where nothing references either alias yet, or an operation in which the
-     * password copy opened in this process and matched [vaultKey]. Getting the key may
+     * sign-up, where nothing references either alias yet; a PIN set that finds neither pair
+     * stored, where nothing references either alias; or an operation in which the password
+     * copy opened in this process and matched [vaultKey]. Getting the key may
      * generate one, and generating under an alias that still holds a key destroys that key.
      * A generation that fails can destroy it too: on API 26-30 the generator deletes the alias
      * before it generates and again when it fails, and on API 28-30 CryptoManager tries

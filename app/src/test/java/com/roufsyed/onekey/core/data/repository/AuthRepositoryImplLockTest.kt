@@ -189,6 +189,9 @@ class AuthRepositoryImplLockTest {
      *   [TestCrypto] can hold it while it has the lock.
      * @property goesOnToTheDataStore whether it saves to the DataStore after its work on the
      *   auth store. It suspends there.
+     * @property textWhileLocked the text it fails with, having changed nothing, while the vault
+     *   is locked; null when it does its work on a locked vault too. A test that needs its work
+     *   done opens the vault first ([newVaultFor]).
      */
     private enum class EntryPoint(
         val label: String,
@@ -196,6 +199,7 @@ class AuthRepositoryImplLockTest {
         val onTheMigrator: Boolean = false,
         val derivesAKey: Boolean = false,
         val goesOnToTheDataStore: Boolean = false,
+        val textWhileLocked: String? = null,
     ) {
         SIGN_UP("sign-up", "setupMasterPassword", derivesAKey = true),
         SIGN_UP_WITH_SECRET_KEY(
@@ -214,7 +218,12 @@ class AuthRepositoryImplLockTest {
         BIOMETRIC_UNLOCK("biometric unlock", "unlockWithBiometric"),
         PIN_CHECK("PIN check", "verifyPin", derivesAKey = true),
         PASSWORD_CHECK("password check", "verifyMasterPassword", derivesAKey = true),
-        PIN_SETUP("PIN setup", "setupPin", derivesAKey = true),
+        PIN_SETUP(
+            "PIN setup",
+            "setupPin",
+            derivesAKey = true,
+            textWhileLocked = "Could not set the PIN. Nothing was changed.",
+        ),
         PASSWORD_CHANGE("password change", "changePassword", derivesAKey = true, goesOnToTheDataStore = true),
         PIN_REMOVAL("PIN removal", "resetPin"),
         RESET("reset", "resetVault", goesOnToTheDataStore = true),
@@ -540,7 +549,19 @@ class AuthRepositoryImplLockTest {
                 dataStoreReads.release()
             }
             val afterStartUp = "${entryPoint.label} after the start-up work"
-            assertRan(afterStartUp, entryPoint, resultsOf(afterStartUp, call).single())
+            val result = resultsOf(afterStartUp, call).single()
+            val textWhileLocked = entryPoint.textWhileLocked
+            if (textWhileLocked == null) {
+                assertRan(afterStartUp, entryPoint, result)
+            } else {
+                // A new process starts with the vault locked, and nothing here opens it: the
+                // call runs once the start-up work is done, and fails on the locked vault.
+                assertEquals(
+                    "$afterStartUp: fails on the locked vault",
+                    textWhileLocked,
+                    (result as? AppResult.Error)?.message,
+                )
+            }
             awaitStartUp()
         }
     }
@@ -553,7 +574,7 @@ class AuthRepositoryImplLockTest {
         // entry point does show by then: it must have finished, or have reached the DataStore
         // save that follows its work on the auth store.
         for (entryPoint in EntryPoint.entries) {
-            newVault()
+            newVaultFor(entryPoint)
             val before = workDone()
 
             val call = startUndispatched { entryPoint.perform() }
@@ -584,7 +605,7 @@ class AuthRepositoryImplLockTest {
         // succeeds only if it runs after a sign-up or a password change.
         for (first in EntryPoint.entries.filter { it.derivesAKey }) {
             for (second in listOf(EntryPoint.PASSWORD_UNLOCK, EntryPoint.RECOVERY)) {
-                if (first in EntryPoint.signUps) newPhone() else newVault()
+                if (first in EntryPoint.signUps) newPhone() else newVaultFor(first)
                 assertTheSecondWaitsUntilTheFirstHasFinished(
                     first = first,
                     second = second,
@@ -786,7 +807,7 @@ class AuthRepositoryImplLockTest {
     @Test fun an_entry_point_cancelled_while_it_waits_for_the_lock_never_runs_and_leaves_the_lock_free() {
         for (entryPoint in EntryPoint.entries) {
             val what = "${entryPoint.label}, cancelled"
-            newVault()
+            newVaultFor(entryPoint)
             val memory = prefs.all
             val disk = prefs.onDisk()
 
@@ -1042,6 +1063,17 @@ class AuthRepositoryImplLockTest {
         assertSuccess("sign-up", finishes("sign-up") { repo.setupMasterPassword(password.toCharArray()) })
         assertSuccess("PIN setup", finishes("PIN setup") { repo.setupPin(pin.toCharArray()) })
         assertSuccess("lock", finishes("lock") { repo.lock() })
+    }
+
+    /**
+     * A vault as [newVault] makes it, opened with the password when [entryPoint] does its work
+     * only on an open vault ([EntryPoint.textWhileLocked]).
+     */
+    private fun newVaultFor(entryPoint: EntryPoint) {
+        newVault()
+        if (entryPoint.textWhileLocked != null) {
+            assertSuccess("unlock", finishes("unlock") { repo.unlockWithPassword(password.toCharArray()) })
+        }
     }
 
     /** Removes the password copy and its boot stamp, as a vault made before the password copy has neither. */

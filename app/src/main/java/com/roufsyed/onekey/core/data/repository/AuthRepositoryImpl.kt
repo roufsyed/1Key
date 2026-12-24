@@ -112,6 +112,13 @@ private const val RESET_INCOMPLETE_MESSAGE =
         "Close 1Key completely and open it again, then try again."
 
 /**
+ * What [AuthRepositoryImpl.setupPin] reports when the vault is locked, when a quick copy is
+ * stored whose pair in use is missing or clearly broken and no password copy is stored, or when
+ * a new quick copy cannot be sealed. It has saved nothing then.
+ */
+private const val PIN_NOT_SET_MESSAGE = "Could not set the PIN. Nothing was changed."
+
+/**
  * Sign-up, unlock, the password and PIN checks and changes, and reset, on the auth store
  * and the Keystore keys that it refers to.
  *
@@ -1114,9 +1121,10 @@ class AuthRepositoryImpl @Inject constructor(
     /**
      * Puts in [changes] the quick copy that a master-password unlock seals, when it seals one,
      * and adds what it did to [repairs]. Only for an unlock in which the password copy opened
-     * to [vault]'s key: besides sign-up, only such an operation may generate a Keystore key
-     * under the alias of the quick copy, which destroys any key there. And only while PIN or
-     * biometric unlock is on and neither setting failed to read ([readQuickSignals]):
+     * to [vault]'s key: besides sign-up and a PIN set that finds neither pair stored
+     * ([setupPin]), only such an operation may generate a Keystore key under the alias of the
+     * quick copy, which destroys any key there. And only while PIN or biometric unlock is on
+     * and neither setting failed to read ([readQuickSignals]):
      *  - A quick copy that is missing or clearly broken is sealed again
      *    ([QuickSealMode.STRICT]).
      *  - A quick copy on the legacy key moves to the upgraded key on API 28+, once the
@@ -1387,28 +1395,119 @@ class AuthRepositoryImpl @Inject constructor(
 
     // ── PIN ───────────────────────────────────────────────────────────────────
 
+    /**
+     * Sets [pin] as the PIN, and seals a quick copy of the vault key for the PIN to open when
+     * none is stored. Under the auth lock, in this order: a change while the guard is latched,
+     * and a PIN that is not six characters long, are refused; the vault key is the key held,
+     * so a locked vault fails the PIN set, and what happens to the quick copy is decided from
+     * it before any key is derived or made ([vaultKeyToSealForPin]); the PIN check comes from
+     * one Argon2id derivation of [pin] with a new salt; a new quick copy of the key held is
+     * sealed when one is due ([QuickSealMode.STRICT]), and the PIN set fails when none can be;
+     * then one guarded save stores the PIN check, with that quick copy when one was sealed.
+     *
+     * A PIN set that fails has saved nothing, and a save that fails was undone in memory. None
+     * destroys a Keystore key that a stored copy references. A quick copy that opens to another
+     * key than the key held fails the PIN set with [AuthFailure.StoredCopyMismatch]; every
+     * other failure of the decision, and a seal that fails, with [PIN_NOT_SET_MESSAGE].
+     *
+     * Zeroes [pin] when the decision fails, and once its key is derived. A PIN set refused
+     * before the decision, or whose derivation throws, leaves [pin] to the caller.
+     */
     override suspend fun setupPin(pin: CharArray): AppResult<Unit> = runCatchingResult {
         migrationComplete.await()
         guard.mutex.withLock {
             guard.requireWritable()
 
             require(pin.size == 6) { "PIN must be 6 digits" }
+            val vaultKeyToSeal = try {
+                vaultKeyToSealForPin()
+            } catch (e: Exception) {
+                pin.fill(' ')
+                throw e
+            }
             val salt = crypto.generateSalt()
             val pinKey = crypto.deriveKeyFromPasswordArgon2id(pin, salt)
             pin.fill(' ')
             val pinHash = crypto.encryptString("PIN_VALID", pinKey)
 
-            save(
-                AuthChanges()
-                    .putString(SP_PIN_SALT, salt.encodeBase64())
-                    .putString(SP_PIN_HASH, buildString {
-                        append(pinHash.ciphertext.encodeBase64())
-                        append(':')
-                        append(pinHash.iv.encodeBase64())
-                    })
-                    .putInt(SP_PIN_KDF_VERSION, KDF_ARGON2ID),
-            )
+            val changes = AuthChanges()
+                .putString(SP_PIN_SALT, salt.encodeBase64())
+                .putString(SP_PIN_HASH, buildString {
+                    append(pinHash.ciphertext.encodeBase64())
+                    append(':')
+                    append(pinHash.iv.encodeBase64())
+                })
+                .putInt(SP_PIN_KDF_VERSION, KDF_ARGON2ID)
+            if (vaultKeyToSeal != null) {
+                val sealed = try {
+                    vaultKeyCopies.sealQuickCopy(vaultKeyToSeal, QuickSealMode.STRICT)
+                } catch (e: Exception) {
+                    Log.w(TAG, "No quick copy was sealed: ${e.javaClass.simpleName}; no PIN set")
+                    error(PIN_NOT_SET_MESSAGE)
+                }
+                vaultKeyCopies.putQuickCopy(changes, sealed)
+            }
+            save(changes)
         }
+    }
+
+    /**
+     * What [setupPin] does with the quick copy, decided from the key held and from what the
+     * quick copy gives ([VaultKeyCopies.openQuickCopy], which creates no Keystore key):
+     *  - A locked vault fails the PIN set.
+     *  - A pair that opens, the pair in use or the other pair, must hold the key held. A pair
+     *    in use that opens stays as it is.
+     *  - When neither pair is stored, a quick copy of the key held is sealed in the PIN's save.
+     *    No stored copy references either alias then, so getting a key under one destroys no
+     *    key that a stored copy needs, even when the generation fails.
+     *  - Otherwise a pair in use that is missing or clearly broken is not sealed again: besides
+     *    sign-up, only an operation in which the password copy opened to the vault key may
+     *    generate a key under an alias that a stored pair may reference, and a PIN set opens no
+     *    password copy. The PIN unlock opens the pair in use alone ([unwrapStoredKey]), so a PIN
+     *    saved now could not open the vault, also when the other pair opens. Without a password
+     *    copy the PIN set fails. With one the PIN is saved, and a master-password unlock whose
+     *    password copy opens can seal the quick copy again ([planQuickCopy]).
+     *  - Any other failure of the pair in use may pass: nothing is sealed for it, and the PIN
+     *    is saved.
+     *
+     * @return the key held when a new quick copy of it is to be sealed; null when the quick
+     *   copy stays as it is.
+     * @throws IllegalStateException with [PIN_NOT_SET_MESSAGE] when the vault is locked, or when
+     *   a pair is stored, the pair in use is missing or clearly broken, and no password copy
+     *   can be read from the auth store ([passwordCopyStored]).
+     * @throws AuthFailure.StoredCopyMismatch when a pair opens to another key than the key held.
+     */
+    private fun vaultKeyToSealForPin(): javax.crypto.SecretKey? {
+        val vaultKey = try {
+            keyHolder.requireKey()
+        } catch (_: VaultLockedException) {
+            Log.w(TAG, "The vault is locked: no PIN set")
+            error(PIN_NOT_SET_MESSAGE)
+        }
+        val quickCopy = vaultKeyCopies.openQuickCopy()
+        val opened = quickCopy.opened
+        if (opened != null && !vaultKeyCopies.sameKey(opened.key, vaultKey)) {
+            Log.w(TAG, "The quick copy opened to another key than the key held: no PIN set")
+            throw AuthFailure.StoredCopyMismatch()
+        }
+        if (quickCopy.referenced is CopyOpen.Opened) return null
+        if (quickCopy.referenced is CopyOpen.Absent && quickCopy.other is CopyOpen.Absent) return vaultKey
+        if (quickCopy.referenced.isAbsentOrClearlyBroken() && !passwordCopyStored()) {
+            Log.w(TAG, "The quick copy is missing or clearly broken and there is no password copy: no PIN set")
+            error(PIN_NOT_SET_MESSAGE)
+        }
+        return null
+    }
+
+    /**
+     * Whether the auth store holds a password copy, without opening it. False when the store
+     * cannot be read, and the failure is logged by its class name.
+     */
+    private fun passwordCopyStored(): Boolean = try {
+        authPrefs.getString(SP_VK_PW_COPY, null) != null
+    } catch (e: Exception) {
+        Log.w(TAG, "The password copy could not be read: ${e.javaClass.simpleName}")
+        false
     }
 
     /**
@@ -1747,8 +1846,9 @@ class AuthRepositoryImpl @Inject constructor(
      * key, this throws and the unlock fails; each unlock calls it before its first
      * save, so nothing has been created, saved or deleted. Only
      * [VaultKeyCopies.sealQuickCopy] creates the Keystore keys that wrap the vault
-     * key: at sign-up, and in a master-password unlock whose password copy opened
-     * ([planQuickCopy]).
+     * key: at sign-up, in a master-password unlock whose password copy opened
+     * ([planQuickCopy]), and in a PIN set that finds neither pair of the quick copy
+     * stored ([setupPin]).
      */
     private fun unwrapStoredKey(): javax.crypto.SecretKey {
         val keystoreUpgraded = authPrefs.getBoolean(SP_KEYSTORE_UPGRADED, false)
