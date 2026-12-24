@@ -405,12 +405,15 @@ fun SettingsSecurityScreen(
             }
 
             // Hardware key isolation status row. Read-only; tap to open an
-            // explainer dialog. The probe behind the StateFlow runs once per
-            // process on a background coroutine, so the first frame may show
-            // "Checking..." for a short window before the resolved tier
-            // appears. STRONGBOX and TEE both get the checkmark - the
-            // requirement frames TEE as full-strength protection. Only the
-            // SOFTWARE fallback surfaces the warning icon.
+            // explainer dialog. The probe behind the StateFlow runs on a
+            // background coroutine when first started, and again after each
+            // report of the master-password-only state, so "Checking..." may
+            // show for a short window before the resolved tier appears: at
+            // first, and after that state changed. STRONGBOX and TEE both get
+            // the checkmark - the requirement frames TEE as full-strength
+            // protection. Only the SOFTWARE fallback surfaces the warning
+            // icon. While the vault is master-password-only, the row shows
+            // that state, with a key icon, in place of the tier.
             Spacer(Modifier.height(8.dp))
             SectionHeader("Encryption strength")
             Card(modifier = Modifier.fillMaxWidth()) {
@@ -507,7 +510,11 @@ fun SettingsSecurityScreen(
                     headlineContent = { Text("Hardware key isolation") },
                     supportingContent = {
                         Text(
-                            when (hwIsolation?.tier) {
+                            // Master-password-only: the tier is then that of the auth store key,
+                            // which cannot open the vault key on its own, so the row shows that state.
+                            if (hwIsolation?.passwordOnly == true) {
+                                "Master password only"
+                            } else when (hwIsolation?.tier) {
                                 HardwareKeyIsolationTier.STRONGBOX ->
                                     "Hardware-isolated (StrongBox)"
                                 HardwareKeyIsolationTier.TEE ->
@@ -520,7 +527,13 @@ fun SettingsSecurityScreen(
                     },
                     leadingContent = { Icon(Icons.Default.Lock, contentDescription = null) },
                     trailingContent = {
-                        when (hwIsolation?.tier) {
+                        if (hwIsolation?.passwordOnly == true) {
+                            Icon(
+                                Icons.Default.Key,
+                                contentDescription = "Master password only",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        } else when (hwIsolation?.tier) {
                             HardwareKeyIsolationTier.STRONGBOX,
                             HardwareKeyIsolationTier.TEE ->
                                 Icon(
@@ -955,7 +968,10 @@ fun SettingsSecurityScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        when (hwIsolation?.tier) {
+                        if (hwIsolation?.passwordOnly == true) {
+                            "Master password only. PIN and biometric unlock are off, " +
+                                "so no Keystore key can open your vault key on its own."
+                        } else when (hwIsolation?.tier) {
                             HardwareKeyIsolationTier.STRONGBOX ->
                                 "Your device has a dedicated secure chip (StrongBox). " +
                                     "1Key stores the vault wrapping key inside it. " +

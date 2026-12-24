@@ -16,6 +16,7 @@ import com.roufsyed.onekey.core.security.BootStamp
 import com.roufsyed.onekey.core.security.CopyOpen
 import com.roufsyed.onekey.core.security.CryptoManager
 import com.roufsyed.onekey.core.security.EncryptedData
+import com.roufsyed.onekey.core.security.HardwareKeyIsolationProbe
 import com.roufsyed.onekey.core.security.HeldKeyComparison
 import com.roufsyed.onekey.core.security.KDF_LEGACY_ARGON2ID
 import com.roufsyed.onekey.core.security.KDF_LEGACY_PBKDF2
@@ -159,11 +160,14 @@ private const val PIN_NOT_REMOVED_MESSAGE = "Could not remove the PIN. Nothing w
  *    after it and runs under the lock, which [KdfMigrator.resumeIfPending] takes itself.
  *
  * A master-password unlock starts its sync only after it has given the lock back.
+ *
+ * Hilt uses the other constructor, which reports the master-password-only state
+ * ([reportPasswordOnlyState]) to [HardwareKeyIsolationProbe.refresh].
  */
 @Singleton
-class AuthRepositoryImpl @Inject constructor(
+class AuthRepositoryImpl internal constructor(
     private val dataStore: DataStore<Preferences>,
-    @Named("auth") private val authPrefs: SharedPreferences,
+    private val authPrefs: SharedPreferences,
     // Every write to authPrefs goes through the guard. After a save that failed, it has
     // undone that save in memory and refuses further saves until 1Key restarts; this class
     // then deletes no Keystore key and starts no sync.
@@ -185,8 +189,43 @@ class AuthRepositoryImpl @Inject constructor(
     // SP_SECRET_KEY_ENABLED).
     private val secretKeyWrapper: SecretKeyKeystoreWrapper,
     private val secretKeyHolder: SecretKeyHolder,
-    @ApplicationScope appScope: CoroutineScope,
+    appScope: CoroutineScope,
+    // Told whether the vault is master-password-only, once at start and after every
+    // operation that can change that, always under the auth lock ([reportPasswordOnlyState]).
+    private val reportPasswordOnly: (Boolean) -> Unit = {},
 ) : AuthRepository {
+
+    @Inject constructor(
+        dataStore: DataStore<Preferences>,
+        @Named("auth") authPrefs: SharedPreferences,
+        guard: AuthStoreGuard,
+        crypto: CryptoManager,
+        vaultKeyCopies: VaultKeyCopies,
+        bootStamp: BootStamp,
+        keyHolder: VaultKeyHolder,
+        vaultVersionTracker: VaultVersionTracker,
+        syncEngine: SyncEngine,
+        kdfMigrator: KdfMigrator,
+        secretKeyWrapper: SecretKeyKeystoreWrapper,
+        secretKeyHolder: SecretKeyHolder,
+        @ApplicationScope appScope: CoroutineScope,
+        hardwareKeyIsolationProbe: HardwareKeyIsolationProbe,
+    ) : this(
+        dataStore = dataStore,
+        authPrefs = authPrefs,
+        guard = guard,
+        crypto = crypto,
+        vaultKeyCopies = vaultKeyCopies,
+        bootStamp = bootStamp,
+        keyHolder = keyHolder,
+        vaultVersionTracker = vaultVersionTracker,
+        syncEngine = syncEngine,
+        kdfMigrator = kdfMigrator,
+        secretKeyWrapper = secretKeyWrapper,
+        secretKeyHolder = secretKeyHolder,
+        appScope = appScope,
+        reportPasswordOnly = hardwareKeyIsolationProbe::refresh,
+    )
 
     /**
      * Completed once the one-time DataStore->EncryptedSharedPreferences migration has
@@ -229,6 +268,14 @@ class AuthRepositoryImpl @Inject constructor(
         appScope.launch(Dispatchers.IO) {
             migrationComplete.await()
             runCatching { kdfMigrator.resumeIfPending() }
+        }
+        // The first report of whether the vault is master-password-only, once the store
+        // that it reads is migrated. Under the lock, as every other report, so that it reads
+        // no state between two saves of an operation, and the reports arrive in the order of
+        // the states they describe.
+        appScope.launch(Dispatchers.IO) {
+            migrationComplete.await()
+            guard.mutex.withLock { reportPasswordOnlyState() }
         }
     }
 
@@ -475,6 +522,8 @@ class AuthRepositoryImpl @Inject constructor(
         val changes = AuthChanges().putNewVault(vault)
         if (optedOut) changes.putBoolean(SP_SK_OPTED_OUT, true)
         save(changes)
+        // The new vault stores a quick copy (putNewVault): not master-password-only.
+        reportPasswordOnly(false)
 
         password.fill(' ')
         keyHolder.setKey(vault.vaultKey)
@@ -533,6 +582,8 @@ class AuthRepositoryImpl @Inject constructor(
                     .putLong(SP_SK_GENERATED_AT, System.currentTimeMillis())
                     .remove(SP_SK_LAST_KIT_DOWNLOAD_AT),
             )
+            // The new vault stores a quick copy (putNewVault): not master-password-only.
+            reportPasswordOnly(false)
 
             password.fill(' ')
             // Install the SK into the in-memory holder so subsequent reads
@@ -626,6 +677,8 @@ class AuthRepositoryImpl @Inject constructor(
                     .remove(SP_SK_GENERATED_AT)
                     .remove(SP_SK_LAST_KIT_DOWNLOAD_AT),
             )
+            // The new vault stores a quick copy (putNewVault): not master-password-only.
+            reportPasswordOnly(false)
 
             password.fill(' ')
             // Install the SK into the in-memory holder so the unlocked session
@@ -1123,7 +1176,8 @@ class AuthRepositoryImpl @Inject constructor(
      *
      * Never fails the unlock. A save that fails leaves the store as it was, latches the guard
      * and deletes no key, and the unlock goes on with [vault]'s key. After a save that
-     * succeeded, the Keystore alias that it stopped using is deleted ([deleteRetiredAlias]).
+     * succeeded, the Keystore alias that it stopped using is deleted ([deleteRetiredAlias]),
+     * and a quick copy that it sealed or moved is reported ([reportQuickCopyStored]).
      *
      * Nothing suspends after the save, here or in the unlock before the vault opens, so no
      * cancellation can come between the save, the delete and the open.
@@ -1147,7 +1201,10 @@ class AuthRepositoryImpl @Inject constructor(
             false
         }
         Log.i(TAG, "Unlock save ${if (saved) "done" else "failed"}: ${planned.repairs.joinToString { it.name }}")
-        if (saved) deleteRetiredAlias(planned.retiredAlias)
+        if (saved) {
+            deleteRetiredAlias(planned.retiredAlias)
+            reportQuickCopyStored(planned.repairs)
+        }
     }
 
     /**
@@ -1308,6 +1365,39 @@ class AuthRepositoryImpl @Inject constructor(
             QuickSignal.UNKNOWN
         }
         return QuickSignals(pin, biometric)
+    }
+
+    /**
+     * Reports whether the vault is master-password-only ([reportPasswordOnly]): set up, with no
+     * entry of either pair of the quick copy stored, and PIN and biometric unlock both off as
+     * [readQuickSignals] reads them. So it never reports true while a stored quick copy could
+     * open the vault key, nor while PIN or biometric unlock is on: a setting that cannot be read
+     * is UNKNOWN, and a store that cannot be read reports false. Called under the auth lock
+     * after what can turn the state on: the start, a switch-off of biometric unlock and a
+     * removal of the PIN. What can only turn it off reports false itself, right after its save.
+     */
+    private suspend fun reportPasswordOnlyState() {
+        val noQuickCopy = try {
+            authPrefs.getBoolean(SP_SETUP_COMPLETE, false) &&
+                QuickPair.entries.none { authPrefs.contains(it.ciphertextKey) || authPrefs.contains(it.ivKey) }
+        } catch (e: Exception) {
+            Log.w(TAG, "The quick copy entries could not be read: ${e.javaClass.simpleName}")
+            false
+        }
+        val passwordOnly = noQuickCopy && readQuickSignals(biometricTurningOn = false).let {
+            it.pin == QuickSignal.OFF && it.biometric == QuickSignal.OFF
+        }
+        reportPasswordOnly(passwordOnly)
+    }
+
+    /**
+     * Reports false after a save that sealed or moved the quick copy ([repairs]): a pair of it is
+     * stored, so the vault is not master-password-only. Nothing suspends here.
+     */
+    private fun reportQuickCopyStored(repairs: List<UnlockRepair>) {
+        if (UnlockRepair.QUICK_COPY_SEALED in repairs || UnlockRepair.QUICK_COPY_MOVED in repairs) {
+            reportPasswordOnly(false)
+        }
     }
 
     /** Whether a copy of the vault key is missing or clearly broken: the only kind that may be sealed again. */
@@ -1539,6 +1629,8 @@ class AuthRepositoryImpl @Inject constructor(
                 vaultKeyCopies.putQuickCopy(changes, sealed)
             }
             save(changes)
+            // PIN unlock is on: not master-password-only.
+            reportPasswordOnly(false)
         }
     }
 
@@ -1794,6 +1886,7 @@ class AuthRepositoryImpl @Inject constructor(
                             save(planned.changes)
                             Log.i(TAG, "Biometric turn-on save done: ${planned.repairs.joinToString { it.name }}")
                             deleteRetiredAlias(planned.retiredAlias)
+                            reportQuickCopyStored(planned.repairs)
                         }
                         // The biometric unlock opens the pair in use alone (unwrapStoredKey).
                         val quickCopySealed = planned?.repairs?.contains(UnlockRepair.QUICK_COPY_SEALED) == true
@@ -1816,6 +1909,8 @@ class AuthRepositoryImpl @Inject constructor(
                             }
                         }
                         if (!settingSaved) error(BIOMETRIC_NOT_ON_MESSAGE)
+                        // Biometric unlock is on: not master-password-only.
+                        reportPasswordOnly(false)
                     } finally {
                         password.fill(' ')
                         secretKey?.fill(0)
@@ -1828,12 +1923,14 @@ class AuthRepositoryImpl @Inject constructor(
      * Turns biometric unlock off: saves the biometric setting as off in the DataStore, under
      * the auth lock, so that it never falls between two steps of another holder, such as the
      * save of a quick copy and of the setting in [enableBiometricUnlock]. The quick copy of the
-     * vault key stays, and nothing else is saved.
+     * vault key stays, and nothing else is saved. Then, still under the lock, it reports whether
+     * the vault is now master-password-only ([reportPasswordOnlyState]).
      */
     override suspend fun disableBiometricUnlock(): AppResult<Unit> = runCatchingResult {
         migrationComplete.await()
         guard.mutex.withLock {
             dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = false }
+            reportPasswordOnlyState()
         }
     }
 
@@ -2147,6 +2244,8 @@ class AuthRepositoryImpl @Inject constructor(
                         password.fill(' ')
                         secretKey?.fill(0)
                     }
+                    // Reached only after the save: whether the vault is now master-password-only.
+                    reportPasswordOnlyState()
                 }
             }
         }
@@ -2160,6 +2259,7 @@ class AuthRepositoryImpl @Inject constructor(
                     .remove(SP_PIN_SALT)
                     .remove(SP_PIN_KDF_VERSION),
             )
+            reportPasswordOnlyState()
         }
     }
 
@@ -2180,6 +2280,8 @@ class AuthRepositoryImpl @Inject constructor(
                 // place: the guard has then undone the clear in memory, so memory and disk
                 // still describe the vault, and its keys must stay to open it.
                 save(AuthChanges().clearAll())
+                // No vault is set up any more: not master-password-only.
+                reportPasswordOnly(false)
                 // Only now that nothing stored refers to them, the Keystore keys go, best
                 // effort: a key left behind wraps nothing. Each delete runs only while no
                 // save has failed in this process. deleteAllVaultKeys also drops the
@@ -2326,6 +2428,8 @@ class AuthRepositoryImpl @Inject constructor(
             // latched, and a clear that fails or is refused deletes no Keystore key.
             guard.requireWritable()
             save(AuthChanges().clearAll())
+            // No vault is set up any more: not master-password-only.
+            reportPasswordOnly(false)
             // The clear above removed the Secret Key rows; their Keystore aliases go
             // only after it reached storage, best effort, and only while no save has
             // failed in this process.

@@ -92,8 +92,9 @@ class SettingsViewModel @Inject constructor(
     init {
         // Idempotent: subsequent reads of [hardwareKeyIsolation] off Security
         // do not re-probe. First entry into Settings -> Security kicks the
-        // background probe; the StateFlow below holds the result for the
-        // lifetime of the process.
+        // background probe; the StateFlow below holds its latest result, which
+        // the probe replaces after each report of the master-password-only
+        // state from AuthRepositoryImpl (HardwareKeyIsolationProbe.refresh).
         hardwareKeyIsolationProbe.start()
     }
 
@@ -101,11 +102,13 @@ class SettingsViewModel @Inject constructor(
     fun clearHighlight() = highlightStore.clear()
 
     /**
-     * Resolved hardware-isolation tier for the vault wrapping key, or `null`
-     * while the background probe is still running. Started [SharingStarted.Eagerly]
-     * so that by the time Security composes, the StateFlow already holds the
-     * latest value the probe has emitted (which is the cached value on every
-     * subsequent visit to Security in the same process).
+     * Resolved hardware-isolation tier for the vault wrapping key, or the
+     * master-password-only status ([HardwareKeyIsolationStatus.passwordOnly]),
+     * or `null` while no probe result is known: before the first probe
+     * finishes, and after a report that changed the master-password-only state
+     * until its probe finishes. Started [SharingStarted.Eagerly] so that by the
+     * time Security composes, the StateFlow already holds the latest value the
+     * probe has emitted.
      */
     val hardwareKeyIsolation: StateFlow<HardwareKeyIsolationStatus?> =
         hardwareKeyIsolationProbe.status

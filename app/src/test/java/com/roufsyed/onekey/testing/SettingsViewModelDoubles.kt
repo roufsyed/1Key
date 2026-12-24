@@ -100,7 +100,7 @@ internal class FakeSettings : AppPreferencesRepository by FakeUnlockSettings() {
  * [timings] for the store of the encryption strength's measured times. [settings] keep the reason
  * of a lock, as the app's settings do. The categories, the encryption strength and the hardware
  * check are there because the view model needs them, and it starts the last two when it is made;
- * no test here looks at them.
+ * a test that looks at the hardware check passes its own as [hardwareKeyIsolationProbe].
  */
 internal fun newSettingsViewModel(
     auth: AuthRepository,
@@ -110,6 +110,7 @@ internal fun newSettingsViewModel(
     scope: CoroutineScope,
     timings: DataStore<Preferences>,
     settings: AppPreferencesRepository = FakeSettings(),
+    hardwareKeyIsolationProbe: HardwareKeyIsolationProbe? = null,
 ): SettingsViewModel {
     val context: Context = RuntimeEnvironment.getApplication()
     val crypto = TestCrypto()
@@ -126,7 +127,7 @@ internal fun newSettingsViewModel(
         lockReasonStore = LockReasonStore(settings, scope),
         authAttemptsStore = AuthAttemptsStore(),
         highlightStore = SettingsHighlightStore(),
-        hardwareKeyIsolationProbe = HardwareKeyIsolationProbe(crypto, scope),
+        hardwareKeyIsolationProbe = hardwareKeyIsolationProbe ?: HardwareKeyIsolationProbe(crypto, scope),
         deviceCapacityDetector = FixedCapacity(context),
         kdfBenchmark = KdfBenchmark(timings),
         kdfMigrator = KdfMigrator(

@@ -79,6 +79,27 @@ private const val MAX_SK_ATTEMPTS = 3
 enum class SecretKeyStorageTier { UNKNOWN, STRONGBOX, TEE, SOFTWARE }
 
 /**
+ * The SK Keystore alias' storage tier before API 31, where its KeyInfo has no security level
+ * and its isInsideSecureHardware ([insideSecureHardware]) is true for StrongBox and TEE alike.
+ * The tier of the hardware isolation probe ([probe]) stands in for it, because the probe also
+ * has the same-process StrongBox hint. While the probe has no result yet, or its result
+ * describes the auth store key ([HardwareKeyIsolationStatus.passwordOnly]), the alias' own
+ * [insideSecureHardware] decides: TEE or SOFTWARE.
+ */
+internal fun secretKeyStorageTierBelowApi31(
+    probe: HardwareKeyIsolationStatus?,
+    insideSecureHardware: Boolean,
+): SecretKeyStorageTier =
+    when (probe?.takeUnless { it.passwordOnly }?.tier) {
+        HardwareKeyIsolationTier.STRONGBOX -> SecretKeyStorageTier.STRONGBOX
+        HardwareKeyIsolationTier.TEE -> SecretKeyStorageTier.TEE
+        HardwareKeyIsolationTier.SOFTWARE -> SecretKeyStorageTier.SOFTWARE
+        null ->
+            if (insideSecureHardware) SecretKeyStorageTier.TEE
+            else SecretKeyStorageTier.SOFTWARE
+    }
+
+/**
  * Top-level state surface emitted to [com.roufsyed.onekey.feature.settings.presentation.screen.SettingsSecretKeyScreen].
  * Carries everything the screen needs to render its three states (off,
  * pending-kit, fully-enabled) without re-reading the wrapper or auth prefs.
@@ -407,7 +428,9 @@ class SecretKeySettingsViewModel @Inject constructor(
      * Resolves the SK Keystore alias' storage tier. Uses [KeyInfo] +
      * SecurityLevel on API 31+ and falls back to a "TEE or STRONGBOX based
      * on the HW isolation probe" heuristic on older versions where the SK
-     * alias may not advertise its tier independently.
+     * alias may not advertise its tier independently
+     * ([secretKeyStorageTierBelowApi31]; not while the vault is
+     * master-password-only).
      *
      * On any error (alias missing despite SP flag, exception reading
      * KeyInfo), returns [SecretKeyStorageTier.UNKNOWN] so the screen's
@@ -480,15 +503,14 @@ class SecretKeySettingsViewModel @Inject constructor(
                 // settings screen mounts. If the probe has not finished
                 // yet (status == null), fall back to the legacy boolean
                 // - better to claim TEE than show "Checking..." on a
-                // tier the probe could not classify in time.
-                when (hardwareKeyIsolationProbe.status.value?.tier) {
-                    HardwareKeyIsolationTier.STRONGBOX -> SecretKeyStorageTier.STRONGBOX
-                    HardwareKeyIsolationTier.TEE -> SecretKeyStorageTier.TEE
-                    HardwareKeyIsolationTier.SOFTWARE -> SecretKeyStorageTier.SOFTWARE
-                    null ->
-                        if (keyInfo.isInsideSecureHardware) SecretKeyStorageTier.TEE
-                        else SecretKeyStorageTier.SOFTWARE
-                }
+                // tier the probe could not classify in time. While the
+                // vault is master-password-only, the probe's tier is that
+                // of the auth store key, so the legacy boolean decides
+                // then too.
+                secretKeyStorageTierBelowApi31(
+                    hardwareKeyIsolationProbe.status.value,
+                    keyInfo.isInsideSecureHardware,
+                )
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Could not resolve SK storage tier", t)
