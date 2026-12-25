@@ -353,6 +353,7 @@ class VaultSnapshotStoreTest {
         override suspend fun purgeOlderThan(cutoff: Long): Int = error("unused")
         override fun observeCountForTag(tag: String): Flow<Int> = error("unused")
         override fun observeFavoriteCount(): Flow<Int> = error("unused")
+        override fun observeUncategorisedCount(): Flow<Int> = error("unused")
         override fun observeRecycleBinCount(): Flow<Int> = error("unused")
         override suspend fun getAll(): List<CredentialEntity> = error("unused")
         override suspend fun getLegacyCipherBatch(limit: Int): List<CredentialEntity> = error("unused")

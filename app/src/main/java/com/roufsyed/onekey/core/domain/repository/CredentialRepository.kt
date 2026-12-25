@@ -54,6 +54,8 @@ interface CredentialRepository {
     fun observeCount(): Flow<Int>
     fun observeCountForTag(tag: String): Flow<Int>
     fun observeFavoriteCount(): Flow<Int>
+    /** Active entries with no category, for the home screen's Uncategorised row. */
+    fun observeUncategorisedCount(): Flow<Int>
     fun observeFavorites(): Flow<List<Credential>>
 
     /**

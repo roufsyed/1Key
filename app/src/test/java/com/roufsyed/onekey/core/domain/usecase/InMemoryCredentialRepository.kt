@@ -142,6 +142,7 @@ class InMemoryCredentialRepository(initial: List<Credential> = emptyList()) : Cr
     override fun observeCount(): Flow<Int> = flowOf(active().size)
     override fun observeCountForTag(tag: String): Flow<Int> = flowOf(active().count { tag in it.tags })
     override fun observeFavoriteCount(): Flow<Int> = flowOf(active().count { it.isFavorite })
+    override fun observeUncategorisedCount(): Flow<Int> = flowOf(active().count { it.tags.isEmpty() })
     override fun observeFavorites(): Flow<List<Credential>> = flowOf(active().filter { it.isFavorite })
     override fun observeCredentials(query: String, tag: String, sortOrder: CredentialSortOrder): Flow<List<Credential>> =
         flowOf(active())

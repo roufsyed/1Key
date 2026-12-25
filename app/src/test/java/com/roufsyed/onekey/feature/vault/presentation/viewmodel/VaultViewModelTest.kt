@@ -64,6 +64,9 @@ import org.robolectric.annotation.Config
  *  - vault lock mid-search drops the SearchState back to Idle and preserves
  *    the query so the user doesn't have to retype after re-unlock.
  *
+ * Also locks [VaultViewModel.uncategorisedCount], the count of the home
+ * screen's Uncategorised row, to the repository's count.
+ *
  * Robolectric is needed for `application = Application::class` to bypass
  * HiltAndroidApp's eager EncryptedSharedPreferences provisioning, which
  * Robolectric's shadow KeyStore cannot resolve.
@@ -315,6 +318,20 @@ class VaultViewModelTest {
         assertEquals(1, r.credentials.size)
     }
 
+    @Test fun uncategorisedCount_follows_the_repository_count() = runTest(testDispatcher) {
+        val vm = buildVm()
+        advanceUntilIdle()
+        assertEquals(0, vm.uncategorisedCount.value)
+
+        repo.uncategorisedCount.value = 3
+        advanceUntilIdle()
+        assertEquals(3, vm.uncategorisedCount.value)
+
+        repo.uncategorisedCount.value = 0
+        advanceUntilIdle()
+        assertEquals(0, vm.uncategorisedCount.value)
+    }
+
     /**
      * Builds the VM and primes a long-lived subscriber on [scope] so the
      * `WhileSubscribed(5_000)` upstream in `searchResults` stays active for
@@ -352,8 +369,11 @@ class VaultViewModelTest {
     }
 
     private class FakeCredentialRepository : CredentialRepository {
+        val uncategorisedCount = MutableStateFlow(0)
+
         override fun observeCount(): Flow<Int> = flowOf(0)
         override fun observeFavoriteCount(): Flow<Int> = flowOf(0)
+        override fun observeUncategorisedCount(): Flow<Int> = uncategorisedCount
         override fun observeRecycleBinCount(): Flow<Int> = flowOf(0)
         override fun observeCountForTag(tag: String): Flow<Int> = flowOf(0)
 

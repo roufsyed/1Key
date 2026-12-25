@@ -27,6 +27,7 @@ import com.roufsyed.onekey.core.domain.usecase.DeleteCredentialUseCase
 import com.roufsyed.onekey.core.domain.usecase.HardDeleteCredentialUseCase
 import com.roufsyed.onekey.feature.vault.presentation.screen.TAG_ALL
 import com.roufsyed.onekey.feature.vault.presentation.screen.TAG_FAVORITES
+import com.roufsyed.onekey.feature.vault.presentation.screen.TAG_UNCATEGORISED
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -175,6 +176,57 @@ class TaggedCredentialListViewModelTest {
         assertEquals("Banking", vm.displayName)
     }
 
+    @Test fun TAG_UNCATEGORISED_routing_lists_only_credentials_with_no_category() = runTest(testDispatcher) {
+        snapshot.value = SnapshotState.Loaded(
+            listOf(
+                snap("1", "A"),
+                snap("2", "B", tags = listOf("Login")),
+                snap("3", "C", isFavorite = true),
+                snap("4", "D", tags = listOf("Work", "Login")),
+                // A blank name is still a category name: not uncategorised.
+                snap("5", "E", tags = listOf("")),
+            ),
+        )
+        val vm = buildVm(tag = TAG_UNCATEGORISED)
+        keepAlive(vm)
+        advanceUntilIdle()
+        val ids = (vm.listState.value as CredentialListState.Loaded).credentials.map { it.id }.toSet()
+        assertEquals(setOf("1", "3"), ids)
+    }
+
+    @Test fun TAG_UNCATEGORISED_follows_the_categories_of_each_credential() = runTest(testDispatcher) {
+        snapshot.value = SnapshotState.Loaded(
+            listOf(snap("1", "A"), snap("2", "B", tags = listOf("Work"))),
+        )
+        val vm = buildVm(tag = TAG_UNCATEGORISED)
+        keepAlive(vm)
+        advanceUntilIdle()
+        assertEquals(listOf("1"), (vm.listState.value as CredentialListState.Loaded).credentials.map { it.id })
+
+        // "1" gets a category, and "2" loses its last one.
+        snapshot.value = SnapshotState.Loaded(
+            listOf(snap("1", "A", tags = listOf("Login")), snap("2", "B")),
+        )
+        advanceUntilIdle()
+        assertEquals(listOf("2"), (vm.listState.value as CredentialListState.Loaded).credentials.map { it.id })
+    }
+
+    @Test fun displayName_Uncategorised_for_TAG_UNCATEGORISED() {
+        val vm = buildVm(tag = TAG_UNCATEGORISED)
+        assertEquals("Uncategorised", vm.displayName)
+    }
+
+    @Test fun a_category_named_Uncategorised_is_an_ordinary_category() = runTest(testDispatcher) {
+        snapshot.value = SnapshotState.Loaded(
+            listOf(snap("1", "A"), snap("2", "B", tags = listOf("Uncategorised"))),
+        )
+        val vm = buildVm(tag = "Uncategorised")
+        keepAlive(vm)
+        advanceUntilIdle()
+        assertEquals("Uncategorised", vm.displayName)
+        assertEquals(listOf("2"), (vm.listState.value as CredentialListState.Loaded).credentials.map { it.id })
+    }
+
     // ── search ──────────────────────────────────────────────────────────────
 
     @Test fun search_filters_title_case_insensitive() = runTest(testDispatcher) {
@@ -206,6 +258,24 @@ class TaggedCredentialListViewModelTest {
         vm.setSearchQuery("recovery")
         advanceUntilIdle()
         assertEquals(listOf("2"), (vm.listState.value as CredentialListState.Loaded).credentials.map { it.id })
+    }
+
+    @Test fun search_stays_inside_TAG_UNCATEGORISED() = runTest(testDispatcher) {
+        snapshot.value = SnapshotState.Loaded(
+            listOf(
+                snap("1", "GitHub"),
+                snap("2", "Gmail", tags = listOf("Email Account")),
+                snap("3", "Twitter"),
+            ),
+        )
+        notesSearch.hits["g"] = setOf("2", "3")
+        val vm = buildVm(tag = TAG_UNCATEGORISED)
+        keepAlive(vm)
+        vm.setSearchQuery("g")
+        advanceUntilIdle()
+        // "2" matches by its title and its notes but has a category; "3" matches by its notes.
+        val ids = (vm.listState.value as CredentialListState.Loaded).credentials.map { it.id }.toSet()
+        assertEquals(setOf("1", "3"), ids)
     }
 
     @Test fun search_matches_username_and_url_as_well_as_title() = runTest(testDispatcher) {
@@ -561,6 +631,7 @@ class TaggedCredentialListViewModelTest {
         override fun observeCount(): Flow<Int> = flowOf(0)
         override fun observeCountForTag(tag: String): Flow<Int> = flowOf(0)
         override fun observeFavoriteCount(): Flow<Int> = flowOf(0)
+        override fun observeUncategorisedCount(): Flow<Int> = flowOf(0)
         override fun observeFavorites(): Flow<List<Credential>> = flowOf(emptyList())
         override fun observeCredentials(query: String, tag: String, sortOrder: CredentialSortOrder): Flow<List<Credential>> = flowOf(emptyList())
         override fun observeFavoritesSorted(sortOrder: CredentialSortOrder): Flow<List<Credential>> = flowOf(emptyList())

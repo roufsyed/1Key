@@ -455,6 +455,7 @@ class FavouritesViewModelTest {
         override fun observeCount(): Flow<Int> = flowOf(0)
         override fun observeCountForTag(tag: String): Flow<Int> = flowOf(0)
         override fun observeFavoriteCount(): Flow<Int> = flowOf(0)
+        override fun observeUncategorisedCount(): Flow<Int> = flowOf(0)
         override fun observeFavorites(): Flow<List<Credential>> = flowOf(emptyList())
         override fun observeCredentials(query: String, tag: String, sortOrder: CredentialSortOrder): Flow<List<Credential>> = flowOf(emptyList())
         override fun observeFavoritesSorted(sortOrder: CredentialSortOrder): Flow<List<Credential>> = flowOf(emptyList())

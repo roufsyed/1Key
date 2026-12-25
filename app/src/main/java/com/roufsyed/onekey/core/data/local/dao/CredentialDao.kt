@@ -76,6 +76,14 @@ interface CredentialDao {
     @Query("SELECT COUNT(*) FROM credentials WHERE deleted_at IS NULL AND is_favorite = 1")
     fun observeFavoriteCount(): Flow<Int>
 
+    /**
+     * Active entries with no category. `tags` is NOT NULL and every write of it goes
+     * through Converters.fromStringList, whose Gson stores an empty list as exactly `[]`,
+     * so `[]` is the only stored form of an empty category list.
+     */
+    @Query("SELECT COUNT(*) FROM credentials WHERE deleted_at IS NULL AND tags = '[]'")
+    fun observeUncategorisedCount(): Flow<Int>
+
     @Query("SELECT COUNT(*) FROM credentials WHERE deleted_at IS NOT NULL")
     fun observeRecycleBinCount(): Flow<Int>
 

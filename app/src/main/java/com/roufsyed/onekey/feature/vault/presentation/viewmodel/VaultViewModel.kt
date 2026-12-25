@@ -96,6 +96,9 @@ class VaultViewModel @Inject constructor(
     val favoriteCount: StateFlow<Int> = credentialRepository.observeFavoriteCount()
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
+    val uncategorisedCount: StateFlow<Int> = credentialRepository.observeUncategorisedCount()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
     val recycleBinCount: StateFlow<Int> = credentialRepository.observeRecycleBinCount()
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 

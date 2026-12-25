@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import com.roufsyed.onekey.core.presentation.theme.FavoriteIcon
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.LabelOff
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -78,9 +79,9 @@ fun TaggedCredentialListScreen(
 
     var showSortMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
-    // Bottom-sheet picker only fires for the meta-tags (TAG_ALL / TAG_FAVORITES) where
-    // there's no implicit credential type. Default and custom tags route directly via
-    // resolveAddTarget below - no sheet, no extra tap.
+    // Bottom-sheet picker only fires for the meta-tags (TAG_ALL / TAG_FAVORITES /
+    // TAG_UNCATEGORISED) where there's no implicit credential type. Default and custom
+    // tags route directly in the + button's onClick below - no sheet, no extra tap.
     var showAddSheet by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val lazyListState = rememberLazyListState()
@@ -325,7 +326,7 @@ fun TaggedCredentialListScreen(
                 FloatingActionButton(
                     onClick = {
                         when (val raw = viewModel.rawTag) {
-                            TAG_ALL, TAG_FAVORITES -> showAddSheet = true
+                            TAG_ALL, TAG_FAVORITES, TAG_UNCATEGORISED -> showAddSheet = true
                             else -> {
                                 // Default tag whose name matches a CredentialType displayName
                                 // (Login / Bank Account / ...) -> use that type. Custom tag with
@@ -392,7 +393,13 @@ fun TaggedCredentialListScreen(
                             EmptyVaultState(
                                 title = title,
                                 subtitle = subtitle,
-                                icon = tagIcon(viewModel.displayName),
+                                // Chosen by the route, not the name, so a category of the
+                                // user's named "Uncategorised" keeps the category icon.
+                                icon = if (viewModel.rawTag == TAG_UNCATEGORISED) {
+                                    Icons.AutoMirrored.Filled.LabelOff
+                                } else {
+                                    tagIcon(viewModel.displayName)
+                                },
                             )
                         }
                     } else {
@@ -597,6 +604,8 @@ private fun emptyTagCopy(rawTag: String, displayName: String): Pair<String, Stri
         "Add your first credential from the home screen - tap the + button to get started."
     TAG_FAVORITES -> "No favourites yet" to
         "Tap the heart on any credential to keep it within easy reach here."
+    TAG_UNCATEGORISED -> "No uncategorised credentials" to
+        "Credentials without a category will show up here."
     else -> "No credentials in $displayName" to
         "When you add a credential to this category, it'll show up here."
 }

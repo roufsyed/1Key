@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import com.roufsyed.onekey.core.presentation.theme.FavoriteIcons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Label
+import androidx.compose.material.icons.automirrored.filled.LabelOff
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import com.roufsyed.onekey.core.presentation.util.oneKeyTopBarColors
@@ -39,6 +40,9 @@ import kotlinx.coroutines.delay
 // Sentinel used to signal "show all credentials" to TaggedCredentialListScreen.
 const val TAG_ALL = "_all"
 const val TAG_FAVORITES = "_favorites"
+// Sentinel for the credentials with no category at all. Not a real category: the app
+// never writes it to the database.
+const val TAG_UNCATEGORISED = "_uncategorised"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,6 +58,7 @@ fun VaultScreen(
     val passkeyIds by passkeyBadges.credentialIdsWithPasskeys.collectAsStateWithLifecycle()
     val totalCount by viewModel.totalCount.collectAsStateWithLifecycle()
     val favoriteCount by viewModel.favoriteCount.collectAsStateWithLifecycle()
+    val uncategorisedCount by viewModel.uncategorisedCount.collectAsStateWithLifecycle()
     val recycleBinCount by viewModel.recycleBinCount.collectAsStateWithLifecycle()
     val isRecycleBinEnabled by viewModel.isRecycleBinEnabled.collectAsStateWithLifecycle()
     val isVaultFooterVisible by viewModel.isVaultFooterVisible.collectAsStateWithLifecycle()
@@ -233,6 +238,21 @@ fun VaultScreen(
                     )
                 }
 
+                // ── Uncategorised ─────────────────────────────────────────────────
+                // Credentials with no category, worked out from the credentials like All
+                // Items and Favorites. Shown only while there are some. The key is the
+                // sentinel, which a category name does not realistically take.
+                if (uncategorisedCount > 0) {
+                    item(key = TAG_UNCATEGORISED) {
+                        TagRow(
+                            icon = Icons.AutoMirrored.Filled.LabelOff,
+                            name = "Uncategorised",
+                            count = uncategorisedCount,
+                            onClick = { onTagClick(TAG_UNCATEGORISED) },
+                        )
+                    }
+                }
+
                 // ── Recycle bin ───────────────────────────────────────────────────
                 // Render when the bin is enabled, OR when items still live in it after
                 // the user disabled the toggle - the disable-confirmation dialog promises
@@ -277,8 +297,8 @@ fun VaultScreen(
 
 /**
  * Shared "What are you saving?" type-picker sheet. Used by Vault home and the tagged-list
- * screen's TAG_ALL / TAG_FAVORITES branches - anywhere there's no implicit credential type
- * from the surrounding context.
+ * screen's TAG_ALL / TAG_FAVORITES / TAG_UNCATEGORISED branches - anywhere there's no
+ * implicit credential type from the surrounding context.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

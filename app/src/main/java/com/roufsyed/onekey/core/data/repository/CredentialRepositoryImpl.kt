@@ -37,6 +37,9 @@ class CredentialRepositoryImpl @Inject constructor(
     private val favoriteCountFlow: StateFlow<Int> =
         dao.observeFavoriteCount().stateIn(appScope, SharingStarted.Eagerly, 0)
 
+    private val uncategorisedCountFlow: StateFlow<Int> =
+        dao.observeUncategorisedCount().stateIn(appScope, SharingStarted.Eagerly, 0)
+
     // Gate every flow that calls toDomain() on the vault unlock state.
     //
     // For LIST-shaped flows we emit `emptyList()` on lock - the list screen
@@ -164,6 +167,8 @@ class CredentialRepositoryImpl @Inject constructor(
         dao.observeCountForTag(tag).distinctUntilChanged()
 
     override fun observeFavoriteCount(): Flow<Int> = favoriteCountFlow
+
+    override fun observeUncategorisedCount(): Flow<Int> = uncategorisedCountFlow
 
     override fun observeFavorites(): Flow<List<Credential>> =
         keyHolder.isUnlocked.flatMapLatest { unlocked ->

@@ -19,6 +19,7 @@ import com.roufsyed.onekey.core.domain.usecase.HardDeleteCredentialUseCase
 import com.roufsyed.onekey.core.domain.usecase.RestoreFromRecycleBinUseCase
 import com.roufsyed.onekey.feature.vault.presentation.screen.TAG_ALL
 import com.roufsyed.onekey.feature.vault.presentation.screen.TAG_FAVORITES
+import com.roufsyed.onekey.feature.vault.presentation.screen.TAG_UNCATEGORISED
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -69,6 +70,7 @@ sealed class CredentialListEvent {
  *
  *  - `TAG_ALL` or empty string : no filter (entire active vault).
  *  - `TAG_FAVORITES`           : `c.isFavorite` predicate.
+ *  - `TAG_UNCATEGORISED`       : `c.tags.isEmpty()` predicate (no category at all).
  *  - any other string          : exact-match `rawTag in c.tags`. Exact-equal
  *    via [List.contains] is strictly safer than the legacy SQL JSON-LIKE
  *    pattern (no chance a tag "Bank" picks up a credential tagged "Banking").
@@ -100,16 +102,18 @@ class TaggedCredentialListViewModel @Inject constructor(
     val rawTag: String = savedStateHandle.get<String>("tagName") ?: ""
 
     val displayName: String = when (rawTag) {
-        TAG_ALL       -> "All Items"
-        TAG_FAVORITES -> "Favorites"
-        else          -> rawTag
+        TAG_ALL           -> "All Items"
+        TAG_FAVORITES     -> "Favorites"
+        TAG_UNCATEGORISED -> "Uncategorised"
+        else              -> rawTag
     }
 
     /** Built once at construction so the combine pipeline does not re-resolve. */
     private val tagPredicate: (SnapshotCredential) -> Boolean = when (rawTag) {
-        TAG_FAVORITES -> { c -> c.isFavorite }
-        TAG_ALL, ""   -> { _ -> true }
-        else          -> { c -> rawTag in c.tags }
+        TAG_FAVORITES     -> { c -> c.isFavorite }
+        TAG_UNCATEGORISED -> { c -> c.tags.isEmpty() }
+        TAG_ALL, ""       -> { _ -> true }
+        else              -> { c -> rawTag in c.tags }
     }
 
     val isRecycleBinEnabled: StateFlow<Boolean> = appPrefs.isRecycleBinEnabled()
