@@ -229,7 +229,8 @@ fun VaultScreen(
                 }
 
                 // ── Tag rows ──────────────────────────────────────────────────────
-                items(items = tagCounts, key = { it.tag.name }) { tagWithCount ->
+                // The prefix stops a category named like a fixed row's key from crashing the list.
+                items(items = tagCounts, key = { "tag:${it.tag.name}" }) { tagWithCount ->
                     TagRow(
                         icon = tagIcon(tagWithCount.tag.name),
                         name = tagWithCount.tag.name,
@@ -241,7 +242,7 @@ fun VaultScreen(
                 // ── Uncategorised ─────────────────────────────────────────────────
                 // Credentials with no category, worked out from the credentials like All
                 // Items and Favorites. Shown only while there are some. The key is the
-                // sentinel, which a category name does not realistically take.
+                // sentinel, which no category can take: the category rows' keys carry a prefix.
                 if (uncategorisedCount > 0) {
                     item(key = TAG_UNCATEGORISED) {
                         TagRow(

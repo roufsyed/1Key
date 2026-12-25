@@ -6,6 +6,7 @@ import android.view.WindowManager
 import android.view.autofill.AutofillManager
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -1078,8 +1079,9 @@ private fun CredentialRow(
  * snapshot is in [AutofillUnlockViewModel.SearchState.Bypassed] state so the
  * user can't toggle a filter against a search surface that isn't running.
  */
+@VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
 @Composable
-private fun TagChipRow(
+internal fun TagChipRow(
     tags: List<com.roufsyed.onekey.core.domain.model.TagWithCount>,
     selected: String?,
     onSelect: (String?) -> Unit,
@@ -1098,7 +1100,8 @@ private fun TagChipRow(
                 colors = FilterChipDefaults.filterChipColors(),
             )
         }
-        items(tags, key = { it.tag.name }) { tagWithCount ->
+        // The prefix stops a category named like the All chip's key from crashing the row.
+        items(tags, key = { "tag:${it.tag.name}" }) { tagWithCount ->
             val isActive = selected == tagWithCount.tag.name
             FilterChip(
                 selected = isActive,
