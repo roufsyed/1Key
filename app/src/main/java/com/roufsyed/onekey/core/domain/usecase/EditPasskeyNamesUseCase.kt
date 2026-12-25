@@ -58,9 +58,10 @@ data class PasskeyNames(
  * This name as it is saved: every line break replaced by a space, then
  * trimmed. A single-line text field still accepts a line break that is pasted
  * or committed by the keyboard. The line breaks are Unicode's: LF, VT, FF, CR,
- * NEL, LS and PS, with CR LF counted as one.
+ * NEL, LS and PS, with CR LF counted as one. Combine saves the label of a
+ * value it keeps as a custom field the same way.
  */
-private fun String.asSavedName(): String {
+internal fun String.asSavedName(): String {
     val crLfJoined = replace("\r\n", " ")
     return buildString(crLfJoined.length) {
         for (c in crLfJoined) append(if (c in LINE_BREAKS) ' ' else c)

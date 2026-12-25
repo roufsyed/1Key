@@ -12,6 +12,8 @@ import com.roufsyed.onekey.core.domain.combine.CombineChoices
 import com.roufsyed.onekey.core.domain.combine.CombineEligibility
 import com.roufsyed.onekey.core.domain.combine.CombinePlan
 import com.roufsyed.onekey.core.domain.combine.CombineResolution
+import com.roufsyed.onekey.core.domain.combine.KeepOtherQuestion
+import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.WebsiteChoice
 import com.roufsyed.onekey.core.domain.combine.resolve
@@ -85,6 +87,13 @@ data class ReviewState(
     val plan: CombinePlan? = null,
     val resolution: CombineResolution? = null,
     val choices: CombineChoices = CombineChoices(),
+    /**
+     * The labels typed for the values the ticks keep as custom fields. A field
+     * without one has its start label ([KeptField.startLabel]). A lock empties
+     * them, as typed text, and another answer to a question empties that
+     * question's labels: they named the value the earlier answer did not keep.
+     */
+    val labels: Map<KeptField, String> = emptyMap(),
     val revision: EntryRevision? = null,
     /** How long the recycle bin keeps the other entry, read when the review was shown. */
     val retention: RecycleBinRetention = RecycleBinRetention.DAYS_30,
@@ -206,6 +215,27 @@ class CombineViewModel @Inject constructor(
         if (plan.twoFaDecision?.option(side)?.selectable == true) choices.withTwoFa(side) else choices
     }
 
+    /**
+     * Ticks or unticks also keeping [question]'s value not chosen, as a custom
+     * field. A box can be ticked only while its question offers a value that
+     * fits in the entry; a ticked box can always be unticked.
+     */
+    fun keepOther(question: KeepOtherQuestion, keep: Boolean) = answer(question.reviewQuestion) { plan, choices ->
+        val allowed = !keep || resolve(plan, choices).keepOther[question]?.fits == true
+        if (allowed) choices.withKeepOther(question, keep) else choices
+    }
+
+    /** The label typed for [field], a value a tick keeps as a custom field. */
+    fun setKeptLabel(field: KeptField, label: String) {
+        _state.update { state ->
+            val review = state.review
+            val plan = review?.plan
+            if (state.step != CombineStep.Review || plan == null) return@update state
+            val labels = review.labels + (field to label)
+            state.copy(review = review.copy(labels = labels, resolution = resolve(plan, review.choices, labels)))
+        }
+    }
+
     /** Starts the combine when the review allows it. A second tap does nothing. */
     fun combine() {
         val current = _state.value
@@ -213,11 +243,12 @@ class CombineViewModel @Inject constructor(
         val plan = review.plan ?: return
         if (current.step != CombineStep.Review || review.resolution?.result == null) return
         val choices = review.choices
+        val labels = review.labels
         _state.update { it.copy(step = CombineStep.Committing) }
         val outcome = CompletableDeferred<CombineOutcome>()
         appScope.launch {
             val result = try {
-                combineEntries.commit(plan, choices)
+                combineEntries.commit(plan, choices, labels)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -256,10 +287,13 @@ class CombineViewModel @Inject constructor(
             val plan = review?.plan
             if (state.step != CombineStep.Review || plan == null) return@update state
             val choices = change(plan, review.choices)
+            // Another answer keeps another value as a custom field, so its label is set again.
+            val labels = review.labels - answersChanged(review.choices, choices).flatMap { it.fields }
             state.copy(
                 review = review.copy(
                     choices = choices,
-                    resolution = resolve(plan, choices),
+                    labels = labels,
+                    resolution = resolve(plan, choices, labels),
                     cleared = review.cleared - setOfNotNull(question),
                 ),
             )
@@ -297,8 +331,9 @@ class CombineViewModel @Inject constructor(
             state.copy(
                 review = review.copy(
                     plan = plan,
-                    resolution = resolve(plan, carried.choices),
+                    resolution = resolve(plan, carried.choices, carried.labels),
                     choices = carried.choices,
+                    labels = carried.labels,
                     revision = plan.source.revision,
                     retention = retention,
                     cleared = carried.cleared,
@@ -313,7 +348,8 @@ class CombineViewModel @Inject constructor(
         loadJob?.cancel()
         // A close the screen has not taken yet waits for unlock, so nothing navigates while locked.
         if (closeEvents.tryReceive().isSuccess) closeAfterUnlock = true
-        _state.update { state -> state.copy(review = state.review?.copy(plan = null, resolution = null)) }
+        // The typed labels go too; the ticks name questions only and stay.
+        _state.update { state -> state.copy(review = state.review?.copy(plan = null, resolution = null, labels = emptyMap())) }
     }
 
     private fun reloadAfterUnlock() {
@@ -376,7 +412,12 @@ class CombineViewModel @Inject constructor(
     }
 }
 
-internal class CarriedChoices(val choices: CombineChoices, val cleared: Set<ReviewQuestion>, val notice: String?)
+internal class CarriedChoices(
+    val choices: CombineChoices,
+    val cleared: Set<ReviewQuestion>,
+    val notice: String?,
+    val labels: Map<KeptField, String>,
+)
 
 /**
  * The choices to keep on a newly read [plan]. Unchanged entries keep every
@@ -384,7 +425,9 @@ internal class CarriedChoices(val choices: CombineChoices, val cleared: Set<Revi
  * between are unchanged, and the rest are cleared and flagged; without the
  * old values (a lock dropped them) every choice is cleared. A website answer
  * and its confirmation were given for one password on one website, so they
- * go whenever either entry's password or website changed.
+ * go whenever either entry's password or website changed. A tick to keep the
+ * value not chosen, and the labels typed for it, go with its question's
+ * answer: they were given for the value that answer leaves.
  */
 internal fun carryChoices(
     review: ReviewState,
@@ -393,38 +436,65 @@ internal fun carryChoices(
     reason: CombineViewModel.LoadReason,
 ): CarriedChoices {
     val old = review.choices
-    if (review.revision == null || reason == CombineViewModel.LoadReason.FIRST) return CarriedChoices(CombineChoices(), emptySet(), null)
-    if (plan.source.revision == review.revision) return CarriedChoices(old, review.cleared, review.notice)
+    if (review.revision == null || reason == CombineViewModel.LoadReason.FIRST) {
+        return CarriedChoices(CombineChoices(), emptySet(), null, emptyMap())
+    }
+    if (plan.source.revision == review.revision) return CarriedChoices(old, review.cleared, review.notice, review.labels)
     if (previous == null) {
         val cleared = answered(old)
         val notice = if (reason == CombineViewModel.LoadReason.UNLOCK) CombineViewModel.CHANGED_WHILE_LOCKED else null
-        return CarriedChoices(CombineChoices(), review.cleared + cleared, notice)
+        return CarriedChoices(CombineChoices(), review.cleared + cleared, notice, emptyMap())
     }
     val cleared = mutableSetOf<ReviewQuestion>()
     val titleKept = titleValues(previous) == titleValues(plan)
-    if (!titleKept && plan.titleDecision != null && old.title != Side.SURVIVOR) cleared += ReviewQuestion.TITLE
+    // The title starts answered, so its tick can be the only choice made there.
+    val titleChosen = old.title != Side.SURVIVOR || KeepOtherQuestion.TITLE in old.keepOther
+    if (!titleKept && plan.titleDecision != null && titleChosen) cleared += ReviewQuestion.TITLE
     val signInKept = signInValues(previous) == signInValues(plan)
     if (!signInKept && old.signIn != null) cleared += ReviewQuestion.SIGN_IN
     val websiteKept = websiteValues(previous) == websiteValues(plan)
     if (!websiteKept && old.website != null) cleared += ReviewQuestion.WEBSITE
     val twoFaKept = twoFaValues(previous) == twoFaValues(plan)
     if (!twoFaKept && old.twoFa != null) cleared += ReviewQuestion.TWO_FA
+    val keptQuestions = setOfNotNull(
+        KeepOtherQuestion.TITLE.takeIf { titleKept },
+        KeepOtherQuestion.SIGN_IN.takeIf { signInKept },
+        KeepOtherQuestion.WEBSITE.takeIf { websiteKept },
+    )
     val choices = CombineChoices(
         title = if (titleKept) old.title else Side.SURVIVOR,
         signIn = old.signIn.takeIf { signInKept },
         website = old.website.takeIf { websiteKept },
         twoFa = old.twoFa.takeIf { twoFaKept },
         confirmedSite = old.confirmedSite.takeIf { websiteKept && signInKept },
+        keepOther = old.keepOther intersect keptQuestions,
     )
-    return CarriedChoices(choices, review.cleared + cleared, null)
+    val labels = review.labels.filterKeys { field -> keptQuestions.any { field in it.fields } }
+    return CarriedChoices(choices, review.cleared + cleared, null, labels)
 }
 
 private fun answered(choices: CombineChoices): Set<ReviewQuestion> = buildSet {
-    if (choices.title != Side.SURVIVOR) add(ReviewQuestion.TITLE)
+    // A tick needs an answer, and only the title starts answered.
+    if (choices.title != Side.SURVIVOR || KeepOtherQuestion.TITLE in choices.keepOther) add(ReviewQuestion.TITLE)
     if (choices.signIn != null) add(ReviewQuestion.SIGN_IN)
     if (choices.website != null) add(ReviewQuestion.WEBSITE)
     if (choices.twoFa != null) add(ReviewQuestion.TWO_FA)
 }
+
+/** The questions that can keep a value, whose answers differ between [old] and [new]. */
+private fun answersChanged(old: CombineChoices, new: CombineChoices): List<KeepOtherQuestion> = listOfNotNull(
+    KeepOtherQuestion.TITLE.takeIf { old.title != new.title },
+    KeepOtherQuestion.SIGN_IN.takeIf { old.signIn != new.signIn },
+    KeepOtherQuestion.WEBSITE.takeIf { old.website != new.website },
+)
+
+/** The review question a tick sits under, whose "This changed" flag it answers. */
+private val KeepOtherQuestion.reviewQuestion: ReviewQuestion
+    get() = when (this) {
+        KeepOtherQuestion.TITLE -> ReviewQuestion.TITLE
+        KeepOtherQuestion.SIGN_IN -> ReviewQuestion.SIGN_IN
+        KeepOtherQuestion.WEBSITE -> ReviewQuestion.WEBSITE
+    }
 
 private fun titleValues(plan: CombinePlan) = plan.titleDecision?.let { it.survivorTitle to it.absorbedTitle }
 

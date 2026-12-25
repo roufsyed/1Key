@@ -6,8 +6,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -143,6 +145,13 @@ fun CombineScreen(
                         onWebsite = viewModel::chooseWebsite,
                         onConfirmSite = viewModel::confirmSite,
                         onTwoFa = viewModel::chooseTwoFa,
+                        onKeepOther = viewModel::keepOther,
+                        onKeptLabel = viewModel::setKeptLabel,
+                        // Edge to edge, the keyboard covers the review instead of resizing it. This pads the
+                        // review by the keyboard's height less the bottom bar, so it ends at or above the
+                        // keyboard's top and its scroll keeps a focused label box in view. Without a keyboard
+                        // it adds nothing.
+                        modifier = Modifier.consumeWindowInsets(padding).imePadding(),
                     )
                 }
                 CombineStep.Done -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }

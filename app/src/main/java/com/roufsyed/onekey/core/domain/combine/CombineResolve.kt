@@ -7,13 +7,13 @@ import com.roufsyed.onekey.core.domain.usecase.newlyBindsPassword
 import com.roufsyed.onekey.core.domain.usecase.siteOf
 
 /**
- * The user's answers on the review. They name sides, never values, so a
- * view model can keep them while the vault is locked. On a new plan they
- * mean the same only when neither entry changed (equal revisions). After a
- * change, clear the website answer and the confirmation when either entry's
- * password or website changed: they were given for one password on one
- * website. Change them through the `with` functions, which reset what a
- * change makes stale.
+ * The user's answers on the review. They name sides and questions, never
+ * values, so a view model can keep them while the vault is locked. On a new
+ * plan they mean the same only when neither entry changed (equal revisions).
+ * After a change, clear the website answer and the confirmation when either
+ * entry's password or website changed: they were given for one password on
+ * one website. Clear a tick when the values of its question changed. Change
+ * them through the `with` functions, which reset what a change makes stale.
  */
 data class CombineChoices(
     /** The survivor's title is preselected. */
@@ -23,6 +23,12 @@ data class CombineChoices(
     val twoFa: Side? = null,
     /** The sign-in and website the user confirmed [SiteConsent] for. It counts only while both are still chosen. */
     val confirmedSite: ConfirmedSite? = null,
+    /**
+     * The questions whose value not chosen is also kept, as a custom field. A
+     * tick stays when its answer changes, and keeps something only while its
+     * question has an offer ([CombineResolution.keepOther]).
+     */
+    val keepOther: Set<KeepOtherQuestion> = emptySet(),
 ) {
     fun withTitle(side: Side): CombineChoices = copy(title = side)
 
@@ -49,6 +55,9 @@ data class CombineChoices(
 
     fun withSiteConfirmed(confirmed: Boolean): CombineChoices =
         copy(confirmedSite = website?.takeIf { confirmed }?.let { ConfirmedSite(signIn, it) })
+
+    fun withKeepOther(question: KeepOtherQuestion, keep: Boolean): CombineChoices =
+        copy(keepOther = if (keep) keepOther + question else keepOther - question)
 }
 
 /** The sign-in and website a [SiteConsent] was ticked for. */
@@ -76,7 +85,21 @@ class CombineResolution internal constructor(
      * written differently is kept there, and [droppedHistoryRows] applies.
      */
     val exactDuplicates: Boolean,
-    /** The combined entry; null while a question is open, the confirmation is unticked or a blocker stands. */
+    /**
+     * What each question can also keep as a custom field now, in the review's
+     * order. A question is in it only while it is on the review, has an answer
+     * and has a value to keep ([KeepOtherOffer]).
+     */
+    val keepOther: Map<KeepOtherQuestion, KeepOtherOffer>,
+    /** A ticked box doesn't fit: the ticked boxes add more custom fields than the entry has room for. */
+    val keptFieldsDontFit: Boolean,
+    /** Fields of ticked boxes whose label the rule still refuses ([KeptField.labelProblem]). */
+    val labelsToSet: Int,
+    /**
+     * The combined entry; null while a question is open, the confirmation is
+     * unticked, a blocker stands, a ticked box doesn't fit or a label is still
+     * to set. The values kept as custom fields follow the plan's fields.
+     */
     val result: Credential?,
     /** The survivor as it was, for its history, when the combine changes its title, username, password or website. */
     val survivorBefore: Credential?,
@@ -90,8 +113,12 @@ class CombineResolution internal constructor(
     val droppedHistoryRows: Int,
 )
 
-/** Applies [choices] to [plan]: the values that follow, what is still open, and the combined entry once nothing is. */
-fun resolve(plan: CombinePlan, choices: CombineChoices): CombineResolution {
+/**
+ * Applies [choices] to [plan]: the values that follow, what is still open, and
+ * the combined entry once nothing is. [labels] are the labels typed for the
+ * values the ticks keep as custom fields.
+ */
+fun resolve(plan: CombinePlan, choices: CombineChoices, labels: Map<KeptField, String> = emptyMap()): CombineResolution {
     val s = plan.survivor
     val a = plan.absorbed
     val title = if (plan.titleDecision != null && choices.title == Side.ABSORBED) a.title else plan.autoTitle
@@ -118,7 +145,8 @@ fun resolve(plan: CombinePlan, choices: CombineChoices): CombineResolution {
     val additions = plan.additionsBeforeWebsite + listOfNotNull(website.addition) + plan.additionsAfterWebsite
 
     val ready = openDecisions == 0 && (website.consent == null || siteConfirmed) && plan.blockers.isEmpty()
-    val result = if (ready && signIn != null && website.url != null) {
+    // The combined entry the answers make, before any value kept as a custom field.
+    val answered = if (ready && signIn != null && website.url != null) {
         s.copy(
             title = title,
             username = signIn.username,
@@ -135,11 +163,16 @@ fun resolve(plan: CombinePlan, choices: CombineChoices): CombineResolution {
     } else {
         null
     }
-    val survivorBefore = result?.let { combined -> s.takeIf { changesTracked(it, combined) }?.forHistory() }
-    val absorbedBefore = result?.let { combined -> a.takeIf { addsTracked(it, combined) }?.forHistory() }
-    val newRows = if (result == null) 2 else listOfNotNull(survivorBefore, absorbedBefore).size
+    val survivorBefore = answered?.let { combined -> s.takeIf { changesTracked(it, combined) }?.forHistory() }
+    val absorbedBefore = answered?.let { combined -> a.takeIf { addsTracked(it, combined) }?.forHistory() }
+    val newRows = if (answered == null) 2 else listOfNotNull(survivorBefore, absorbedBefore).size
     val dropped = plan.source.survivorHistoryCount + plan.source.absorbedHistoryCount + newRows -
         CredentialHistoryEntry.MAX_PER_ENTRY
+    // Values kept as custom fields change no history, so they are checked
+    // after everything else and only hold the result back.
+    val kept = keepOthers(plan, choices, labels)
+    val result = answered?.takeIf { !kept.dontFit && kept.labelsToSet == 0 }
+        ?.let { it.copy(customFields = it.customFields + kept.fields) }
 
     return CombineResolution(
         title = title,
@@ -154,9 +187,13 @@ fun resolve(plan: CombinePlan, choices: CombineChoices): CombineResolution {
             plan.website is WebsitePlan.Settled && (s.otpParams == null) == (a.otpParams == null) &&
             plan.blockers.isEmpty() && plan.titleDecision == null && plan.twoFaDecision == null &&
             additions.all { it is CombineAddition.SameTwoFaKept },
+        keepOther = kept.offers.associateBy { it.question },
+        keptFieldsDontFit = kept.dontFit,
+        labelsToSet = kept.labelsToSet,
         result = result,
-        survivorBefore = survivorBefore,
-        absorbedBefore = absorbedBefore,
+        // History goes with the result, so a commit gets both or neither.
+        survivorBefore = survivorBefore.takeIf { result != null },
+        absorbedBefore = absorbedBefore.takeIf { result != null },
         droppedHistoryRows = dropped.coerceAtLeast(0),
     )
 }

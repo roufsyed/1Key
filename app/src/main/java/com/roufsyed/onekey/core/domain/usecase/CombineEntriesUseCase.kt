@@ -3,6 +3,7 @@ package com.roufsyed.onekey.core.domain.usecase
 import com.roufsyed.onekey.core.di.MigrationStatusFlow
 import com.roufsyed.onekey.core.domain.combine.CombineChoices
 import com.roufsyed.onekey.core.domain.combine.CombinePlan
+import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.planCombine
 import com.roufsyed.onekey.core.domain.combine.resolve
@@ -67,18 +68,20 @@ class CombineEntriesUseCase @Inject constructor(
         }
 
     /**
-     * Writes [plan] with [choices] in one transaction. Refuses while 1Key is
+     * Writes [plan] with [choices] in one transaction, with the [labels] typed
+     * for the values the ticks keep as custom fields. Refuses while 1Key is
      * converting old entries, and when the recycle-bin setting is no longer
      * the one the review showed, because the review told the user what
      * happens to the absorbed entry. Launch it in a scope that is never
      * cancelled ([CombineRepository.commit]).
      */
-    suspend fun commit(plan: CombinePlan, choices: CombineChoices): CombineOutcome {
+    suspend fun commit(plan: CombinePlan, choices: CombineChoices, labels: Map<KeptField, String> = emptyMap()): CombineOutcome {
         if (migrating.value) return CombineOutcome.NotReady
         if (preferences.isRecycleBinEnabled().first() != plan.recycleBinEnabled) return CombineOutcome.RecycleBinChanged
-        // Resolved here from the plan and the answers, never taken from the
-        // screen: an open question or a blocker leaves no result.
-        val resolution = resolve(plan, choices)
+        // Resolved here from the plan, the answers and the labels, never taken
+        // from the screen: an open question, a blocker, a ticked box that
+        // doesn't fit or a label still to set leaves no result.
+        val resolution = resolve(plan, choices, labels)
         val result = resolution.result ?: return CombineOutcome.Failed
         // The save path checks neither, so they are checked again here.
         if (result.title.isBlank() || result.customFields.size > CustomField.MAX_FIELDS) return CombineOutcome.Failed

@@ -5,6 +5,8 @@ import com.roufsyed.onekey.core.domain.combine.CombineBlocker
 import com.roufsyed.onekey.core.domain.combine.CombineEligibility
 import com.roufsyed.onekey.core.domain.combine.CombinePlan
 import com.roufsyed.onekey.core.domain.combine.CombineResolution
+import com.roufsyed.onekey.core.domain.combine.KeptField
+import com.roufsyed.onekey.core.domain.combine.KeptLabelProblem
 import com.roufsyed.onekey.core.domain.combine.PasskeyWarning
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.SignInDecisionKind
@@ -49,6 +51,9 @@ internal object CombineTexts {
         "for example on your computer, or cancel and check in the 2FA tab, where you can also remove the wrong one."
     const val KEY_CANNOT_BE_KEPT = "This setup key doesn't look valid, so it can't be kept."
     const val KEY_MAY_NOT_WORK = "This setup key doesn't look valid. Its codes may not work."
+
+    const val KEEP_OTHER = "Also keep the other one as a custom field"
+    const val KEEP_OTHER_NO_ROOM = "No room: an entry can hold ${CustomField.MAX_FIELDS} custom fields."
 
     fun sideLabel(side: Side): String = if (side == Side.SURVIVOR) "This entry" else "Other entry"
 
@@ -143,6 +148,34 @@ internal object CombineTexts {
 
     fun modified(date: String): String = "Modified $date"
 
+    /**
+     * The name of the box for [field]'s label, when a tick keeps [boxes]
+     * values: "Label" for one. Only a sign-in keeps two, its username and its
+     * password, and then each box names its value.
+     */
+    fun keptLabelBox(field: KeptField, boxes: Int): String =
+        if (boxes == 1) {
+            "Label"
+        } else {
+            when (field) {
+                KeptField.USERNAME -> "Label for the other username"
+                KeptField.PASSWORD -> "Label for the other password"
+                KeptField.TITLE, KeptField.WEBSITE -> "Label"
+            }
+        }
+
+    /** Why [label] can't be [field]'s label yet, shown under its box; null when it can. */
+    fun keptLabelError(field: KeptField, label: String): String? = when (field.labelProblem(label)) {
+        null -> null
+        KeptLabelProblem.BLANK -> "Enter a label."
+        KeptLabelProblem.OWN_NAME -> when (field) {
+            KeptField.TITLE -> "Choose a label other than Title."
+            KeptField.USERNAME -> "Choose a label other than Username."
+            KeptField.PASSWORD -> "Choose a label other than Password."
+            KeptField.WEBSITE -> "Choose a label other than Website or URL."
+        }
+    }
+
     /** [resultTitle] is the combined entry's title, which the 2FA tab and exports list a 2FA by. */
     fun addition(addition: CombineAddition, resultTitle: String): AdditionLine = when (addition) {
         CombineAddition.TitleFromOther -> AdditionLine("Title from the other entry: \"$resultTitle\"")
@@ -196,7 +229,11 @@ internal object CombineTexts {
         else -> "History keeps the ${CredentialHistoryEntry.MAX_PER_ENTRY} newest changes; $count older ones will be removed."
     }
 
-    /** Why Combine is disabled, shown under it; null when it is enabled. */
+    /**
+     * Why Combine is disabled, shown under it; null when it is enabled. The
+     * reasons about values kept as custom fields come last, so without a tick
+     * the reasons are the ones the review gave before.
+     */
     fun disabledReason(plan: CombinePlan, resolution: CombineResolution): String? {
         val consent = resolution.siteConsent
         return when {
@@ -204,6 +241,10 @@ internal object CombineTexts {
             resolution.openDecisions == 1 -> "Choose a value for 1 field to continue."
             resolution.openDecisions > 1 -> "Choose a value for ${resolution.openDecisions} fields to continue."
             consent != null && !resolution.siteConfirmed -> "Tick \"${consentTitle(site(consent.host, consent.app))}\" to continue."
+            resolution.keptFieldsDontFit ->
+                "Too many custom fields: an entry can hold ${CustomField.MAX_FIELDS}. Untick a box above to continue."
+            resolution.labelsToSet == 1 -> "Choose a new label for the custom field you keep to continue."
+            resolution.labelsToSet > 1 -> "Choose new labels for the custom fields you keep to continue."
             else -> null
         }
     }

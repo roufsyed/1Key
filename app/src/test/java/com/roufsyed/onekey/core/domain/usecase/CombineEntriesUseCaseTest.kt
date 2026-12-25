@@ -2,12 +2,15 @@ package com.roufsyed.onekey.core.domain.usecase
 
 import com.roufsyed.onekey.core.domain.combine.CombineChoices
 import com.roufsyed.onekey.core.domain.combine.CombinePlan
+import com.roufsyed.onekey.core.domain.combine.KeepOtherQuestion
+import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.CombineCommit
 import com.roufsyed.onekey.core.domain.model.CombineCommitResult
 import com.roufsyed.onekey.core.domain.model.CombineSource
 import com.roufsyed.onekey.core.domain.model.Credential
+import com.roufsyed.onekey.core.domain.model.CustomField
 import com.roufsyed.onekey.core.domain.model.EntryNotActiveException
 import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.PasskeyMoveResult
@@ -100,6 +103,47 @@ class CombineEntriesUseCaseTest {
             repo.commitResult = result
             assertEquals(result.name, outcome, useCase.commit(plan, choices))
         }
+    }
+
+    @Test fun commit_writes_the_value_kept_as_a_custom_field_with_its_label() = runTest {
+        val plan = loadedPlan()
+        val choices = CombineChoices().withSignIn(plan, Side.ABSORBED).withKeepOther(KeepOtherQuestion.SIGN_IN, true)
+        assertEquals(CombineOutcome.Combined("s"), useCase.commit(plan, choices, mapOf(KeptField.PASSWORD to " Old\npassword ")))
+        val request = repo.commits.single()
+        assertEquals("pw-2", request.result.password)
+        assertEquals(listOf(CustomField("Old password", "pw-1", true)), request.result.customFields)
+        assertEquals("history keeps it as well, as without the tick", "pw-1", request.survivorBefore?.password)
+        assertNull(request.absorbedBefore)
+    }
+
+    @Test fun commit_works_the_kept_fields_out_from_the_choices_and_labels_it_is_given() = runTest {
+        val plan = loadedPlan()
+        val keep = CombineChoices().withSignIn(plan, Side.SURVIVOR).withKeepOther(KeepOtherQuestion.SIGN_IN, true)
+        useCase.commit(plan, keep, mapOf(KeptField.PASSWORD to "First"))
+        useCase.commit(plan, keep, mapOf(KeptField.PASSWORD to "Second"))
+        useCase.commit(plan, keep.withKeepOther(KeepOtherQuestion.SIGN_IN, false), mapOf(KeptField.PASSWORD to "Third"))
+        assertEquals(
+            listOf(listOf(CustomField("First", "pw-2", true)), listOf(CustomField("Second", "pw-2", true)), emptyList()),
+            repo.commits.map { it.result.customFields },
+        )
+    }
+
+    @Test fun commit_refuses_a_label_the_rule_refuses_and_kept_fields_that_do_not_fit() = runTest {
+        val plan = loadedPlan()
+        val keep = CombineChoices().withSignIn(plan, Side.ABSORBED).withKeepOther(KeepOtherQuestion.SIGN_IN, true)
+        for (labels in listOf(emptyMap(), mapOf(KeptField.PASSWORD to " PASSWORD "), mapOf(KeptField.PASSWORD to "\r\n"))) {
+            assertEquals("$labels", CombineOutcome.Failed, useCase.commit(plan, keep, labels))
+        }
+
+        val twenty = (1..CustomField.MAX_FIELDS).map { CustomField("PIN $it", "$it", false) }
+        repo.source = source(
+            entry("s", title = "GitHub", username = "ann@example.com", password = "pw-1").copy(customFields = twenty),
+            entry("a", title = "GitHub", username = "ann@example.com", password = "pw-2"),
+        )
+        val full = loadedPlan()
+        val noRoom = CombineChoices().withSignIn(full, Side.ABSORBED).withKeepOther(KeepOtherQuestion.SIGN_IN, true)
+        assertEquals(CombineOutcome.Failed, useCase.commit(full, noRoom, mapOf(KeptField.PASSWORD to "Old password")))
+        assertTrue(repo.commits.isEmpty())
     }
 
     private suspend fun loadedPlan(): CombinePlan = (useCase.load("s", "a") as CombineLoad.Ready).plan

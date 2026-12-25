@@ -454,6 +454,8 @@ fun SettingsFaqScreen(
                     question = "What happens to the entry I combine?",
                     answer = "The entry you started from stays. Where both entries have a title, " +
                         "sign-in, website or 2FA and they differ, you choose which to keep. " +
+                        "Except for 2FA, you can also keep the other one as a custom field, with a " +
+                        "label you choose. " +
                         "Everything else from the other entry is added: its passkeys, history, " +
                         "notes, categories and custom fields, and anything this entry lacks. 1Key " +
                         "asks first before giving a password a website it was never saved with.\n\n" +

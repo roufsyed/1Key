@@ -3,6 +3,8 @@ package com.roufsyed.onekey.feature.vault.presentation.combine
 import com.roufsyed.onekey.core.domain.combine.CombineAddition
 import com.roufsyed.onekey.core.domain.combine.CombineBlocker
 import com.roufsyed.onekey.core.domain.combine.CombineChoices
+import com.roufsyed.onekey.core.domain.combine.KeepOtherQuestion
+import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.PasskeyWarning
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.TwoFaLoss
@@ -12,12 +14,15 @@ import com.roufsyed.onekey.core.domain.combine.resolve
 import com.roufsyed.onekey.core.domain.model.CombineSource
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialType
+import com.roufsyed.onekey.core.domain.model.CustomField
 import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.OtpParams
 import com.roufsyed.onekey.core.domain.model.OtpType
 import com.roufsyed.onekey.core.domain.model.RecycleBinRetention
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The review's wording (plan sections 5 and 9.3). */
@@ -144,6 +149,132 @@ class CombineTextsTest {
         )
     }
 
+    // ---- Keeping the other value as a custom field ----
+
+    @Test fun the_keep_other_row_and_its_no_room_reason() {
+        assertEquals("Also keep the other one as a custom field", CombineTexts.KEEP_OTHER)
+        assertEquals("No room: an entry can hold 20 custom fields.", CombineTexts.KEEP_OTHER_NO_ROOM)
+    }
+
+    @Test fun a_label_box_names_its_value_only_when_a_tick_keeps_two() {
+        KeptField.entries.forEach { assertEquals(it.name, "Label", CombineTexts.keptLabelBox(it, boxes = 1)) }
+        assertEquals("Label for the other username", CombineTexts.keptLabelBox(KeptField.USERNAME, boxes = 2))
+        assertEquals("Label for the other password", CombineTexts.keptLabelBox(KeptField.PASSWORD, boxes = 2))
+    }
+
+    @Test fun a_label_error_says_what_to_change() {
+        KeptField.entries.forEach {
+            assertEquals(it.name, "Enter a label.", CombineTexts.keptLabelError(it, ""))
+            assertEquals(it.name, "Enter a label.", CombineTexts.keptLabelError(it, " \n "))
+        }
+        assertEquals("Choose a label other than Title.", CombineTexts.keptLabelError(KeptField.TITLE, "Title"))
+        assertEquals("Choose a label other than Username.", CombineTexts.keptLabelError(KeptField.USERNAME, " username "))
+        assertEquals("Choose a label other than Password.", CombineTexts.keptLabelError(KeptField.PASSWORD, "PASSWORD"))
+        assertEquals("Choose a label other than Website or URL.", CombineTexts.keptLabelError(KeptField.WEBSITE, "Website"))
+        assertEquals("Choose a label other than Website or URL.", CombineTexts.keptLabelError(KeptField.WEBSITE, "url"))
+        assertNull(CombineTexts.keptLabelError(KeptField.TITLE, "Old title"))
+        assertNull("another field's own name is accepted", CombineTexts.keptLabelError(KeptField.PASSWORD, "Username"))
+    }
+
+    @Test fun boxes_left_unticked_change_no_reason() {
+        // The titles and the passwords differ: each question offers a box once answered, and none is ticked.
+        val plan = planCombine(
+            source(entry("s", password = "pw-1"), entry("a", title = "GitHub (work)", password = "pw-2")),
+            recycleBinEnabled = true,
+        )
+        val open = resolve(plan, CombineChoices())
+        assertEquals(setOf(KeepOtherQuestion.TITLE), open.keepOther.keys)
+        assertEquals("Choose a value for 1 field to continue.", CombineTexts.disabledReason(plan, open))
+        val answered = resolve(plan, CombineChoices().withSignIn(plan, Side.SURVIVOR))
+        assertEquals(setOf(KeepOtherQuestion.TITLE, KeepOtherQuestion.SIGN_IN), answered.keepOther.keys)
+        assertNull(CombineTexts.disabledReason(plan, answered))
+
+        // No room for a box: still no reason while it stays unticked.
+        val full = planCombine(
+            source(entry("s", fields = fields("s", 10)), entry("a", title = "GitHub (work)", fields = fields("a", 10))),
+            recycleBinEnabled = true,
+        )
+        val fullOpen = resolve(full, CombineChoices())
+        assertFalse(fullOpen.keepOther.getValue(KeepOtherQuestion.TITLE).fits)
+        assertNull(CombineTexts.disabledReason(full, fullOpen))
+    }
+
+    @Test fun a_label_to_set_is_the_reason_once_nothing_else_is() {
+        val plan = planCombine(
+            source(entry("s", password = "pw-1"), entry("a", title = "GitHub (work)", password = "pw-2")),
+            recycleBinEnabled = true,
+        )
+        val title = CombineChoices().withKeepOther(KeepOtherQuestion.TITLE, true)
+        assertEquals(
+            "an open question comes first",
+            "Choose a value for 1 field to continue.",
+            CombineTexts.disabledReason(plan, resolve(plan, title)),
+        )
+        val answered = title.withSignIn(plan, Side.SURVIVOR)
+        assertEquals(
+            "Choose a new label for the custom field you keep to continue.",
+            CombineTexts.disabledReason(plan, resolve(plan, answered)),
+        )
+        val both = answered.withKeepOther(KeepOtherQuestion.SIGN_IN, true)
+        assertEquals(
+            "Choose new labels for the custom fields you keep to continue.",
+            CombineTexts.disabledReason(plan, resolve(plan, both)),
+        )
+        assertEquals(
+            "Choose a new label for the custom field you keep to continue.",
+            CombineTexts.disabledReason(plan, resolve(plan, both, mapOf(KeptField.PASSWORD to "Old password"))),
+        )
+        val labels = mapOf(KeptField.TITLE to "Old title", KeptField.PASSWORD to "Old password")
+        assertNull(CombineTexts.disabledReason(plan, resolve(plan, both, labels)))
+    }
+
+    @Test fun an_unticked_confirmation_comes_before_a_label_to_set() {
+        val plan = planCombine(
+            source(
+                entry("s", password = "pw-1", url = "https://github.com"),
+                entry("a", password = "pw-2", url = "https://gitlab.com"),
+            ),
+            recycleBinEnabled = true,
+        )
+        val choices = CombineChoices().withSignIn(plan, Side.ABSORBED).withWebsite(WebsiteChoice.SURVIVOR)
+            .withKeepOther(KeepOtherQuestion.WEBSITE, true)
+        assertEquals("Tick \"Use this password on github.com\" to continue.", CombineTexts.disabledReason(plan, resolve(plan, choices)))
+        assertEquals(
+            "Choose a new label for the custom field you keep to continue.",
+            CombineTexts.disabledReason(plan, resolve(plan, choices.withSiteConfirmed(true))),
+        )
+    }
+
+    @Test fun kept_fields_without_room_come_before_a_label_to_set() {
+        // 19 fields leave room for one: the other title fits alone, not with the other password.
+        val plan = planCombine(
+            source(entry("s", password = "pw-1", fields = fields("s", 10)), entry("a", title = "GitHub (work)", password = "pw-2", fields = fields("a", 9))),
+            recycleBinEnabled = true,
+        )
+        val both = CombineChoices().withSignIn(plan, Side.SURVIVOR)
+            .withKeepOther(KeepOtherQuestion.TITLE, true)
+            .withKeepOther(KeepOtherQuestion.SIGN_IN, true)
+        val tooMany = "Too many custom fields: an entry can hold 20. Untick a box above to continue."
+        assertEquals(tooMany, CombineTexts.disabledReason(plan, resolve(plan, both)))
+        val labels = mapOf(KeptField.TITLE to "Old title", KeptField.PASSWORD to "Old password")
+        assertEquals(tooMany, CombineTexts.disabledReason(plan, resolve(plan, both, labels)))
+        // 21 fields: the plan itself is blocked, and a ticked title can't fit either.
+        val overfull = planCombine(
+            source(entry("s", fields = fields("s", 11)), entry("a", title = "GitHub (work)", fields = fields("a", 10))),
+            recycleBinEnabled = true,
+        )
+        val overfullTicked = resolve(overfull, CombineChoices().withKeepOther(KeepOtherQuestion.TITLE, true))
+        assertTrue(overfullTicked.keptFieldsDontFit)
+        assertEquals("a blocker comes first", "Fix the problem above to continue.", CombineTexts.disabledReason(overfull, overfullTicked))
+        assertEquals(
+            "Choose a new label for the custom field you keep to continue.",
+            CombineTexts.disabledReason(plan, resolve(plan, both.withKeepOther(KeepOtherQuestion.SIGN_IN, false))),
+        )
+        assertNull(CombineTexts.disabledReason(plan, resolve(plan, both.withKeepOther(KeepOtherQuestion.SIGN_IN, false), labels)))
+    }
+
+    private fun fields(prefix: String, count: Int) = (1..count).map { CustomField("$prefix$it", "v", false) }
+
     private fun source(s: Credential, a: Credential) = CombineSource(
         survivor = s,
         absorbed = a,
@@ -156,7 +287,14 @@ class CombineTextsTest {
         revision = object : EntryRevision {},
     )
 
-    private fun entry(id: String, title: String = "GitHub", password: String = "", url: String = "", otp: OtpParams? = null) =
+    private fun entry(
+        id: String,
+        title: String = "GitHub",
+        password: String = "",
+        url: String = "",
+        otp: OtpParams? = null,
+        fields: List<CustomField> = emptyList(),
+    ) =
         Credential(
             id = id,
             title = title,
@@ -166,7 +304,7 @@ class CombineTextsTest {
             notes = "",
             otpParams = otp,
             tags = emptyList(),
-            customFields = emptyList(),
+            customFields = fields,
             createdAt = 10L,
             updatedAt = 20L,
         )

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -48,11 +50,15 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import com.roufsyed.onekey.core.domain.combine.CombinePlan
 import com.roufsyed.onekey.core.domain.combine.CombineResolution
+import com.roufsyed.onekey.core.domain.combine.KeepOtherOffer
+import com.roufsyed.onekey.core.domain.combine.KeepOtherQuestion
+import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.PasskeyWarning
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.SignInDecision
@@ -67,6 +73,7 @@ import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.OtpParams
 import com.roufsyed.onekey.core.domain.model.OtpType
 import com.roufsyed.onekey.core.domain.usecase.siteOf
+import com.roufsyed.onekey.core.presentation.lockaware.LockAwareOutlinedTextField
 import com.roufsyed.onekey.core.presentation.monogram.SiteColours
 import com.roufsyed.onekey.core.presentation.monogram.SiteMonogram
 import com.roufsyed.onekey.core.presentation.util.toFormattedDate
@@ -80,7 +87,8 @@ import kotlinx.coroutines.delay
  * The review: who is who and what happens to the other entry, then what
  * stops the combine, the questions, what is added without asking, and what
  * history keeps (plan section 9.3). Notes and custom field values are never
- * shown; passwords are masked with their own reveal.
+ * shown; passwords are masked with their own reveal. Under a question with
+ * an answer, a box can also keep the value not chosen as a custom field.
  */
 @Composable
 internal fun CombineReview(
@@ -92,12 +100,15 @@ internal fun CombineReview(
     onWebsite: (WebsiteChoice) -> Unit,
     onConfirmSite: (Boolean) -> Unit,
     onTwoFa: (Side) -> Unit,
+    onKeepOther: (KeepOtherQuestion, Boolean) -> Unit,
+    onKeptLabel: (KeptField, String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val plan = review.plan
     val resolution = review.resolution
     if (plan == null || resolution == null) {
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = modifier.fillMaxSize(),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -108,7 +119,7 @@ internal fun CombineReview(
         return
     }
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .verticalScroll(scrollState)
             .padding(bottom = 16.dp),
@@ -129,8 +140,11 @@ internal fun CombineReview(
             SectionDivider()
             SectionHeading(CombineTexts.CHOOSE_HEADING)
             plan.titleDecision?.let { TitleQuestion(it, review, enabled, onTitle) }
+            resolution.keepOther[KeepOtherQuestion.TITLE]?.let { KeepOther(it, review.labels, enabled, onKeepOther, onKeptLabel) }
             plan.signInDecision?.let { SignInQuestion(it, review, enabled, onSignIn) }
+            resolution.keepOther[KeepOtherQuestion.SIGN_IN]?.let { KeepOther(it, review.labels, enabled, onKeepOther, onKeptLabel) }
             WebsiteQuestion(resolution, review, enabled, onWebsite, onConfirmSite)
+            resolution.keepOther[KeepOtherQuestion.WEBSITE]?.let { KeepOther(it, review.labels, enabled, onKeepOther, onKeptLabel) }
             plan.twoFaDecision?.let { TwoFaQuestion(it, plan, review, enabled, onTwoFa) }
         }
 
@@ -313,6 +327,80 @@ private fun ConsentRow(consent: SiteConsent, checked: Boolean, enabled: Boolean,
         }
     }
 }
+
+/**
+ * The last row of a question with an answer: also keep the value not chosen,
+ * as a custom field. It starts unticked and, like [ConsentRow], the whole row
+ * is the checkbox. Ticked, it shows a box for each value's label, which
+ * starts as the field's own name and says why a label can't stay. Without
+ * room the row says so, and it is disabled unless ticked: a ticked box can
+ * always be unticked.
+ */
+@Composable
+private fun KeepOther(
+    offer: KeepOtherOffer,
+    labels: Map<KeptField, String>,
+    enabled: Boolean,
+    onKeep: (KeepOtherQuestion, Boolean) -> Unit,
+    onLabel: (KeptField, String) -> Unit,
+) {
+    val canToggle = enabled && (offer.ticked || offer.fits)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = offer.ticked,
+                enabled = canToggle,
+                role = Role.Checkbox,
+                onValueChange = { onKeep(offer.question, it) },
+            )
+            // 12dp above and below the 24dp checkbox make the row at least 48dp tall, the least touch
+            // target, also when its text fits on one line.
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Checkbox(checked = offer.ticked, onCheckedChange = null, enabled = canToggle)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(CombineTexts.KEEP_OTHER, style = MaterialTheme.typography.bodyLarge)
+            if (!offer.fits) OptionDetail(CombineTexts.KEEP_OTHER_NO_ROOM)
+        }
+    }
+    if (!offer.ticked) return
+    offer.fields.forEach { field ->
+        // Keyed by its field, so a box keeps its focus and keyboard when the sign-in's other pair
+        // gains or loses a value and the boxes before it change.
+        key(field) {
+            val label = labels[field] ?: field.startLabel
+            val error = CombineTexts.keptLabelError(field, label)
+            LockAwareOutlinedTextField(
+                value = label,
+                onValueChange = { onLabel(field, it) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = KEPT_LABEL_INDENT, end = 16.dp, bottom = 8.dp),
+                enabled = enabled,
+                label = { Text(CombineTexts.keptLabelBox(field, offer.fields.size)) },
+                supportingText = if (error != null) {
+                    { Text(error) }
+                } else {
+                    null
+                },
+                isError = error != null,
+                // As the entry editor's custom field label.
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                singleLine = true,
+            )
+        }
+    }
+}
+
+/**
+ * Where the label boxes start, under the text of the row above them: its
+ * 16dp padding, the checkbox's 24dp (a 20dp box with 2dp around it) and the
+ * 12dp gap.
+ */
+private val KEPT_LABEL_INDENT = 52.dp
 
 @Composable
 private fun TwoFaQuestion(decision: TwoFaDecision, plan: CombinePlan, review: ReviewState, enabled: Boolean, onTwoFa: (Side) -> Unit) {

@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModelStore
 import com.roufsyed.onekey.core.data.snapshot.SnapshotCredential
 import com.roufsyed.onekey.core.data.snapshot.SnapshotState
 import com.roufsyed.onekey.core.domain.combine.CombineChoices
+import com.roufsyed.onekey.core.domain.combine.KeepOtherQuestion
+import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.WebsiteChoice
 import com.roufsyed.onekey.core.domain.combine.WebsiteDecisionKind
@@ -17,6 +19,7 @@ import com.roufsyed.onekey.core.domain.model.CombineSource
 import com.roufsyed.onekey.core.domain.model.Credential
 import com.roufsyed.onekey.core.domain.model.CredentialSortOrder
 import com.roufsyed.onekey.core.domain.model.CredentialType
+import com.roufsyed.onekey.core.domain.model.CustomField
 import com.roufsyed.onekey.core.domain.model.EntryNotActiveException
 import com.roufsyed.onekey.core.domain.model.EntryRevision
 import com.roufsyed.onekey.core.domain.model.OtpParams
@@ -530,6 +533,289 @@ class CombineViewModelTest {
         assertEquals(Side.SURVIVOR, vm.state.value.review!!.choices.twoFa)
     }
 
+    // ---- Keeping the other value as a custom field ----
+
+    @Test fun the_review_starts_with_nothing_ticked_and_no_label() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertEquals(
+            "the choices before keeping a value existed",
+            CombineChoices(title = Side.SURVIVOR, signIn = null, website = null, twoFa = null, confirmedSite = null),
+            review.choices,
+        )
+        assertEquals("nothing ticked", emptySet<KeepOtherQuestion>(), review.choices.keepOther)
+        assertTrue(review.labels.isEmpty())
+        assertFalse(review.resolution!!.keepOther.getValue(KeepOtherQuestion.TITLE).ticked)
+    }
+
+    @Test fun a_ticked_value_with_its_label_is_written_once_per_tap() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        var review = vm.state.value.review!!
+        assertEquals(setOf(KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertTrue(review.resolution!!.keepOther.getValue(KeepOtherQuestion.SIGN_IN).ticked)
+        assertEquals("the label starts as the field's own name, which is refused", 1, review.resolution!!.labelsToSet)
+        assertNull(review.resolution!!.result)
+        vm.combine()
+        runCurrent()
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertTrue(repo.commits.isEmpty())
+
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        review = vm.state.value.review!!
+        assertEquals(mapOf(KeptField.PASSWORD to "Old password"), review.labels)
+        assertEquals(listOf(CustomField("Old password", "pw-2", true)), review.resolution!!.result!!.customFields)
+
+        vm.combine()
+        vm.combine()
+        runCurrent()
+        assertEquals(1, repo.commits.size)
+        val written = repo.commits.single().result
+        assertEquals("pw-1", written.password)
+        assertEquals(listOf(CustomField("Old password", "pw-2", true)), written.customFields)
+    }
+
+    @Test fun another_answer_resets_its_labels_and_keeps_its_tick() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.TITLE, "Old title")
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        assertNotNull(vm.state.value.review!!.resolution!!.result)
+
+        vm.chooseSignIn(Side.SURVIVOR)
+        assertEquals("the same answer keeps its label", "Old password", vm.state.value.review!!.labels[KeptField.PASSWORD])
+
+        vm.chooseSignIn(Side.ABSORBED)
+        var review = vm.state.value.review!!
+        assertEquals(setOf(KeepOtherQuestion.TITLE, KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertEquals("only the sign-in's label goes", mapOf(KeptField.TITLE to "Old title"), review.labels)
+        assertEquals(1, review.resolution!!.labelsToSet)
+        assertNull(review.resolution!!.result)
+
+        vm.chooseTitle(Side.ABSORBED)
+        review = vm.state.value.review!!
+        assertEquals(setOf(KeepOtherQuestion.TITLE, KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertTrue(review.labels.isEmpty())
+        assertEquals(2, review.resolution!!.labelsToSet)
+    }
+
+    @Test fun a_lock_keeps_the_ticks_and_forgets_the_labels() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+
+        auth.unlocked.value = false
+        runCurrent()
+        val locked = vm.state.value.review!!
+        assertEquals(setOf(KeepOtherQuestion.SIGN_IN), locked.choices.keepOther)
+        assertTrue("typed text goes with the lock", locked.labels.isEmpty())
+        vm.setKeptLabel(KeptField.PASSWORD, "Typed while locked")
+        assertTrue("nothing is typed while locked", vm.state.value.review!!.labels.isEmpty())
+
+        auth.unlocked.value = true
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertEquals(setOf(KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertTrue(review.labels.isEmpty())
+        assertEquals("the label is set again after unlock", 1, review.resolution!!.labelsToSet)
+        assertNull(review.resolution!!.result)
+        assertTrue(review.cleared.isEmpty())
+    }
+
+    @Test fun a_change_found_by_the_commit_clears_the_tick_and_label_of_the_changed_question_only() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.TITLE, "Old title")
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(password = "pw-3"))
+        vm.combine()
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertNull(review.choices.signIn)
+        assertEquals(setOf(KeepOtherQuestion.TITLE), review.choices.keepOther)
+        assertEquals(mapOf(KeptField.TITLE to "Old title"), review.labels)
+        assertEquals(setOf(ReviewQuestion.SIGN_IN), review.cleared)
+    }
+
+    @Test fun a_change_to_other_values_keeps_the_ticks_and_labels() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.TITLE, "Old title")
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(notes = "new"))
+        vm.combine()
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertSame(repo.source.revision, review.revision)
+        assertEquals(setOf(KeepOtherQuestion.TITLE, KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertEquals(mapOf(KeptField.TITLE to "Old title", KeptField.PASSWORD to "Old password"), review.labels)
+        assertNotNull(review.resolution!!.result)
+        assertTrue(review.cleared.isEmpty())
+    }
+
+    @Test fun a_changed_title_clears_a_tick_on_the_preselected_title_and_says_so() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        vm.setKeptLabel(KeptField.TITLE, "Old title")
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(title = "GitHub (old)"))
+        vm.combine()
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertEquals(Side.SURVIVOR, review.choices.title)
+        assertTrue(review.choices.keepOther.isEmpty())
+        assertTrue(review.labels.isEmpty())
+        assertEquals(setOf(ReviewQuestion.TITLE), review.cleared)
+        assertFalse(review.resolution!!.keepOther.getValue(KeepOtherQuestion.TITLE).ticked)
+
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        assertTrue("a tick answers the question again", vm.state.value.review!!.cleared.isEmpty())
+    }
+
+    @Test fun a_changed_website_or_password_clears_the_website_tick_with_its_answer() = runTest(dispatcher) {
+        repo.source = source(
+            entry("s", "Git", password = "pw-1", url = "https://github.com"),
+            entry("a", "Git", password = "pw-2", url = "https://gitlab.com"),
+        )
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.chooseWebsite(WebsiteChoice.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.WEBSITE, true)
+        vm.setKeptLabel(KeptField.WEBSITE, "Old website")
+        assertEquals(
+            listOf(CustomField("Old website", "https://gitlab.com", false)),
+            vm.state.value.review!!.resolution!!.result!!.customFields,
+        )
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(url = "https://gitlab.org"))
+        vm.combine()
+        runCurrent()
+        var review = vm.state.value.review!!
+        assertNull(review.choices.website)
+        assertTrue(review.choices.keepOther.isEmpty())
+        assertTrue(review.labels.isEmpty())
+        assertEquals(setOf(ReviewQuestion.WEBSITE), review.cleared)
+
+        // The website answer was given for one password, so a new password clears it and its tick.
+        vm.chooseWebsite(WebsiteChoice.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.WEBSITE, true)
+        vm.setKeptLabel(KeptField.WEBSITE, "Old website")
+        assertNotNull(vm.state.value.review!!.resolution!!.result)
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(password = "pw-3"))
+        vm.combine()
+        runCurrent()
+        review = vm.state.value.review!!
+        assertNull(review.choices.website)
+        assertTrue(review.choices.keepOther.isEmpty())
+        assertTrue(review.labels.isEmpty())
+        assertEquals(setOf(ReviewQuestion.SIGN_IN, ReviewQuestion.WEBSITE), review.cleared)
+    }
+
+    @Test fun a_recycle_bin_change_keeps_the_ticks_and_labels() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+
+        prefs.binEnabled.value = false
+        vm.combine()
+        runCurrent()
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.RecycleBinChanged)), messages.pending.value)
+        val review = vm.state.value.review!!
+        assertFalse(review.plan!!.recycleBinEnabled)
+        assertEquals(setOf(KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertEquals(mapOf(KeptField.PASSWORD to "Old password"), review.labels)
+        assertNotNull(review.resolution!!.result)
+        assertTrue(repo.commits.isEmpty())
+    }
+
+    @Test fun a_change_while_locked_clears_every_tick_and_flags_the_ticked_title() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        vm.setKeptLabel(KeptField.TITLE, "Old title")
+        auth.unlocked.value = false
+        runCurrent()
+
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(notes = "new"))
+        auth.unlocked.value = true
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertEquals(CombineChoices(), review.choices)
+        assertTrue(review.labels.isEmpty())
+        assertEquals(setOf(ReviewQuestion.TITLE), review.cleared)
+        assertEquals(CombineViewModel.CHANGED_WHILE_LOCKED, review.notice)
+    }
+
+    @Test fun a_box_without_room_cannot_be_ticked_and_a_ticked_one_can_always_be_unticked() = runTest(dispatcher) {
+        // 18 fields leave room for two. Keeping this entry's pair keeps one other value; keeping the other pair, two.
+        repo.source = source(
+            entry("s", "GitHub", password = "pw-1", username = "ann", fields = fields("s", 18)),
+            entry("a", "GitHub work", password = "pw-2", username = ""),
+        )
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        assertEquals(setOf(KeepOtherQuestion.TITLE, KeepOtherQuestion.SIGN_IN), vm.state.value.review!!.choices.keepOther)
+
+        vm.chooseSignIn(Side.ABSORBED)
+        var review = vm.state.value.review!!
+        assertEquals("the ticks stay", setOf(KeepOtherQuestion.TITLE, KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertTrue(review.resolution!!.keptFieldsDontFit)
+
+        vm.keepOther(KeepOtherQuestion.TITLE, false)
+        review = vm.state.value.review!!
+        assertEquals(setOf(KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        assertFalse(review.resolution!!.keptFieldsDontFit)
+        assertFalse(review.resolution!!.keepOther.getValue(KeepOtherQuestion.TITLE).fits)
+
+        vm.keepOther(KeepOtherQuestion.TITLE, true)
+        assertEquals("no room: the tick is refused", setOf(KeepOtherQuestion.SIGN_IN), vm.state.value.review!!.choices.keepOther)
+    }
+
     private fun TestScope.newViewModel(store: ViewModelStore? = null): CombineViewModel {
         val built = CombineViewModel(
             savedStateHandle = SavedStateHandle(mapOf(CombineViewModel.SURVIVOR_ID_ARG to "s")),
@@ -617,19 +903,29 @@ class CombineViewModelTest {
             revision = object : EntryRevision {},
         )
 
-        fun entry(id: String, title: String, password: String = "", url: String = "", otp: OtpParams? = null) = Credential(
+        fun entry(
+            id: String,
+            title: String,
+            password: String = "",
+            url: String = "",
+            otp: OtpParams? = null,
+            username: String = "ann@example.com",
+            fields: List<CustomField> = emptyList(),
+        ) = Credential(
             id = id,
             title = title,
-            username = "ann@example.com",
+            username = username,
             password = password,
             url = url,
             notes = "",
             otpParams = otp,
             tags = emptyList(),
-            customFields = emptyList(),
+            customFields = fields,
             createdAt = 10L,
             updatedAt = 20L,
         )
+
+        fun fields(prefix: String, count: Int) = (1..count).map { CustomField("$prefix$it", "v", false) }
 
         fun row(id: String, title: String, type: CredentialType = CredentialType.LOGIN) = SnapshotCredential(
             id = id,
