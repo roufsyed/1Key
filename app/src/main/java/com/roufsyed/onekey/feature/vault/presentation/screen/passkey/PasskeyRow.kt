@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Person
@@ -47,14 +48,15 @@ import com.roufsyed.onekey.core.presentation.util.toFormattedDateTime
  * Shared by the Passkeys tab (compact: one context line, no actions; the row's
  * container opens the vault entry) and the credential detail section
  * ([detailed]: created, last used and where it works on their own lines, with
- * a move button and a delete button that the caller confirms through
- * [DeletePasskeyDialog]). Each button appears only when its action
- * ([onMove], [onDelete]) is supplied.
+ * an edit button for the passkey's names, a move button and a delete button
+ * that the caller confirms through [DeletePasskeyDialog]). Each button appears
+ * only when its action ([onEdit], [onMove], [onDelete]) is supplied.
  */
 @Composable
 internal fun PasskeyRow(
     passkey: PasskeySummary,
     modifier: Modifier = Modifier,
+    onEdit: (() -> Unit)? = null,
     onMove: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     detailed: Boolean = false,
@@ -85,6 +87,11 @@ internal fun PasskeyRow(
                 Text(site, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (showDomain) {
                     Text(passkey.rpId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onEdit != null) {
+                IconButton(onClick = onEdit) {
+                    Icon(Icons.Outlined.Edit, contentDescription = "Edit names of passkey for ${passkey.rpId}")
                 }
             }
             if (onMove != null) {

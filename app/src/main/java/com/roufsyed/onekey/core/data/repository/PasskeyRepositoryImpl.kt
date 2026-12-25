@@ -129,6 +129,31 @@ class PasskeyRepositoryImpl @Inject constructor(
     override suspend fun reassignCredential(fromCredentialId: String, toCredentialId: String): AppResult<Unit> =
         runCatchingResult { dao.reassignCredential(fromCredentialId, toCredentialId) }
 
+    override suspend fun updateNames(
+        passkeyId: String,
+        rpName: String,
+        userName: String,
+        userDisplayName: String,
+    ): AppResult<Boolean> = runCatchingResult {
+        // A locked vault fails here, before anything is written.
+        val key = fieldKey()
+        fun encText(text: String, field: String): EncryptedData =
+            crypto.encrypt(text.toByteArray(Charsets.UTF_8), key, passkeyAad(passkeyId, field))
+
+        val rpN = encText(rpName, FIELD_RP_NAME)
+        val un = encText(userName, FIELD_USER_NAME)
+        val udn = encText(userDisplayName, FIELD_USER_DISPLAY_NAME)
+        dao.updateNamesIfOwnerActive(
+            id = passkeyId,
+            rpNameEncrypted = rpN.ciphertext,
+            ivRpName = rpN.iv,
+            userNameEncrypted = un.ciphertext,
+            ivUserName = un.iv,
+            userDisplayNameEncrypted = udn.ciphertext,
+            ivUserDisplayName = udn.iv,
+        ) == 1
+    }
+
     override suspend fun deleteAll(): AppResult<Unit> = runCatchingResult { dao.deleteAll() }
 
     override suspend fun touchLastUsed(id: String, now: Long): AppResult<Unit> =

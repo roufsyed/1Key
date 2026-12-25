@@ -15,13 +15,16 @@ class PasskeySummaryTest {
         credentialId: String = "c1",
         lastUsedAt: Long? = null,
         backedUpAt: Long? = null,
+        rpName: String = "GitHub",
+        userName: String = "octocat",
+        userDisplayName: String = "",
     ) = PasskeySummary(
         id = "p1",
         credentialId = credentialId,
         rpId = "github.com",
-        rpName = "GitHub",
-        userName = "octocat",
-        userDisplayName = "",
+        rpName = rpName,
+        userName = userName,
+        userDisplayName = userDisplayName,
         webauthnCredentialId = byteArrayOf(1, 2, 3),
         origin = PasskeyOrigin.Browser("https://github.com"),
         createdAt = 0L,
@@ -42,5 +45,12 @@ class PasskeySummaryTest {
     @Test fun use_and_backup_times_still_make_a_new_value() {
         assertNotEquals(summary(lastUsedAt = null), summary(lastUsedAt = 5L))
         assertNotEquals(summary(backedUpAt = null), summary(backedUpAt = 5L))
+    }
+
+    @Test fun an_edited_name_is_a_new_value() {
+        assertNotEquals("site name", summary(), summary(rpName = "Work GitHub"))
+        assertNotEquals("username", summary(), summary(userName = "octo"))
+        assertNotEquals("account name", summary(), summary(userDisplayName = "Octo Cat"))
+        assertNotEquals(listOf(summary()), listOf(summary(rpName = "Work GitHub")))
     }
 }

@@ -6,6 +6,8 @@ import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Passkey
 import com.roufsyed.onekey.core.domain.model.PasskeyOrigin
 import com.roufsyed.onekey.core.security.CryptoManager
+import com.roufsyed.onekey.core.security.EncryptedData
+import com.roufsyed.onekey.core.security.HKDF_FIELD_KEY_INFO
 import com.roufsyed.onekey.core.security.VaultKeyHolder
 import com.roufsyed.onekey.core.security.VaultLockedException
 import kotlinx.coroutines.flow.Flow
@@ -18,9 +20,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import javax.crypto.AEADBadTagException
 import javax.crypto.spec.SecretKeySpec
 
 /**
@@ -220,6 +225,116 @@ class PasskeyRepositoryImplTest {
         assertEquals("two", (repo.getById("fixed") as AppResult.Success).data.userName)
     }
 
+    // ── names ──────────────────────────────────────────────────────────────
+
+    /** Every column but the three names and their IVs, blobs as lists so they compare by content. */
+    private fun PasskeyEntity.columnsOtherThanNames(): List<Any?> = listOf(
+        id, credentialId,
+        rpIdEncrypted.toList(), ivRpId.toList(),
+        userHandleEncrypted.toList(), ivUserHandle.toList(),
+        webauthnIdEncrypted.toList(), ivWebauthnId.toList(),
+        privateKeyEncrypted.toList(), ivPrivateKey.toList(),
+        prfSecretEncrypted?.toList(), ivPrfSecret?.toList(),
+        originBindingEncrypted.toList(), ivOriginBinding.toList(),
+        createdAt, lastUsedAt, backedUpAt, cipherVersion,
+    )
+
+    @Test fun updateNames_replaces_the_three_names_and_nothing_else() = runBlocking {
+        val saved = (repo.save(passkey(prf = ByteArray(32) { 1 }, backedUpAt = 77L)) as AppResult.Success).data
+        repo.touchLastUsed(saved.id, 55L)
+        val before = dao.rows.getValue(saved.id)
+
+        assertEquals(AppResult.Success(true), repo.updateNames(saved.id, "Work GitHub", "octo", "The Octocat"))
+
+        val summary = (repo.listActiveForRpId("github.com") as AppResult.Success).data.single()
+        assertEquals("Work GitHub", summary.rpName)
+        assertEquals("octo", summary.userName)
+        assertEquals("The Octocat", summary.userDisplayName)
+        val loaded = (repo.getById(saved.id) as AppResult.Success).data
+        assertEquals("cred-1", loaded.credentialId)
+        assertEquals("github.com", loaded.rpId)
+        assertArrayEquals(ByteArray(16) { 7 }, loaded.userHandle)
+        assertArrayEquals(ByteArray(32) { 9 }, loaded.webauthnCredentialId)
+        assertArrayEquals(ByteArray(138) { (it * 3).toByte() }, loaded.privateKeyPkcs8)
+        assertArrayEquals(ByteArray(32) { 1 }, loaded.prfSecret)
+        assertEquals(PasskeyOrigin.Browser("https://github.com"), loaded.origin)
+        assertEquals(1_700_000_000_000L, loaded.createdAt)
+        assertEquals(55L, loaded.lastUsedAt)
+        assertEquals(77L, loaded.backedUpAt)
+        assertEquals(before.columnsOtherThanNames(), dao.rows.getValue(saved.id).columnsOtherThanNames())
+    }
+
+    @Test fun each_new_name_opens_only_under_its_own_field_of_its_own_row() = runBlocking {
+        val saved = (repo.save(passkey()) as AppResult.Success).data
+        repo.updateNames(saved.id, "Work GitHub", "octo", "The Octocat")
+        val row = dao.rows.getValue(saved.id)
+        val key = crypto.deriveSubkey(keyHolder.requireKey(), HKDF_FIELD_KEY_INFO)
+        val names = listOf(
+            Triple(EncryptedData(row.rpNameEncrypted, row.ivRpName), PasskeyRepositoryImpl.FIELD_RP_NAME, "Work GitHub"),
+            Triple(EncryptedData(row.userNameEncrypted, row.ivUserName), PasskeyRepositoryImpl.FIELD_USER_NAME, "octo"),
+            Triple(
+                EncryptedData(row.userDisplayNameEncrypted, row.ivUserDisplayName),
+                PasskeyRepositoryImpl.FIELD_USER_DISPLAY_NAME,
+                "The Octocat",
+            ),
+        )
+        val allFields = listOf(
+            PasskeyRepositoryImpl.FIELD_RP_ID, PasskeyRepositoryImpl.FIELD_RP_NAME,
+            PasskeyRepositoryImpl.FIELD_USER_NAME, PasskeyRepositoryImpl.FIELD_USER_DISPLAY_NAME,
+            PasskeyRepositoryImpl.FIELD_USER_HANDLE, PasskeyRepositoryImpl.FIELD_WEBAUTHN_ID,
+            PasskeyRepositoryImpl.FIELD_PRIVATE_KEY, PasskeyRepositoryImpl.FIELD_PRF_SECRET,
+            PasskeyRepositoryImpl.FIELD_ORIGIN,
+        )
+        for ((data, field, text) in names) {
+            val opened = crypto.decrypt(data, key, PasskeyRepositoryImpl.passkeyAad(saved.id, field))
+            assertEquals(text, opened.toString(Charsets.UTF_8))
+            for (other in allFields - field) {
+                assertThrows("$field under $other", AEADBadTagException::class.java) {
+                    crypto.decrypt(data, key, PasskeyRepositoryImpl.passkeyAad(saved.id, other))
+                }
+            }
+            assertThrows("$field of another row", AEADBadTagException::class.java) {
+                crypto.decrypt(data, key, PasskeyRepositoryImpl.passkeyAad("another-row", field))
+            }
+        }
+    }
+
+    @Test fun updateNames_never_reuses_an_iv() = runBlocking {
+        val saved = (repo.save(passkey()) as AppResult.Success).data
+        val before = dao.rows.getValue(saved.id)
+
+        // The same names again: only fresh IVs make their ciphertext differ.
+        repo.updateNames(saved.id, "GitHub", "rouf", "Rouf Syed")
+
+        val after = dao.rows.getValue(saved.id)
+        val newIvs = listOf(after.ivRpName, after.ivUserName, after.ivUserDisplayName).map { it.toList() }
+        assertEquals(3, newIvs.toSet().size)
+        for (oldIv in listOf(before.ivRpName, before.ivUserName, before.ivUserDisplayName)) {
+            assertFalse(oldIv.toList() in newIvs)
+        }
+    }
+
+    @Test fun updateNames_on_a_locked_vault_is_an_error_and_writes_nothing() = runBlocking {
+        val saved = (repo.save(passkey()) as AppResult.Success).data
+        val before = dao.rows.getValue(saved.id)
+        keyHolder.lock()
+
+        val result = repo.updateNames(saved.id, "Work GitHub", "octo", "The Octocat")
+
+        assertTrue((result as AppResult.Error).exception is VaultLockedException)
+        assertSame(before, dao.rows.getValue(saved.id))
+    }
+
+    @Test fun updateNames_is_false_when_the_passkey_is_gone_or_its_entry_is_in_the_recycle_bin() = runBlocking {
+        val binned = (repo.save(passkey(credentialId = "binned")) as AppResult.Success).data
+        dao.deletedCredentialIds += "binned"
+        val before = dao.rows.getValue(binned.id)
+
+        assertEquals(AppResult.Success(false), repo.updateNames(binned.id, "Work GitHub", "octo", "The Octocat"))
+        assertEquals(AppResult.Success(false), repo.updateNames("missing", "Work GitHub", "octo", "The Octocat"))
+        assertSame(before, dao.rows.getValue(binned.id))
+    }
+
     @Test fun origin_encoding_round_trips_both_shapes() {
         val browser = PasskeyOrigin.Browser("https://accounts.google.com")
         val app = PasskeyOrigin.App("com.example.app", "00".repeat(32))
@@ -274,6 +389,25 @@ class PasskeyRepositoryImplTest {
             if (row.credentialId != fromCredentialId) return 0
             if (fromCredentialId in deletedCredentialIds || toCredentialId in deletedCredentialIds) return 0
             rows[passkeyId] = row.copy(credentialId = toCredentialId); bump()
+            return 1
+        }
+        override suspend fun updateNamesIfOwnerActive(
+            id: String,
+            rpNameEncrypted: ByteArray,
+            ivRpName: ByteArray,
+            userNameEncrypted: ByteArray,
+            ivUserName: ByteArray,
+            userDisplayNameEncrypted: ByteArray,
+            ivUserDisplayName: ByteArray,
+        ): Int {
+            val row = rows[id] ?: return 0
+            if (row.credentialId in deletedCredentialIds) return 0
+            rows[id] = row.copy(
+                rpNameEncrypted = rpNameEncrypted, ivRpName = ivRpName,
+                userNameEncrypted = userNameEncrypted, ivUserName = ivUserName,
+                userDisplayNameEncrypted = userDisplayNameEncrypted, ivUserDisplayName = ivUserDisplayName,
+            )
+            bump()
             return 1
         }
         override suspend fun deleteAll() { rows.clear(); bump() }

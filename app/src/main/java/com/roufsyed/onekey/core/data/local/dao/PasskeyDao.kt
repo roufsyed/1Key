@@ -116,6 +116,32 @@ interface PasskeyDao {
     )
     suspend fun moveOneIfOwnersActive(passkeyId: String, fromCredentialId: String, toCredentialId: String): Int
 
+    /**
+     * Replaces the three display names of passkey [id] (site name, username
+     * and account name, each with its IV) in one guarded statement. Returns 1,
+     * or 0 with nothing written when the passkey is gone or its entry is in
+     * the recycle bin or gone. No other column changes: the key material, the
+     * passkey's identity, the timestamps and the owner stay as they are.
+     */
+    @Query(
+        """UPDATE passkeys
+           SET rp_name_encrypted = :rpNameEncrypted, iv_rp_name = :ivRpName,
+               user_name_encrypted = :userNameEncrypted, iv_user_name = :ivUserName,
+               user_display_name_encrypted = :userDisplayNameEncrypted, iv_user_display_name = :ivUserDisplayName
+           WHERE id = :id
+             AND EXISTS (SELECT 1 FROM credentials
+                         WHERE credentials.id = passkeys.credential_id AND credentials.deleted_at IS NULL)"""
+    )
+    suspend fun updateNamesIfOwnerActive(
+        id: String,
+        rpNameEncrypted: ByteArray,
+        ivRpName: ByteArray,
+        userNameEncrypted: ByteArray,
+        ivUserName: ByteArray,
+        userDisplayNameEncrypted: ByteArray,
+        ivUserDisplayName: ByteArray,
+    ): Int
+
     @Query("DELETE FROM passkeys")
     suspend fun deleteAll()
 

@@ -61,6 +61,21 @@ interface PasskeyRepository {
     /** Moves every passkey of [fromCredentialId] onto [toCredentialId] (recycle-bin merge). */
     suspend fun reassignCredential(fromCredentialId: String, toCredentialId: String): AppResult<Unit>
 
+    /**
+     * Stores the three display names of passkey [passkeyId] as given, in place:
+     * nothing else of the passkey is read or changed, and they are not checked
+     * here (`EditPasskeyNamesUseCase` does that). Success(true) when they were
+     * written; Success(false), with nothing written, when the passkey is gone
+     * or its entry is in the recycle bin or gone. A locked vault is an error
+     * (`VaultLockedException`), also with nothing written.
+     */
+    suspend fun updateNames(
+        passkeyId: String,
+        rpName: String,
+        userName: String,
+        userDisplayName: String,
+    ): AppResult<Boolean>
+
     suspend fun deleteAll(): AppResult<Unit>
 
     suspend fun touchLastUsed(id: String, now: Long = System.currentTimeMillis()): AppResult<Unit>

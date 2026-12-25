@@ -23,10 +23,15 @@ sealed class PasskeyOrigin {
  * because they identify the account or derive site keys. Everything here is
  * stored encrypted (see `PasskeyEntity`).
  *
- * Immutable after creation apart from [lastUsedAt] and [backedUpAt], which is
- * what makes backup merges trivial: two copies of the same passkey are the
- * same passkey, and the later timestamps win. The owning entry
- * ([credentialId]) can change too, when a recycle-bin merge moves passkeys.
+ * Once stored, the row [id], the key material ([privateKeyPkcs8],
+ * [prfSecret]), the passkey's identity ([rpId], [userHandle],
+ * [webauthnCredentialId]), [origin] and [createdAt] never change. What can
+ * change is [lastUsedAt], [backedUpAt], the owning entry ([credentialId]) when
+ * the passkey moves to another entry, and the three display names ([rpName],
+ * [userName], [userDisplayName]), which the user can edit. An import skips an
+ * incoming copy whose site and WebAuthn credential ID a passkey of an active
+ * entry here already has (`ImportVaultUseCase.savePasskeys`), so the copy on
+ * this device wins, names edited here included.
  */
 class Passkey(
     val id: String,
@@ -93,9 +98,11 @@ class Passkey(
  * private key, the user handle and the PRF seed. Safe to hold in a list state.
  *
  * Equality covers every column that can change after creation: the owning
- * entry ([credentialId], which a recycle-bin merge moves), [lastUsedAt] and
- * [backedUpAt]. State flows drop a value equal to the current one, so leaving
- * the owner out would keep a list pointing at the old entry after a move.
+ * entry ([credentialId], which a recycle-bin merge moves), [lastUsedAt],
+ * [backedUpAt] and the three names the user can edit ([rpName], [userName],
+ * [userDisplayName]). State flows and Compose state drop a value equal to the
+ * current one, so leaving one out would keep a screen on the old value: a list
+ * pointing at the old entry after a move, or the old names after an edit.
  * [hashCode] stays on [id] alone, which equal summaries always share.
  */
 class PasskeySummary(
@@ -118,7 +125,10 @@ class PasskeySummary(
             other.id == id &&
             other.credentialId == credentialId &&
             other.lastUsedAt == lastUsedAt &&
-            other.backedUpAt == backedUpAt
+            other.backedUpAt == backedUpAt &&
+            other.rpName == rpName &&
+            other.userName == userName &&
+            other.userDisplayName == userDisplayName
         )
     override fun hashCode(): Int = id.hashCode()
     override fun toString(): String = "PasskeySummary(id=$id, rpId=$rpId, userName=$userName)"

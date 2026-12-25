@@ -65,6 +65,8 @@ import com.roufsyed.onekey.core.domain.model.CustomField
 import com.roufsyed.onekey.core.domain.model.OtpParams
 import com.roufsyed.onekey.core.domain.model.OtpType
 import com.roufsyed.onekey.core.domain.model.Tag
+import com.roufsyed.onekey.core.domain.usecase.PasskeyNames
+import com.roufsyed.onekey.core.domain.usecase.PasskeyNamesEditOutcome
 import com.roufsyed.onekey.core.presentation.lockaware.LockAwareDialog
 import com.roufsyed.onekey.feature.vault.presentation.movepasskey.PasskeyMovedMessage
 import com.roufsyed.onekey.feature.vault.presentation.screen.passkey.PasskeysSection
@@ -222,6 +224,7 @@ fun CredentialDetailScreen(
                     onDeleteNow = viewModel::deleteNow,
                     onRestore = viewModel::restore,
                     onDeletePasskey = viewModel::deletePasskey,
+                    onSavePasskeyNames = viewModel::savePasskeyNames,
                     onCopyUsername = viewModel::copyUsername,
                     onCopyPassword = viewModel::copyPassword,
                     onCopyCardSlot = viewModel::copyCardSlot,
@@ -280,6 +283,7 @@ private fun CredentialViewContent(
     onDeleteNow: () -> Unit,
     onRestore: () -> Unit,
     onDeletePasskey: (String) -> Unit,
+    onSavePasskeyNames: suspend (PasskeySummary, PasskeyNames) -> PasskeyNamesEditOutcome,
     onCopyUsername: () -> Unit,
     onCopyPassword: () -> Unit,
     onCopyCardSlot: (slot: CardSlot, exact: Boolean) -> Unit,
@@ -544,13 +548,16 @@ private fun CredentialViewContent(
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     }
             }
-            // Passkeys owned by this entry (view mode only; nothing to edit, only delete).
+            // Passkeys owned by this entry (view mode only). Each card can delete
+            // its passkey and, outside the recycle bin, edit its names or move it.
             if (passkeys.isNotEmpty()) {
                 PasskeysSection(
                     passkeys = passkeys,
                     onDelete = onDeletePasskey,
                     // An entry in the recycle bin is restored before its passkeys move.
                     onMove = if (isInRecycleBin) null else onMovePasskey,
+                    // Nor are their names edited there, just as the entry itself cannot be.
+                    onSaveNames = if (isInRecycleBin) null else onSavePasskeyNames,
                 )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
             }

@@ -3,6 +3,7 @@ package com.roufsyed.onekey.core.domain.repository
 import com.roufsyed.onekey.core.domain.model.AppResult
 import com.roufsyed.onekey.core.domain.model.Passkey
 import com.roufsyed.onekey.core.domain.model.PasskeySummary
+import com.roufsyed.onekey.core.domain.usecase.PasskeyNames
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -42,7 +43,7 @@ class FakePasskeyRepository : PasskeyRepository {
         return AppResult.Success(stored)
     }
 
-    /** Which entries count as active for [saveIfOwnerActive]; all of them unless a test says otherwise. */
+    /** Which entries count as active for [saveIfOwnerActive] and [updateNames]; all of them unless a test says otherwise. */
     var isOwnerActive: (credentialId: String) -> Boolean = { true }
 
     override suspend fun saveIfOwnerActive(passkey: Passkey): AppResult<Passkey?> =
@@ -103,6 +104,26 @@ class FakePasskeyRepository : PasskeyRepository {
         return AppResult.Success(Unit)
     }
 
+    /** Each [updateNames] call, in order: the passkey id and the names it was given. */
+    val nameUpdates = mutableListOf<Pair<String, PasskeyNames>>()
+
+    /** When set, the next [updateNames] fails with it, once, writing nothing. */
+    var failNextUpdateNames: Throwable? = null
+
+    override suspend fun updateNames(
+        passkeyId: String,
+        rpName: String,
+        userName: String,
+        userDisplayName: String,
+    ): AppResult<Boolean> {
+        nameUpdates += passkeyId to PasskeyNames(rpName = rpName, userName = userName, userDisplayName = userDisplayName)
+        failNextUpdateNames?.let { failNextUpdateNames = null; return AppResult.Error(it) }
+        val current = store.value.byId[passkeyId]
+        if (current == null || !isOwnerActive(current.credentialId)) return AppResult.Success(false)
+        write { rows -> rows + (passkeyId to current.copyWithNames(rpName, userName, userDisplayName)) }
+        return AppResult.Success(true)
+    }
+
     override suspend fun deleteAll(): AppResult<Unit> {
         deleteAllCalls++
         failNextDeleteAll?.let { failNextDeleteAll = null; return AppResult.Error(it) }
@@ -135,6 +156,11 @@ class FakePasskeyRepository : PasskeyRepository {
 
     private fun Passkey.copyWithCredentialId(newCredentialId: String) = Passkey(
         id, newCredentialId, rpId, rpName, userName, userDisplayName, userHandle, webauthnCredentialId,
+        privateKeyPkcs8, prfSecret, origin, createdAt, lastUsedAt, backedUpAt,
+    )
+
+    private fun Passkey.copyWithNames(newRpName: String, newUserName: String, newUserDisplayName: String) = Passkey(
+        id, credentialId, rpId, newRpName, newUserName, newUserDisplayName, userHandle, webauthnCredentialId,
         privateKeyPkcs8, prfSecret, origin, createdAt, lastUsedAt, backedUpAt,
     )
 }

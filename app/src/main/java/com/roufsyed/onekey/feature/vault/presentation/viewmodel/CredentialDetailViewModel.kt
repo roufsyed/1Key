@@ -25,8 +25,11 @@ import com.roufsyed.onekey.core.domain.repository.CredentialRepository
 import com.roufsyed.onekey.core.domain.repository.NotesDisplayPrefsRepository
 import com.roufsyed.onekey.core.domain.repository.TagRepository
 import com.roufsyed.onekey.core.domain.usecase.DeleteCredentialUseCase
+import com.roufsyed.onekey.core.domain.usecase.EditPasskeyNamesUseCase
 import com.roufsyed.onekey.core.domain.usecase.GetCredentialUseCase
 import com.roufsyed.onekey.core.domain.usecase.HardDeleteCredentialUseCase
+import com.roufsyed.onekey.core.domain.usecase.PasskeyNames
+import com.roufsyed.onekey.core.domain.usecase.PasskeyNamesEditOutcome
 import com.roufsyed.onekey.core.domain.usecase.RestoreFromRecycleBinUseCase
 import com.roufsyed.onekey.core.domain.usecase.SaveCredentialUseCase
 import com.roufsyed.onekey.core.security.AutoLockManager
@@ -81,6 +84,7 @@ class CredentialDetailViewModel @Inject constructor(
     private val appPrefs: AppPreferencesRepository,
     private val notesDisplayPrefs: NotesDisplayPrefsRepository,
     private val passkeyMovedMessageReader: PasskeyMovedMessageReader,
+    private val editPasskeyNames: EditPasskeyNamesUseCase,
 ) : ViewModel() {
 
     /**
@@ -202,6 +206,14 @@ class CredentialDetailViewModel @Inject constructor(
     fun deletePasskey(passkeyId: String) {
         viewModelScope.launch { passkeyRepository.deleteById(passkeyId) }
     }
+
+    /**
+     * Saves the names the user gave [passkey] in its edit dialog, as
+     * [EditPasskeyNamesUseCase] cleans them up, and says how it ended, so the
+     * dialog can close or say why not. Only the names change.
+     */
+    suspend fun savePasskeyNames(passkey: PasskeySummary, names: PasskeyNames): PasskeyNamesEditOutcome =
+        editPasskeyNames(passkey, names)
 
     /**
      * The message after one of this entry's passkeys moved to [targetId]: that
