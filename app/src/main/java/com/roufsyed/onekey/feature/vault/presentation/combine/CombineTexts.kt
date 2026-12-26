@@ -8,6 +8,11 @@ import com.roufsyed.onekey.core.domain.combine.CombineResolution
 import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.KeptLabelProblem
 import com.roufsyed.onekey.core.domain.combine.PasskeyWarning
+import com.roufsyed.onekey.core.domain.combine.PreviewCodeKind
+import com.roufsyed.onekey.core.domain.combine.PreviewHistoryRow
+import com.roufsyed.onekey.core.domain.combine.PreviewNotes
+import com.roufsyed.onekey.core.domain.combine.PreviewPasskey
+import com.roufsyed.onekey.core.domain.combine.PreviewSource
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.SignInDecisionKind
 import com.roufsyed.onekey.core.domain.combine.TwoFaLoss
@@ -55,7 +60,55 @@ internal object CombineTexts {
     const val KEEP_OTHER = "Also keep the other one as a custom field"
     const val KEEP_OTHER_NO_ROOM = "No room: an entry can hold ${CustomField.MAX_FIELDS} custom fields."
 
+    // The preview of the one entry Combine saves.
+    const val PREVIEW = "Preview"
+    const val PREVIEW_INTRO = "This is the one entry you'll have after you tap Combine."
+    const val TITLE_LABEL = "Title"
+    const val USERNAME_LABEL = "Username"
+    const val PASSWORD_LABEL = "Password"
+    const val WEBSITE_LABEL = "Website"
+    const val TWO_FA_LABEL = "2FA"
+    const val NOTES_LABEL = "Notes"
+    const val CATEGORIES_LABEL = "Categories"
+    const val CUSTOM_FIELDS_LABEL = "Custom fields"
+    const val PASSKEYS_LABEL = "Passkeys"
+    const val BOTH = "Both"
+
+    /** A custom field without a label, in the review's word for it. */
+    const val UNNAMED_FIELD = "Unnamed field"
+
+    /** A history row without a title, as the review's headers show an entry without one. */
+    const val NO_TITLE = "No title"
+    const val WHAT_ELSE_HEADING = "What else happens"
+    const val HISTORY_HEADING = "Saved in this entry's history"
+    const val OTHER_HISTORY_MOVES = "The other entry's history moves to this entry too."
+
     fun sideLabel(side: Side): String = if (side == Side.SURVIVOR) "This entry" else "Other entry"
+
+    /** The tag of a value on the preview: the entry it came from, or both. */
+    fun sourceLabel(source: PreviewSource): String = when (source) {
+        PreviewSource.SURVIVOR -> sideLabel(Side.SURVIVOR)
+        PreviewSource.ABSORBED -> sideLabel(Side.ABSORBED)
+        PreviewSource.BOTH -> BOTH
+    }
+
+    /** What the combined entry's notes are. The preview describes them and never shows them. */
+    fun notes(notes: PreviewNotes): String = when (notes) {
+        PreviewNotes.JOINED -> "This entry's notes, then the other entry's notes"
+        PreviewNotes.OTHER -> "The other entry's notes"
+        PreviewNotes.SAME -> "The same notes in both entries"
+        PreviewNotes.THIS -> "This entry's notes"
+    }
+
+    /** A passkey on the preview, named as the review's passkey line names it, without its "Passkey: ". */
+    fun passkey(passkey: PreviewPasskey): String =
+        if (passkey.userName.isBlank()) passkey.rpId else "${passkey.rpId} (${passkey.userName})"
+
+    /** The line under a history row's title: its username and site, or its site alone when it has no username. */
+    fun historyDetail(row: PreviewHistoryRow): String {
+        val site = row.site?.let { site(it.host, it.app) } ?: NO_WEBSITE
+        return if (row.username.isBlank()) site else "${row.username} - $site"
+    }
 
     /** A site as autofill reads it, never the raw address, which can hide its real host. */
     fun site(host: String?, app: Boolean): String = when {
@@ -134,8 +187,13 @@ internal object CombineTexts {
         return "$saved After combining, autofill offers it on $site without asking. Only continue if you're certain they're the same login."
     }
 
-    fun codeKind(params: OtpParams): String = when (params.type) {
-        OtpType.TOTP -> "${params.digits}-digit code, every ${params.period} seconds"
+    fun codeKind(params: OtpParams): String = codeKind(params.type, params.digits, params.period)
+
+    /** [codeKind] for the preview, which holds the kind of code and never the setup key. */
+    fun codeKind(kind: PreviewCodeKind): String = codeKind(kind.type, kind.digits, kind.period)
+
+    private fun codeKind(type: OtpType, digits: Int, period: Long): String = when (type) {
+        OtpType.TOTP -> "$digits-digit code, every $period seconds"
         OtpType.STEAM -> "Steam code"
         OtpType.HOTP -> "Counter-based code"
     }

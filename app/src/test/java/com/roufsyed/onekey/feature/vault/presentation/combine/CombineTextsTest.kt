@@ -6,6 +6,12 @@ import com.roufsyed.onekey.core.domain.combine.CombineChoices
 import com.roufsyed.onekey.core.domain.combine.KeepOtherQuestion
 import com.roufsyed.onekey.core.domain.combine.KeptField
 import com.roufsyed.onekey.core.domain.combine.PasskeyWarning
+import com.roufsyed.onekey.core.domain.combine.PreviewCodeKind
+import com.roufsyed.onekey.core.domain.combine.PreviewHistoryRow
+import com.roufsyed.onekey.core.domain.combine.PreviewNotes
+import com.roufsyed.onekey.core.domain.combine.PreviewPasskey
+import com.roufsyed.onekey.core.domain.combine.PreviewSite
+import com.roufsyed.onekey.core.domain.combine.PreviewSource
 import com.roufsyed.onekey.core.domain.combine.Side
 import com.roufsyed.onekey.core.domain.combine.TwoFaLoss
 import com.roufsyed.onekey.core.domain.combine.WebsiteChoice
@@ -271,6 +277,58 @@ class CombineTextsTest {
             CombineTexts.disabledReason(plan, resolve(plan, both.withKeepOther(KeepOtherQuestion.SIGN_IN, false))),
         )
         assertNull(CombineTexts.disabledReason(plan, resolve(plan, both.withKeepOther(KeepOtherQuestion.SIGN_IN, false), labels)))
+    }
+
+    // ---- The preview ----
+
+    @Test fun the_preview_tags_each_value_with_its_entry_or_both() {
+        assertEquals("This entry", CombineTexts.sourceLabel(PreviewSource.SURVIVOR))
+        assertEquals("Other entry", CombineTexts.sourceLabel(PreviewSource.ABSORBED))
+        assertEquals("Both", CombineTexts.sourceLabel(PreviewSource.BOTH))
+    }
+
+    @Test fun the_preview_describes_the_notes_and_never_shows_them() {
+        assertEquals("This entry's notes, then the other entry's notes", CombineTexts.notes(PreviewNotes.JOINED))
+        assertEquals("The other entry's notes", CombineTexts.notes(PreviewNotes.OTHER))
+        assertEquals("The same notes in both entries", CombineTexts.notes(PreviewNotes.SAME))
+        assertEquals("This entry's notes", CombineTexts.notes(PreviewNotes.THIS))
+    }
+
+    @Test fun the_preview_words_a_2fa_as_the_review_does() {
+        val setups = listOf(
+            OtpParams(OtpType.TOTP, "JBSWY3DPEHPK3PXP"),
+            OtpParams(OtpType.TOTP, "JBSWY3DPEHPK3PXP", digits = 8, period = 60),
+            OtpParams(OtpType.STEAM, "JBSWY3DPEHPK3PXP"),
+            OtpParams(OtpType.HOTP, "JBSWY3DPEHPK3PXP", counter = 4),
+        )
+        assertEquals(
+            listOf("6-digit code, every 30 seconds", "8-digit code, every 60 seconds", "Steam code", "Counter-based code"),
+            setups.map { CombineTexts.codeKind(it) },
+        )
+        setups.forEach {
+            assertEquals(CombineTexts.codeKind(it), CombineTexts.codeKind(PreviewCodeKind(it.type, it.digits, it.period)))
+        }
+    }
+
+    @Test fun a_passkey_on_the_preview_is_named_without_a_blank_user_name() {
+        assertEquals("github.com (ann)", CombineTexts.passkey(PreviewPasskey("github.com", "ann")))
+        assertEquals("github.com", CombineTexts.passkey(PreviewPasskey("github.com", " ")))
+    }
+
+    @Test fun a_history_row_shows_its_username_and_site_as_autofill_reads_it() {
+        assertEquals(
+            "ann - github.com",
+            CombineTexts.historyDetail(PreviewHistoryRow("GitHub", "ann", PreviewSite("github.com", app = false))),
+        )
+        assertEquals(
+            "com.example.app (Android app)",
+            CombineTexts.historyDetail(PreviewHistoryRow("App", " ", PreviewSite("com.example.app", app = true))),
+        )
+        assertEquals(
+            "ann - Address autofill can't use",
+            CombineTexts.historyDetail(PreviewHistoryRow("x", "ann", PreviewSite(host = null, app = false))),
+        )
+        assertEquals("ann - No website", CombineTexts.historyDetail(PreviewHistoryRow("x", "ann", site = null)))
     }
 
     private fun fields(prefix: String, count: Int) = (1..count).map { CustomField("$prefix$it", "v", false) }

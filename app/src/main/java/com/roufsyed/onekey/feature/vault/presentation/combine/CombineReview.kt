@@ -169,7 +169,7 @@ internal fun CombineReview(
 }
 
 @Composable
-private fun EntryHeader(side: Side, entry: Credential, fate: List<String>) {
+internal fun EntryHeader(side: Side, entry: Credential, fate: List<String>) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -444,7 +444,12 @@ private fun TwoFaQuestion(decision: TwoFaDecision, plan: CombinePlan, review: Re
 @Composable
 private fun LiveCode(params: OtpParams) {
     val generator = remember { OtpGenerator() }
-    val code by produceState<OtpCode?>(initialValue = null, params) {
+    // The first code is made at once, not a frame later: the review's first frame back from the preview
+    // or a lock is then as tall as the frames after it, so its scroll position is not cut back.
+    val code by produceState<OtpCode?>(
+        initialValue = remember(params) { runCatching { generator.generate(params) }.getOrNull() },
+        params,
+    ) {
         while (true) {
             value = runCatching { generator.generate(params) }.getOrNull()
             delay(1_000)
@@ -565,11 +570,11 @@ private fun OptionDetail(text: String) {
     Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
-private enum class FlagKind { PROBLEM, WARNING, INFO }
+internal enum class FlagKind { PROBLEM, WARNING, INFO }
 
 /** A problem, warning or note: always an icon and text, never colour alone. */
 @Composable
-private fun Flag(text: String, kind: FlagKind, inset: Boolean = true) {
+internal fun Flag(text: String, kind: FlagKind, inset: Boolean = true) {
     val tint = when (kind) {
         FlagKind.PROBLEM -> MaterialTheme.colorScheme.error
         FlagKind.WARNING -> MaterialTheme.colorScheme.tertiary
@@ -593,7 +598,7 @@ private fun Flag(text: String, kind: FlagKind, inset: Boolean = true) {
 }
 
 @Composable
-private fun Paragraph(text: String, muted: Boolean = false) {
+internal fun Paragraph(text: String, muted: Boolean = false) {
     Text(
         text,
         style = MaterialTheme.typography.bodyMedium,
@@ -603,7 +608,7 @@ private fun Paragraph(text: String, muted: Boolean = false) {
 }
 
 @Composable
-private fun SectionHeading(text: String) {
+internal fun SectionHeading(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.titleMedium,
@@ -614,7 +619,7 @@ private fun SectionHeading(text: String) {
 }
 
 @Composable
-private fun SectionDivider() {
+internal fun SectionDivider() {
     HorizontalDivider(
         color = MaterialTheme.colorScheme.outlineVariant,
         modifier = Modifier.padding(vertical = 12.dp),

@@ -100,6 +100,14 @@ data class ReviewState(
     val cleared: Set<ReviewQuestion> = emptySet(),
     /** Shown at the top of the review, for example after the entries changed while the vault was locked. */
     val notice: String? = null,
+    /**
+     * The preview of the entry Combine saves shows instead of the review. It
+     * opens only while [resolution] has a result, no answer or label changes
+     * while it shows, and a lock or any outcome but a combine closes it, so it
+     * never shows without a result. The preview is made from [plan],
+     * [choices] and [resolution] where it is drawn, and never kept.
+     */
+    val previewing: Boolean = false,
 )
 
 data class CombineUiState(
@@ -193,14 +201,27 @@ class CombineViewModel @Inject constructor(
         load(previous = null, reason = LoadReason.FIRST)
     }
 
-    /** Back: from the review to the picker, keeping the search. Ignored while committing. False when the flow should close. */
+    /**
+     * Back: from the preview to the review as it was, and from the review to
+     * the picker, keeping the search. Ignored while committing. False when the
+     * flow should close.
+     */
     fun back(): Boolean = when (_state.value.step) {
         CombineStep.Committing -> true
         CombineStep.Review, CombineStep.Error -> {
-            backToPicker(notice = null)
+            if (_state.value.review?.previewing == true) closePreview() else backToPicker(notice = null)
             true
         }
         CombineStep.Picker, CombineStep.Done -> false
+    }
+
+    /** Shows the preview of the entry Combine saves: only from the review, once Combine is enabled there. */
+    fun openPreview() {
+        _state.update { state ->
+            val review = state.review
+            if (state.step != CombineStep.Review || review?.plan == null || review.resolution?.result == null) return@update state
+            state.copy(review = review.copy(previewing = true))
+        }
     }
 
     fun chooseTitle(side: Side) = answer(ReviewQuestion.TITLE) { _, choices -> choices.withTitle(side) }
@@ -230,7 +251,7 @@ class CombineViewModel @Inject constructor(
         _state.update { state ->
             val review = state.review
             val plan = review?.plan
-            if (state.step != CombineStep.Review || plan == null) return@update state
+            if (state.step != CombineStep.Review || plan == null || review.previewing) return@update state
             val labels = review.labels + (field to label)
             state.copy(review = review.copy(labels = labels, resolution = resolve(plan, review.choices, labels)))
         }
@@ -268,14 +289,17 @@ class CombineViewModel @Inject constructor(
                 _state.update { it.copy(step = CombineStep.Done, review = null) }
                 requestClose()
             }
+            // Every outcome but a combine shows the review again, not the preview.
             CombineOutcome.Changed, CombineOutcome.RecycleBinChanged -> {
                 changeNotShown = true
-                _state.update { it.copy(step = CombineStep.Review, review = it.review?.copy(plan = null, resolution = null)) }
+                _state.update {
+                    it.copy(step = CombineStep.Review, review = it.review?.copy(plan = null, resolution = null, previewing = false))
+                }
                 // While locked, the unlock reads again.
                 if (unlocked) load(previous = plan.takeIf { stillHeld }, reason = LoadReason.CHANGED)
             }
             CombineOutcome.NotReady, CombineOutcome.VaultLocked, CombineOutcome.Failed -> {
-                _state.update { it.copy(step = CombineStep.Review) }
+                _state.update { it.copy(step = CombineStep.Review, review = it.review?.copy(previewing = false)) }
                 if (!stillHeld && unlocked) load(previous = null, reason = LoadReason.UNLOCK)
             }
         }
@@ -285,7 +309,7 @@ class CombineViewModel @Inject constructor(
         _state.update { state ->
             val review = state.review
             val plan = review?.plan
-            if (state.step != CombineStep.Review || plan == null) return@update state
+            if (state.step != CombineStep.Review || plan == null || review.previewing) return@update state
             val choices = change(plan, review.choices)
             // Another answer keeps another value as a custom field, so its label is set again.
             val labels = review.labels - answersChanged(review.choices, choices).flatMap { it.fields }
@@ -348,8 +372,10 @@ class CombineViewModel @Inject constructor(
         loadJob?.cancel()
         // A close the screen has not taken yet waits for unlock, so nothing navigates while locked.
         if (closeEvents.tryReceive().isSuccess) closeAfterUnlock = true
-        // The typed labels go too; the ticks name questions only and stay.
-        _state.update { state -> state.copy(review = state.review?.copy(plan = null, resolution = null, labels = emptyMap())) }
+        // The typed labels go too, and the preview closes; the ticks name questions only and stay.
+        _state.update { state ->
+            state.copy(review = state.review?.copy(plan = null, resolution = null, labels = emptyMap(), previewing = false))
+        }
     }
 
     private fun reloadAfterUnlock() {
@@ -367,6 +393,10 @@ class CombineViewModel @Inject constructor(
     /** Closes the flow now, or after unlock when the vault is locked. */
     private fun requestClose() {
         if (unlocked) closeEvents.trySend(Unit) else closeAfterUnlock = true
+    }
+
+    private fun closePreview() {
+        _state.update { state -> state.copy(review = state.review?.copy(previewing = false)) }
     }
 
     private fun backToPicker(notice: String?) {

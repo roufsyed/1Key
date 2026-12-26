@@ -816,6 +816,266 @@ class CombineViewModelTest {
         assertEquals("no room: the tick is refused", setOf(KeepOtherQuestion.SIGN_IN), vm.state.value.review!!.choices.keepOther)
     }
 
+    // ---- The preview of the entry Combine saves ----
+
+    @Test fun the_preview_opens_only_from_the_review_once_combine_is_enabled() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.openPreview()
+        assertEquals(CombineStep.Picker, vm.state.value.step)
+        assertNull(vm.state.value.review)
+
+        vm.pick("a")
+        runCurrent()
+        vm.openPreview()
+        assertFalse("the sign-in is still open", vm.state.value.review!!.previewing)
+
+        vm.chooseSignIn(Side.ABSORBED)
+        vm.openPreview()
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertTrue(vm.state.value.review!!.previewing)
+    }
+
+    @Test fun the_preview_does_not_open_while_combining_from_the_review() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+        vm.combine()
+        runCurrent()
+
+        vm.openPreview()
+        assertEquals(CombineStep.Committing, vm.state.value.step)
+        assertFalse(vm.state.value.review!!.previewing)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, repo.commits.size)
+    }
+
+    @Test fun back_from_the_preview_returns_to_the_review_as_it_was() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.setQuery("git")
+        vm.pick("a")
+        runCurrent()
+        vm.chooseTitle(Side.ABSORBED)
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        val review = vm.state.value.review!!
+        vm.openPreview()
+        assertTrue(vm.state.value.review!!.previewing)
+
+        assertTrue(vm.back())
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertEquals("every answer, tick and label as it was", review, vm.state.value.review)
+
+        assertTrue("Back on the review still returns to the picker", vm.back())
+        assertEquals(CombineStep.Picker, vm.state.value.step)
+        assertEquals("git", vm.state.value.query)
+    }
+
+    @Test fun nothing_on_the_review_changes_while_the_preview_shows() = runTest(dispatcher) {
+        repo.source = source(
+            entry("s", "Git", password = "pw-1", url = "https://github.com", otp = OtpParams(OtpType.TOTP, "JBSWY3DPEHPK3PXP")),
+            entry("a", "Git (work)", password = "pw-2", url = "https://gitlab.com", otp = OtpParams(OtpType.TOTP, "KRSXG5CTMVRXEZLU")),
+        )
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseTitle(Side.ABSORBED)
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.chooseWebsite(WebsiteChoice.SURVIVOR)
+        vm.chooseTwoFa(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        vm.openPreview()
+        val shown = vm.state.value.review!!
+        assertTrue(shown.previewing)
+
+        vm.chooseTitle(Side.SURVIVOR)
+        vm.chooseSignIn(Side.ABSORBED)
+        vm.chooseWebsite(WebsiteChoice.ABSORBED)
+        vm.confirmSite(true)
+        vm.chooseTwoFa(Side.ABSORBED)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, false)
+        vm.setKeptLabel(KeptField.PASSWORD, "Another label")
+        assertEquals("the preview shows what Combine writes", shown, vm.state.value.review)
+    }
+
+    @Test fun combine_on_the_preview_writes_once_what_the_review_would() = runTest(dispatcher) {
+        val vm = newViewModel()
+        val closes = closesOf(vm)
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        val expected = vm.state.value.review!!.resolution!!.result!!
+        vm.openPreview()
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+
+        vm.combine()
+        vm.combine()
+        runCurrent()
+        assertEquals(CombineStep.Committing, vm.state.value.step)
+        assertTrue("the preview stays while combining", vm.state.value.review!!.previewing)
+        assertTrue("Back is ignored while combining", vm.back())
+        assertEquals(CombineStep.Committing, vm.state.value.step)
+        assertTrue(vm.state.value.review!!.previewing)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, repo.commits.size)
+        val written = repo.commits.single().result
+        assertEquals(expected, written)
+        assertEquals("pw-1", written.password)
+        assertEquals(listOf(CustomField("Old password", "pw-2", true)), written.customFields)
+        assertEquals(CombineStep.Done, vm.state.value.step)
+        assertNull(vm.state.value.review)
+        assertEquals(1, closes.size)
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.Combined("s"))), messages.pending.value)
+    }
+
+    @Test fun a_change_found_by_combine_on_the_preview_shows_the_review_with_the_changed_answer_cleared() = runTest(dispatcher) {
+        repo.source = source(entry("s", "GitHub", password = "pw-1"), entry("a", "GitHub (work)", password = "pw-2"))
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseTitle(Side.ABSORBED)
+        vm.chooseSignIn(Side.ABSORBED)
+        vm.openPreview()
+
+        repo.commitResult = CombineCommitResult.CHANGED
+        repo.source = source(repo.source.survivor, repo.source.absorbed.copy(password = "pw-3"))
+        vm.combine()
+        runCurrent()
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.Changed)), messages.pending.value)
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        val review = vm.state.value.review!!
+        assertFalse("the review shows again, not the preview", review.previewing)
+        assertSame(repo.source.revision, review.revision)
+        assertEquals(Side.ABSORBED, review.choices.title)
+        assertNull(review.choices.signIn)
+        assertEquals(setOf(ReviewQuestion.SIGN_IN), review.cleared)
+        assertNull("the app-wide message already says what happened", review.notice)
+
+        vm.openPreview()
+        assertFalse("Preview waits for the sign-in again", vm.state.value.review!!.previewing)
+    }
+
+    @Test fun a_recycle_bin_change_found_by_combine_on_the_preview_shows_the_review() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        vm.openPreview()
+
+        prefs.binEnabled.value = false
+        vm.combine()
+        runCurrent()
+        assertEquals(listOf(AppMessage.CombineEnded(CombineOutcome.RecycleBinChanged)), messages.pending.value)
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        val review = vm.state.value.review!!
+        assertFalse("the review shows the new fate, not the preview", review.previewing)
+        assertFalse(review.plan!!.recycleBinEnabled)
+        assertEquals(Side.ABSORBED, review.choices.signIn)
+        assertTrue(repo.commits.isEmpty())
+    }
+
+    @Test fun combine_on_the_preview_not_ready_yet_shows_the_review() = runTest(dispatcher) {
+        reviewShowsAgainAfter(CombineCommitResult.NOT_READY, CombineOutcome.NotReady)
+    }
+
+    @Test fun combine_on_the_preview_refused_by_a_lock_shows_the_review() = runTest(dispatcher) {
+        reviewShowsAgainAfter(CombineCommitResult.VAULT_LOCKED, CombineOutcome.VaultLocked)
+    }
+
+    @Test fun combine_on_the_preview_that_fails_shows_the_review() = runTest(dispatcher) {
+        reviewShowsAgainAfter(CombineCommitResult.FAILED, CombineOutcome.Failed)
+    }
+
+    @Test fun a_lock_closes_the_preview_and_unlock_shows_the_review() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        vm.openPreview()
+
+        auth.unlocked.value = false
+        runCurrent()
+        var review = vm.state.value.review!!
+        assertFalse("nothing of the preview waits while locked", review.previewing)
+        assertNull(review.plan)
+        vm.openPreview()
+        assertFalse(vm.state.value.review!!.previewing)
+
+        auth.unlocked.value = true
+        runCurrent()
+        review = vm.state.value.review!!
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertNotNull(review.plan)
+        assertFalse("the review shows after unlock", review.previewing)
+        assertEquals(Side.SURVIVOR, review.choices.signIn)
+        assertEquals(setOf(KeepOtherQuestion.SIGN_IN), review.choices.keepOther)
+        vm.openPreview()
+        assertFalse("the label goes with the lock and is set again first", vm.state.value.review!!.previewing)
+
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        vm.openPreview()
+        assertTrue(vm.state.value.review!!.previewing)
+    }
+
+    @Test fun a_lock_while_combining_from_the_preview_shows_the_review_after_unlock() = runTest(dispatcher) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.ABSORBED)
+        vm.openPreview()
+        val gate = CompletableDeferred<Unit>().also { repo.commitGate = it }
+        vm.combine()
+        runCurrent()
+
+        auth.unlocked.value = false
+        runCurrent()
+        assertFalse(vm.state.value.review!!.previewing)
+        repo.commitResult = CombineCommitResult.VAULT_LOCKED
+        gate.complete(Unit)
+        runCurrent()
+        auth.unlocked.value = true
+        runCurrent()
+        val review = vm.state.value.review!!
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertNotNull(review.plan)
+        assertFalse(review.previewing)
+        assertEquals(Side.ABSORBED, review.choices.signIn)
+
+        vm.openPreview()
+        assertTrue("Preview opens again once Combine is enabled", vm.state.value.review!!.previewing)
+    }
+
+    /** Combine on the preview that writes nothing shows the review again with every answer, tick and label. */
+    private fun TestScope.reviewShowsAgainAfter(result: CombineCommitResult, outcome: CombineOutcome) {
+        val vm = newViewModel()
+        vm.pick("a")
+        runCurrent()
+        vm.chooseSignIn(Side.SURVIVOR)
+        vm.keepOther(KeepOtherQuestion.SIGN_IN, true)
+        vm.setKeptLabel(KeptField.PASSWORD, "Old password")
+        val review = vm.state.value.review!!
+        vm.openPreview()
+        repo.commitResult = result
+
+        vm.combine()
+        runCurrent()
+        assertEquals(listOf(AppMessage.CombineEnded(outcome)), messages.pending.value)
+        assertEquals(CombineStep.Review, vm.state.value.step)
+        assertEquals("the review as it was, not the preview", review, vm.state.value.review)
+        assertTrue(repo.commits.isEmpty())
+    }
+
     private fun TestScope.newViewModel(store: ViewModelStore? = null): CombineViewModel {
         val built = CombineViewModel(
             savedStateHandle = SavedStateHandle(mapOf(CombineViewModel.SURVIVOR_ID_ARG to "s")),
