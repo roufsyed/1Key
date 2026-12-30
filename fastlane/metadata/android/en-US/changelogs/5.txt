@@ -1,0 +1,12 @@
+New
+• Passkeys (Android 14+): sign in without passwords, offline. Set up 1Key as passkey app in phone Settings
+• Combine two entries into one
+• Preview Combine entries
+• With PIN and biometrics off, only your master password opens the vault (after a restart)
+• Import KeePass XML and Proton Authenticator
+• Next 2FA code shown, Uncategorised list
+
+Fixed
+• Autofill missing some usernames
+• Crash on some category names
+• Screenshot blocking turning off in an edge case
